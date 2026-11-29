@@ -41,6 +41,7 @@ class TestTableCreation:
             'starboard_config_v1',
             'starboard_emoji_v1',
             'starboard_message_v1',
+            'starboard_settings_v1',
             'access_settings',
         }
         assert expected.issubset(table_names)
@@ -590,6 +591,40 @@ class TestStarboard:
             original_msg_id='orig1', emoji='star'
         )
         assert rc == 1
+
+    async def test_a_repost_keeps_its_channel(self, user_db):
+        await user_db.add_starboard_message('11', '12', 'guild1', 'star', '13')
+        await user_db.add_starboard_message('11', '14', 'guild1', 'heart')
+        reposts = await user_db.get_starboard_reposts(11)
+        assert sorted(reposts) == [('heart', 14, None), ('star', 12, 13)]
+        assert await user_db.get_starboard_reposts(99) == []
+
+    async def test_reposts_made_before_their_channel_was_kept_stay(self, user_db):
+        # The table as it was: no channel column. Starting adds it.
+        await user_db.conn.execute('DROP TABLE starboard_message_v1')
+        await user_db.conn.execute(
+            'CREATE TABLE starboard_message_v1 (original_msg_id TEXT, '
+            'starboard_msg_id TEXT, guild_id TEXT, emoji TEXT, '
+            'PRIMARY KEY (original_msg_id, emoji))'
+        )
+        await user_db.conn.execute(
+            "INSERT INTO starboard_message_v1 VALUES ('11', '12', 'guild1', 'star')"
+        )
+        await user_db.create_tables()
+        await user_db.create_tables()  # and again, as at every start
+        assert await user_db.get_starboard_reposts(11) == [('star', 12, None)]
+        await user_db.add_starboard_message('21', '22', 'guild1', 'star', '23')
+        assert await user_db.get_starboard_reposts(21) == [('star', 22, 23)]
+
+    async def test_deleting_a_message_deletes_its_reposts_until_switched_off(
+        self, user_db
+    ):
+        assert await user_db.get_starboard_follow_deletes(1)
+        await user_db.set_starboard_follow_deletes(1, False)
+        assert not await user_db.get_starboard_follow_deletes(1)
+        assert await user_db.get_starboard_follow_deletes(2)
+        await user_db.set_starboard_follow_deletes(1, True)
+        assert await user_db.get_starboard_follow_deletes(1)
 
     async def test_remove_message_by_starboard_id(self, user_db):
         await user_db.add_starboard_message('orig1', 'star1', 'guild1', 'star')

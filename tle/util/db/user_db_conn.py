@@ -283,6 +283,20 @@ class UserDbConn:
                 PRIMARY KEY (original_msg_id, emoji)
             )
          """)
+        # The channel of each repost, so that it can be deleted with its
+        # original; reposts made before it was recorded have none.
+        cursor = await self.conn.execute('PRAGMA table_info(starboard_message_v1)')
+        if 'starboard_channel_id' not in {row[1] for row in await cursor.fetchall()}:
+            await self.conn.execute(
+                'ALTER TABLE starboard_message_v1 ADD COLUMN starboard_channel_id TEXT'
+            )
+        # Whether deleting a message deletes its reposts; no row means it does.
+        await self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS starboard_settings_v1 (
+                guild_id TEXT PRIMARY KEY,
+                follow_deletes INTEGER NOT NULL
+            )
+        """)
 
         # Command access settings: one JSON document per server.
         await self.conn.execute("""
@@ -797,15 +811,57 @@ class UserDbConn:
         starboard_msg_id: str,
         guild_id: str,
         emoji: str,
+        starboard_channel_id: str | None = None,
     ) -> None:
         await self.conn.execute(
             """
             INSERT INTO
                 starboard_message_v1
-                (original_msg_id, starboard_msg_id, guild_id, emoji)
-            VALUES (?,?,?,?)
+                (original_msg_id, starboard_msg_id, guild_id, emoji,
+                 starboard_channel_id)
+            VALUES (?,?,?,?,?)
             """,
-            (original_msg_id, starboard_msg_id, guild_id, emoji),
+            (original_msg_id, starboard_msg_id, guild_id, emoji, starboard_channel_id),
+        )
+        await self.conn.commit()
+
+    async def get_starboard_reposts(
+        self, original_msg_id: int
+    ) -> list[tuple[str, int, int | None]]:
+        """The reposts of a message: (emoji, repost id, its channel's id, or
+        None if it wasn't recorded).
+        """
+        cursor = await self.conn.execute(
+            """
+            SELECT emoji, starboard_msg_id, starboard_channel_id
+            FROM starboard_message_v1
+            WHERE original_msg_id = ?
+            """,
+            (original_msg_id,),
+        )
+        return [
+            (emoji, int(repost), None if channel is None else int(channel))
+            for emoji, repost, channel in await cursor.fetchall()
+        ]
+
+    async def get_starboard_follow_deletes(self, guild_id: int) -> bool:
+        """Whether deleting a message in the server deletes its reposts."""
+        cursor = await self.conn.execute(
+            'SELECT follow_deletes FROM starboard_settings_v1 WHERE guild_id = ?',
+            (guild_id,),
+        )
+        row = await cursor.fetchone()
+        return True if row is None else bool(row[0])
+
+    async def set_starboard_follow_deletes(self, guild_id: int, on: bool) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO starboard_settings_v1 (guild_id, follow_deletes)
+            VALUES (?, ?)
+            ON CONFLICT (guild_id)
+            DO UPDATE SET follow_deletes = excluded.follow_deletes
+            """,
+            (guild_id, int(on)),
         )
         await self.conn.commit()
 
