@@ -44,6 +44,7 @@ from tle.kcpc.platforms.luma import (
     LumaCalendarClient,
     calendar_id_from,
 )
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,7 @@ class KcpcWorkshops(KcpcCog):
         else:
             workshop = WorkshopOccurrence.from_event(upcoming)
             message = OutgoingMessage(
-                title=f'Next workshop: {workshop.title}',
+                title=f'Next workshop: {markdown.escape(workshop.title)}',
                 url=workshop.url,
                 description=workshop_details(workshop),
                 footer=_LAST_SYNCED,
@@ -335,7 +336,9 @@ def _week_field(event: StoredEvent, now: datetime) -> EmbedField:
     """
     workshop = WorkshopOccurrence.from_event(event)
     finished = (workshop.end or workshop.start) <= now
-    name = f'{workshop.title} (finished)' if finished else workshop.title
+    name = markdown.escape(workshop.title)
+    if finished:
+        name += ' (finished)'
     return EmbedField(name, workshop_details(workshop, link=True))
 
 
@@ -349,7 +352,8 @@ def _describe_upcoming(report: SyncReport, upcoming: StoredEvent | None) -> str:
         return 'It has no upcoming workshops.'
     count = _workshops(report.future_count)
     when = discord_timestamp(upcoming.start_time, 'F')
-    return f'It has {count} coming up. The next is **{upcoming.name}**, {when}.'
+    name = markdown.escape(upcoming.name)
+    return f'It has {count} coming up. The next is **{name}**, {when}.'
 
 
 def _describe_sync(report: SyncReport) -> str:

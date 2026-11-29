@@ -81,6 +81,7 @@ from tle.kcpc.features.accounts.views import (
     verify_view,
 )
 from tle.kcpc.platforms.atcoder.profile import AtCoderProfileClient
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -347,7 +348,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         if platform == CODEFORCES:
             raise KcpcUserError(_UNLINK_CODEFORCES)
         removed = await self._service.unlink_atcoder(guild.id, member.id)
-        handle = _escape(removed.handle)
+        handle = markdown.escape(removed.handle)
         await _reply(ctx, success_embed(f'Unlinked your AtCoder account {handle}.'))
 
     @commands.hybrid_group(  # type: ignore[arg-type]
@@ -392,7 +393,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         await _reply(
             ctx,
             success_embed(
-                f'Unlinked the AtCoder account {_escape(removed.handle)} '
+                f'Unlinked the AtCoder account {markdown.escape(removed.handle)} '
                 f'from <@{removed.user_id}>.'
             ),
         )
@@ -638,13 +639,9 @@ async def _reply(ctx: commands.Context[Any], embed: discord.Embed) -> None:
     await ctx.send(embed=embed, ephemeral=True)
 
 
-def _escape(text: str) -> str:
-    return discord.utils.escape_markdown(text)
-
-
 def _account_link(platform: str, handle: str) -> str:
     """``handle`` linked to its profile page on ``platform``."""
-    return f'[{_escape(handle)}]({link_platform(platform).url_for(handle)})'
+    return markdown.link(handle, link_platform(platform).url_for(handle))
 
 
 def _instructions(challenge: LinkChallenge) -> discord.Embed:
@@ -664,7 +661,7 @@ def _instructions(challenge: LinkChallenge) -> discord.Embed:
         ]
     )
     return info_embed(
-        f'Link your {platform.name} account {_escape(challenge.handle)}', steps
+        f'Link your {platform.name} account {markdown.escape(challenge.handle)}', steps
     )
 
 
@@ -713,7 +710,7 @@ def _account_embed(
     platform = link_platform(account.platform)
     snapshot = account.snapshot
     embed = discord.Embed(
-        title=f'{platform.name}: {_escape(account.handle)}',
+        title=f'{platform.name}: {markdown.escape(account.handle)}',
         url=account.url,
         color=_color(account.platform, snapshot),
     )

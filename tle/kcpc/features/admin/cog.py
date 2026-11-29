@@ -30,6 +30,7 @@ from tle.kcpc.core.migrations import schema_version
 from tle.kcpc.core.scheduler import JobStatus
 from tle.kcpc.core.settings import FeatureSettings, FeatureSpec
 from tle.kcpc.core.timeutil import discord_timestamp
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -433,7 +434,7 @@ def _describe_job(job: JobStatus) -> str:
         f'Failures: {job.failures}',
     ]
     if job.last_error is not None:
-        lines.append(f'Last error: {_code(job.last_error)}')
+        lines.append(f'Last error: {markdown.code(job.last_error)}')
     return '\n'.join(lines)
 
 
@@ -445,10 +446,5 @@ def _describe_skip(record: DeliveryRecord) -> str:
     reason = record.reason or 'no reason given'
     return (
         f'{discord_timestamp(record.claimed_at, "R")} · {record.feature} · '
-        f'{_code(reason)} · {_code(record.key)}'
+        f'{markdown.code(reason)} · {markdown.code(record.key)}'
     )
-
-
-def _code(text: str) -> str:
-    """``text`` as inline code; backticks would end it early, so they go."""
-    return '`' + text.replace('`', "'") + '`'

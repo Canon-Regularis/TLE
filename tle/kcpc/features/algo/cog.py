@@ -34,7 +34,6 @@ from tle.kcpc.core.schedule import Monthly
 from tle.kcpc.core.scheduler import ScheduledJob
 from tle.kcpc.core.settings import FeatureSettings
 from tle.kcpc.core.timeutil import discord_timestamp
-from tle.kcpc.features.algo import markdown
 from tle.kcpc.features.algo.repo import AlgoPick, AlgoRepo
 from tle.kcpc.features.algo.service import (
     ALGO,
@@ -48,6 +47,7 @@ from tle.kcpc.features.algo.service import (
     post_key,
     read_links,
 )
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -346,7 +346,7 @@ class KcpcAlgo(KcpcCog):
         refused = await self._refused_earlier(result)
         if refused is not None:  # handled already, but never out
             return alert_embed(
-                _REFUSED_EARLIER.format(post=post, reason=_code(refused))
+                _REFUSED_EARLIER.format(post=post, reason=markdown.code(refused))
             )
         text = _describe_post(result, post, subject)
         if (
@@ -434,7 +434,7 @@ class KcpcAlgo(KcpcCog):
         record = await self.services.ledger.get(post_key(pick))
         if record is None:
             return f'{topic}\n{_NOT_POSTED_YET}'
-        reason = _code(record.reason or 'no reason given')
+        reason = markdown.code(record.reason or 'no reason given')
         return f'{topic}\n{_POST_STATES[record.status].format(reason=reason)}'
 
     async def _posted_at(self, pick: AlgoPick) -> datetime:
@@ -476,9 +476,9 @@ def _describe_post(result: PostResult, post: str, subject: str) -> str:
         if reason == _GUILD_UNAVAILABLE:
             reason = _TRY_AGAIN
         else:
-            reason = _CHECK_CHANNEL.format(reason=_code(reason))
+            reason = _CHECK_CHANNEL.format(reason=markdown.code(reason))
     elif result.outcome is PublishOutcome.SKIPPED:
-        reason = _code(reason)
+        reason = markdown.code(reason)
     return template.format(post=post, subject=subject, reason=reason)
 
 
@@ -502,8 +502,3 @@ def _when(moment: datetime) -> str:
 
 def _bold(text: str) -> str:
     return f'**{markdown.escape(text)}**'
-
-
-def _code(text: str) -> str:
-    """``text`` as inline code; backticks would end it early, so they go."""
-    return '`' + text.replace('`', "'") + '`'

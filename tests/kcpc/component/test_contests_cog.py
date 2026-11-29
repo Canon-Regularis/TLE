@@ -1393,7 +1393,7 @@ async def test_platforms_sets_the_platforms_the_server_follows(
     [
         (
             'codeforces hackerrank `cf`',
-            'Unknown platforms: `cf`, `hackerrank`. Choose from: codeforces, '
+            'Unknown platforms: `` `cf` ``, `hackerrank`. Choose from: codeforces, '
             'atcoder, codechef, leetcode, topcoder, icpc, manual.',
         ),
         (

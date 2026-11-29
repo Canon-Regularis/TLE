@@ -15,7 +15,7 @@ import discord
 from discord.ext import commands
 
 from tle.kcpc.core.errors import ExternalServiceError, KcpcDisabledError, KcpcUserError
-from tle.util import codeforces_api as cf, handle_linking
+from tle.util import codeforces_api as cf, handle_linking, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +102,7 @@ async def link(
         )
         raise RankRoleRefused(
             'Your Codeforces account '
-            f'{discord.utils.escape_markdown(user.handle)} is linked, but Discord '
+            f'{markdown.escape(user.handle)} is linked, but Discord '
             "didn't let me change your rank roles. Ask an admin to check that I "
             'have the Manage Roles permission and that my highest role is above '
             'the rank roles.'
@@ -113,7 +113,9 @@ async def _fetch_user(handle: str) -> cf.User:
     try:
         (user,) = await cf.user.info(handles=[handle])
     except cf.HandleNotFoundError:
-        raise KcpcUserError(f'No Codeforces user called {handle}.') from None
+        raise KcpcUserError(
+            f'No Codeforces user called {markdown.escape(handle)}.'
+        ) from None
     # TLE's client lets its session's timeout through uncaught.
     except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
         raise ExternalServiceError('Codeforces', _NOT_RESPONDING) from exc

@@ -57,7 +57,6 @@ from tle.kcpc.core.schedule import Every, Weekly
 from tle.kcpc.core.scheduler import ScheduledJob
 from tle.kcpc.core.settings import FeatureSettings
 from tle.kcpc.core.timeutil import discord_timestamp
-from tle.kcpc.features.problems import markdown
 from tle.kcpc.features.problems.catalog import (
     ATCODER,
     CODEFORCES,
@@ -77,6 +76,7 @@ from tle.kcpc.features.problems.editorials import (
     SolutionLink,
     solution_links,
 )
+from tle.kcpc.features.problems.links import LINK_LIMIT, fits, link as limited_link
 from tle.kcpc.features.problems.randomizer import (
     DifficultyChoice,
     Pick,
@@ -114,6 +114,7 @@ from tle.kcpc.features.problems.weekly import (
 )
 from tle.kcpc.platforms.atcoder.editorials import AtCoderEditorialsClient
 from tle.kcpc.platforms.atcoder.problems import AtCoderProblemsClient
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +170,7 @@ _WIDENED = (
 )
 _BAD_LINK = 'The link must be a web address starting with https:// or http://.'
 _LONG_LINK = (
-    f'The link is too long: it can be at most {markdown.LINK_LIMIT} characters, '
+    f'The link is too long: it can be at most {LINK_LIMIT} characters, '
     'so that posts and replies can show it.'
 )
 _BAD_WEEK = "Give the week as its Friday's date, YYYY-MM-DD, such as 2026-10-09."
@@ -679,7 +680,7 @@ class KcpcProblems(KcpcCog):
             guild.id,
             row.week,
         )
-        shown = markdown.link('this link', link)
+        shown = limited_link('this link', link)
         text = f'The solution post of {title} will link {shown}.'
         due = self._schedule.next_after(row.slot)
         if due > self.services.clock.now():
@@ -914,7 +915,7 @@ class KcpcProblems(KcpcCog):
             f'**Difficulty:** {self._weekly.difficulty(row)}',
         ]
         if row.topic is not None:
-            lines.append(f'**Topic:** {row.topic}')
+            lines.append(f'**Topic:** {markdown.escape(row.topic)}')
         lines.append(f'**Posted:** {_when(await self._posted_at(row))}')
         if self._solution_out(row, now):
             links = ' · '.join(_solution_text(link) for link in solution_links(row))
@@ -922,7 +923,7 @@ class KcpcProblems(KcpcCog):
         else:
             lines.append(f'**Solution:** {_when(self._solution_due(row))}')
         message = OutgoingMessage(
-            title=f'Weekly problem: {_title(row)}',
+            title=f'Weekly problem: {markdown.escape(_title(row))}',
             description='\n'.join(lines),
             url=row.url,
             footer=FOOTER,
@@ -951,10 +952,10 @@ class KcpcProblems(KcpcCog):
         out, its solution.
         """
         title = _title(row)
-        problem = markdown.link(title, row.url)
+        problem = limited_link(title, row.url)
         if self._solution_out(row, now):
             first = solution_links(row)[0]
-            solution = markdown.link(first.label, first.url)
+            solution = limited_link(first.label, first.url)
         else:
             solution = f'solution {discord_timestamp(self._solution_due(row), "R")}'
         return f'`{row.week}` {problem} · {solution}'
@@ -1014,7 +1015,7 @@ class KcpcProblems(KcpcCog):
         can be told now.
         """
         if queued.solution_url is not None:
-            link = markdown.link('the link you gave', queued.solution_url)
+            link = limited_link('the link you gave', queued.solution_url)
             return _ADMINS_LINK.format(link=link)
         if queued.source == CODEFORCES:
             return _CONTEST_PAGE
@@ -1032,7 +1033,7 @@ class KcpcProblems(KcpcCog):
         best = None if editorials is None else editorials.best()
         if best is None:
             return _NO_EDITORIAL_YET
-        link = markdown.link('official editorial', best.url)
+        link = limited_link('official editorial', best.url)
         return _EDITORIAL_FOUND.format(link=link)
 
     async def _exclusion(
@@ -1235,7 +1236,8 @@ def _picked_message(
     lines = [f'**Difficulty:** {difficulty}']
     if problem.tags:
         # Hidden: a problem's tags give its ideas away.
-        lines.append(f'**Topics:** ||{", ".join(problem.tags)}||')
+        tags = ', '.join(markdown.escape(tag) for tag in problem.tags)
+        lines.append(f'**Topics:** ||{tags}||')
     if problem.solved_count is not None:
         people = 'person' if problem.solved_count == 1 else 'people'
         lines.append(f'**Solved by:** {problem.solved_count} {people}')
@@ -1243,7 +1245,7 @@ def _picked_message(
         window = window_of(problem.platform, picked.distance)
         lines.append(_WIDENED.format(rating=wanted.rating, window=window))
     return OutgoingMessage(
-        title=problem.title,
+        title=markdown.escape(problem.title),
         description='\n'.join(lines),
         url=problem.url,
         footer=footer,
@@ -1271,7 +1273,9 @@ def _post_now_reply(
         post = f"this week's problem, {title}"
         subject = f"This week's problem, {title},"
         if refused is not None:  # handled already, but never out
-            lines.append(_REFUSED_EARLIER.format(post=post, reason=_code(refused)))
+            lines.append(
+                _REFUSED_EARLIER.format(post=post, reason=markdown.code(refused))
+            )
         else:
             lines.append(_describe_post(report.problem, post, subject))
     elif unpicked is not None:
@@ -1297,9 +1301,9 @@ def _describe_post(result: PostResult, post: str, subject: str) -> str:
         if reason == _GUILD_UNAVAILABLE:
             reason = _TRY_AGAIN
         else:
-            reason = _CHECK_CHANNEL.format(reason=_code(reason))
+            reason = _CHECK_CHANNEL.format(reason=markdown.code(reason))
     elif result.outcome is PublishOutcome.SKIPPED:
-        reason = _code(reason)
+        reason = markdown.code(reason)
     return template.format(post=post, subject=subject, reason=reason)
 
 
@@ -1326,7 +1330,7 @@ def _this_week(row: WeeklyProblem | None, in_lookback: bool) -> str:
     if row is None:
         return _NOTHING_YET
     title = _title(row)
-    problem = markdown.link(title, row.url)
+    problem = limited_link(title, row.url)
     return f'{problem}\n**Solution:** {_solution_status(row, in_lookback)}'
 
 
@@ -1340,10 +1344,10 @@ def _solution_status(row: WeeklyProblem, in_lookback: bool) -> str:
         return _SOLUTION_TOO_OLD
     if row.solution_url is not None:
         if row.solution_set_by is not None:
-            link = markdown.link('this link', row.solution_url)
+            link = limited_link('this link', row.solution_url)
             return _ADMINS_SOLUTION.format(link=link, admin=row.solution_set_by)
         # Only AtCoder's editorials are found by the bot.
-        link = markdown.link('official editorial', row.solution_url)
+        link = limited_link('official editorial', row.solution_url)
         return _FOUND_EDITORIAL.format(link=link)
     if row.source == ATCODER:
         return _TASK_EDITORIALS_UNTIL
@@ -1356,7 +1360,7 @@ def _next_problem(plan: WeeklyPlan) -> str:
     if queued is None:
         return _NEXT_FROM_ROTATION.format(entry=describe_entry(plan.entry))
     title = _queued_title(queued)
-    problem = markdown.link(title, queued.url)
+    problem = limited_link(title, queued.url)
     return f'{problem}, queued by <@{queued.queued_by}>'
 
 
@@ -1446,9 +1450,9 @@ def _with_more(lines: Sequence[str], more: int) -> str:
 def _solution_text(link: SolutionLink) -> str:
     """A link to a solution, as /weekly shows it."""
     if link.label == CONTEST_MATERIALS:
-        page = markdown.link('the contest page', link.url)
+        page = limited_link('the contest page', link.url)
         return f'Codeforces lists the editorial under **Contest materials** on {page}.'
-    return markdown.link(link.label, link.url)
+    return limited_link(link.label, link.url)
 
 
 def _title(row: WeeklyProblem) -> str:
@@ -1465,11 +1469,6 @@ def _when(moment: datetime) -> str:
 
 def _bold(text: str) -> str:
     return f'**{markdown.escape(text)}**'
-
-
-def _code(text: str) -> str:
-    """``text`` as inline code; backticks would end it early, so they go."""
-    return '`' + text.replace('`', "'") + '`'
 
 
 def _week(text: str) -> date:
@@ -1493,7 +1492,7 @@ def _web_link(text: str | None) -> str | None:
         return None
     if any(char.isspace() or not char.isprintable() for char in url):
         raise KcpcUserError(_BAD_LINK)
-    if not markdown.fits(url):
+    if not fits(url):
         raise KcpcUserError(_LONG_LINK)
     try:
         parts = urlsplit(url)

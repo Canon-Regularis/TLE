@@ -43,7 +43,6 @@ from tle.kcpc.core.publishing import PublishOutcome, Publisher
 from tle.kcpc.core.schedule import Weekly
 from tle.kcpc.core.settings import GuildSettingsRepo
 from tle.kcpc.core.timeutil import discord_timestamp
-from tle.kcpc.features.problems import markdown
 from tle.kcpc.features.problems.catalog import (
     ATCODER,
     CODEFORCES,
@@ -60,6 +59,7 @@ from tle.kcpc.features.problems.editorials import (
     EditorialFinder,
     solution_links,
 )
+from tle.kcpc.features.problems.links import link as limited_link
 from tle.kcpc.features.problems.repo import (
     AUTO,
     QUEUED,
@@ -74,6 +74,7 @@ from tle.kcpc.features.problems.rotation import (
 )
 from tle.kcpc.features.problems.settings import WEEKLY, WeeklySettings, weekly_settings
 from tle.kcpc.features.problems.topics import ANY, KNOWN_TAGS, Topic, resolve_topic
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -515,13 +516,13 @@ class WeeklyService:
             f'**Difficulty:** {self.difficulty(row)}',
         ]
         if row.topic is not None:
-            lines.append(f'**Topic:** {row.topic}')
+            lines.append(f'**Topic:** {markdown.escape(row.topic)}')
         lines.append(
             f'**Solution:** {discord_timestamp(solution_at, "F")} '
             f'({discord_timestamp(solution_at, "R")})'
         )
         return OutgoingMessage(
-            title=f'Weekly problem: {_title(row)}',
+            title=f'Weekly problem: {markdown.escape(_title(row))}',
             description='\n'.join(lines),
             url=row.url,
             footer=FOOTER,
@@ -791,17 +792,17 @@ def _solution_post(row: WeeklyProblem) -> OutgoingMessage:
     """The post of ``row``'s solution, which mentions no one."""
     links = solution_links(row)
     title = _title(row)
-    lines = [f"Last week's problem: {markdown.link(title, row.url)}"]
+    lines = [f"Last week's problem: {limited_link(title, row.url)}"]
     for link in links:
         if link.label == CONTEST_MATERIALS:
-            page = markdown.link('the contest page', link.url)
+            page = limited_link('the contest page', link.url)
             lines.append(
                 f'Codeforces lists the editorial under **Contest materials** on {page}.'
             )
         else:
-            lines.append(markdown.link(link.label, link.url))
+            lines.append(limited_link(link.label, link.url))
     return OutgoingMessage(
-        title=f'Solution: {title}',
+        title=f'Solution: {markdown.escape(title)}',
         description='\n'.join(lines),
         url=links[0].url,
         footer=FOOTER,
@@ -814,7 +815,7 @@ def _title(row: WeeklyProblem) -> str:
 
 
 def _no_candidate(platform: str, entry: RotationEntry, topic: str) -> str:
-    about = '' if topic == ANY else f' about {topic}'
+    about = '' if topic == ANY else f' about {markdown.escape(topic)}'
     return _NO_CANDIDATE.format(
         band=entry.band.value, platform=platform_name(platform), topic=about
     )

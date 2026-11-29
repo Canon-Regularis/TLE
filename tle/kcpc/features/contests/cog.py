@@ -88,7 +88,7 @@ from tle.kcpc.platforms.atcoder.contests import AtCoderContestsClient
 from tle.kcpc.platforms.atcoder.profile import AtCoderProfileClient
 from tle.kcpc.platforms.clist import ClistClient
 from tle.kcpc.platforms.icpc import IcpcClient
-from tle.util import codeforces_api as cf, events
+from tle.util import codeforces_api as cf, events, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -467,7 +467,7 @@ class KcpcContests(KcpcCog):
         await _reply(
             ctx,
             success_embed(
-                f'Added **{contest.name}** (ID {contest.contest_id}). '
+                f'Added **{markdown.escape(contest.name)}** (ID {contest.contest_id}). '
                 f'{_timing(begins, end)}'
             ),
         )
@@ -512,7 +512,8 @@ class KcpcContests(KcpcCog):
         )
         await self._after_change()
         timing = _timing(begins, updated.end)
-        await _reply(ctx, success_embed(f'**{updated.name}**: {timing}'))
+        name = markdown.escape(updated.name)
+        await _reply(ctx, success_embed(f'**{name}**: {timing}'))
 
     @commands.hybrid_command(name='remove', brief='Remove a club contest')  # type: ignore[arg-type]
     @app_commands.describe(contest='The club contest: pick one as you type')
@@ -535,8 +536,8 @@ class KcpcContests(KcpcCog):
         await _reply(
             ctx,
             success_embed(
-                f'Removed **{removed.name}**. Members who were reminded of it '
-                'are told it is cancelled.'
+                f'Removed **{markdown.escape(removed.name)}**. Members who were '
+                'reminded of it are told it is cancelled.'
             ),
         )
 
@@ -832,8 +833,8 @@ class KcpcContests(KcpcCog):
         start = parse_local_datetime(text, services.settings.tz)
         if start <= services.clock.now():
             raise KcpcUserError(
-                f'{text.strip()} has passed. Give a time in the future, in club '
-                f'time ({services.settings.kcpc_timezone}).'
+                f'{markdown.escape(text.strip())} has passed. Give a time in the '
+                f'future, in club time ({services.settings.kcpc_timezone}).'
             )
         return start
 
@@ -1046,7 +1047,7 @@ def _platform_keys(text: str) -> tuple[str, ...]:
         raise KcpcUserError(f'Name at least one platform: {", ".join(PLATFORMS)}.')
     unknown = sorted(keys.difference(PLATFORMS))
     if unknown:
-        listed = ', '.join(f'`{key.replace("`", "")}`' for key in unknown)
+        listed = ', '.join(markdown.code(key) for key in unknown)
         raise KcpcUserError(
             f'Unknown platforms: {listed}. Choose from: {", ".join(PLATFORMS)}.'
         )

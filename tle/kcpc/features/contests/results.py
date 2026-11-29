@@ -95,7 +95,7 @@ from tle.kcpc.platforms.codeforces import (
     rank_name,
     rating_changes,
 )
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +136,6 @@ _WENT_OUT = frozenset(
     {PublishOutcome.SENT, PublishOutcome.PENDING, PublishOutcome.ALREADY_HANDLED}
 )
 _POSTED = frozenset({DeliveryStatus.SENT, DeliveryStatus.CLAIMED})
-# The characters that Discord's markdown gives a meaning to within a line.
-_MARKDOWN = re.compile(r'([\\\[\]*_~`|])')
 
 # (user_id, handle) of each member of the server with the given ID who linked
 # a handle on the given platform.
@@ -783,7 +781,7 @@ def results_post(
     if hidden:
         lines.append(f'…and {hidden} more')
     return OutgoingMessage(
-        title=f'Results: {record.name}',
+        title=f'Results: {markdown.escape(record.name)}',
         description='\n'.join(lines),
         url=record.url,
         footer=FOOTER,
@@ -794,8 +792,8 @@ def results_post(
 def _member_line(platform: str, user_id: int, entry: ResultEntry) -> str:
     """'**12.** <@id> [handle](profile): 1500 → 1623 (**+123**), ...'."""
     url = CODEFORCES_PROFILE_URL if platform == CODEFORCES else ATCODER_PROFILE_URL
-    handle = _MARKDOWN.sub(r'\\\1', entry.handle)
-    line = f'<@{user_id}> [{handle}]({url.format(handle=entry.handle)}): '
+    profile = markdown.link(entry.handle, url.format(handle=entry.handle))
+    line = f'<@{user_id}> {profile}: '
     if entry.place is not None:
         line = f'**{entry.place}.** {line}'
     new, old = entry.new_rating, entry.old_rating

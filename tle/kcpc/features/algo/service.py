@@ -38,9 +38,9 @@ from tle.kcpc.core.messages import OutgoingMessage
 from tle.kcpc.core.publishing import PublishOutcome, Publisher
 from tle.kcpc.core.schedule import Monthly
 from tle.kcpc.core.settings import GuildSettingsRepo
-from tle.kcpc.features.algo import markdown
 from tle.kcpc.features.algo.catalog import ALGO_TOPICS, AlgoTopic
 from tle.kcpc.features.algo.repo import AlgoPick, AlgoRepo
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
