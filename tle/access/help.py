@@ -39,7 +39,7 @@ from tle.access.rules import (
     satisfies,
 )
 from tle.access.service import OFF_TEXT, AccessService
-from tle.util import discord_common
+from tle.util import discord_common, markdown
 from tle.util.paginator import Page, paginate
 
 log = logging.getLogger(__name__)
@@ -951,11 +951,7 @@ def _fit(text: str, limit: int) -> str:
     return text if len(text) <= limit else f'{text[: limit - 1]}…'
 
 
-def _code(text: str) -> str:
-    """``text`` in a code span."""
-    if '`' in text:
-        return f'`` {text} ``'
-    return f'`{text}`'
+_code = markdown.code
 
 
 def _lower_first(text: str) -> str:

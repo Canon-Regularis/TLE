@@ -7,6 +7,7 @@ and names are looked up by discord.py's own converter, in a real
 by calling their callbacks, as discord.py does once it has parsed the arguments.
 """
 
+import re
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -583,7 +584,9 @@ def teamrate(
         composed.clear()
         ctx.send.reset_mock()
         await Codeforces.teamrate.callback(Codeforces(MagicMock()), ctx, *args)
-        return ctx.send.await_args.kwargs['embed'].title, list(composed)
+        title = ctx.send.await_args.kwargs['embed'].title
+        # As Discord shows it: escaped, so that * and _ show as typed.
+        return re.sub(r'\\(.)', r'\1', title), list(composed)
 
     return teamrate
 

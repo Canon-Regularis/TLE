@@ -16,6 +16,7 @@ from tle.util import (
     codeforces_common as cf_common,
     discord_common,
     graph_common as gc,
+    markdown,
     paginator,
     table,
 )
@@ -186,8 +187,9 @@ class DuelChallengeView(discord.ui.View):
             return
 
         problem = self.bot.cf_cache.problem_cache.problem_by_name[self.problem_name]
-        title = f'{problem.index}. {problem.name}'
-        desc = self.bot.cf_cache.contest_cache.get_contest(problem.contestId).name
+        title = markdown.escape(f'{problem.index}. {problem.name}')
+        contest = self.bot.cf_cache.contest_cache.get_contest(problem.contestId)
+        desc = markdown.escape(contest.name)
         embed = discord.Embed(title=title, url=problem.url, description=desc)
         embed.add_field(name='Rating', value=problem.rating)
         await channel.send(
@@ -304,17 +306,17 @@ class Dueling(commands.Cog):
         winner_cf = await self._get_cf_user(winner.id, guild_id)
         loser_cf = await self._get_cf_user(loser.id, guild_id)
         desc = (
-            f'Rating change after **[{winner_cf.handle}]({winner_cf.url})**'
-            f' vs **[{loser_cf.handle}]({loser_cf.url})**:'
+            f'Rating change after **{markdown.link(winner_cf.handle, winner_cf.url)}**'
+            f' vs **{markdown.link(loser_cf.handle, loser_cf.url)}**:'
         )
         embed = discord_common.cf_color_embed(description=desc)
         embed.add_field(
-            name=f'{winner.display_name}',
+            name=markdown.escape(winner.display_name),
             value=f'{winner_r} -> {winner_r + delta}',
             inline=False,
         )
         embed.add_field(
-            name=f'{loser.display_name}',
+            name=markdown.escape(loser.display_name),
             value=f'{loser_r} -> {loser_r - delta}',
             inline=False,
         )
@@ -580,8 +582,9 @@ class Dueling(commands.Cog):
             )
 
         problem = self.bot.cf_cache.problem_cache.problem_by_name[name]
-        title = f'{problem.index}. {problem.name}'
-        desc = self.bot.cf_cache.contest_cache.get_contest(problem.contestId).name
+        title = markdown.escape(f'{problem.index}. {problem.name}')
+        contest = self.bot.cf_cache.contest_cache.get_contest(problem.contestId)
+        desc = markdown.escape(contest.name)
         embed = discord.Embed(title=title, url=problem.url, description=desc)
         embed.add_field(name='Rating', value=problem.rating)
         await ctx.send(
@@ -799,7 +802,7 @@ class Dueling(commands.Cog):
         rank_color = rank.color_embed if rank else None
         desc = (
             f'Duelist profile of {rank_title} {member.mention}'
-            f' aka **[{user.handle}]({user.url})**'
+            f' aka **{markdown.link(user.handle, user.url)}**'
         )
         embed = discord.Embed(description=desc, color=rank_color)
         embed.add_field(name='Rating', value=rating, inline=True)
@@ -826,8 +829,9 @@ class Dueling(commands.Cog):
             loser = await self._get_cf_user(loser_id, ctx.guild.id)
             problem = self.bot.cf_cache.problem_cache.problem_by_name[problem_name]
             return (
-                f'**[{problem.name}]({problem.url})** [{problem.rating}]'
-                f' versus [{loser.handle}]({loser.url}) {when} in {duel_time}'
+                f'**{markdown.link(problem.name, problem.url)}** [{problem.rating}]'
+                f' versus {markdown.link(loser.handle, loser.url)}'
+                f' {when} in {duel_time}'
             )
 
         if wins:
@@ -864,18 +868,21 @@ class Dueling(commands.Cog):
                     challenger if winner == Winner.CHALLENGER else challengee, guild_id
                 )
                 return (
-                    f'{idstr if show_id else str()}[{name}]({problem.url})'
-                    f' [{problem.rating}] won by [{winner.handle}]({winner.url})'
-                    f' vs [{loser.handle}]({loser.url}) {when} in {duel_time}'
+                    f'{idstr if show_id else str()}{markdown.link(name, problem.url)}'
+                    f' [{problem.rating}] won by'
+                    f' {markdown.link(winner.handle, winner.url)}'
+                    f' vs {markdown.link(loser.handle, loser.url)}'
+                    f' {when} in {duel_time}'
                 )
             else:
                 challenger = await self._get_cf_user(challenger, guild_id)
                 challengee = await self._get_cf_user(challengee, guild_id)
                 return (
-                    f'{idstr if show_id else str()}[{name}]({problem.url})'
+                    f'{idstr if show_id else str()}{markdown.link(name, problem.url)}'
                     f' [{problem.rating}] drawn by'
-                    f' [{challenger.handle}]({challenger.url}) and'
-                    f' [{challengee.handle}]({challengee.url}) {when} after {duel_time}'
+                    f' {markdown.link(challenger.handle, challenger.url)} and'
+                    f' {markdown.link(challengee.handle, challengee.url)}'
+                    f' {when} after {duel_time}'
                 )
 
         async def make_page(chunk: Sequence[Any]) -> tuple[str, discord.Embed]:
@@ -925,9 +932,9 @@ class Dueling(commands.Cog):
                     losses += 1
             else:
                 draws += 1
-        message = discord.utils.escape_mentions(
-            f'`{member1.display_name}` ({wins}/{draws}/{losses})'
-            f' `{member2.display_name}`'
+        message = (
+            f'{markdown.code(member1.display_name)} ({wins}/{draws}/{losses})'
+            f' {markdown.code(member2.display_name)}'
         )
         pages = await self._paginate_duels(data, message, ctx.guild.id, False)
         await paginator.paginate(
@@ -952,9 +959,7 @@ class Dueling(commands.Cog):
         assert isinstance(ctx.author, discord.Member)
         member = member or ctx.author
         data = await self.bot.user_db.get_duels(member.id)
-        message = discord.utils.escape_mentions(
-            f'Finished duels of `{member.display_name}`'
-        )
+        message = f'Finished duels of {markdown.code(member.display_name)}'
         pages = await self._paginate_duels(data, message, ctx.guild.id, False)
         await paginator.paginate(
             ctx.channel,
@@ -1029,9 +1034,9 @@ class Dueling(commands.Cog):
             challenger = await self._get_cf_user(challenger, ctx.guild.id)
             challengee = await self._get_cf_user(challengee, ctx.guild.id)
             return (
-                f'[{challenger.handle}]({challenger.url})'
-                f' vs [{challengee.handle}]({challengee.url}):'
-                f' [{name}]({problem.url}) [{problem.rating}] {when}'
+                f'{markdown.link(challenger.handle, challenger.url)}'
+                f' vs {markdown.link(challengee.handle, challengee.url)}:'
+                f' {markdown.link(name, problem.url)} [{problem.rating}] {when}'
             )
 
         async def make_page(chunk: Sequence[Any]) -> tuple[str, discord.Embed]:
@@ -1100,12 +1105,12 @@ class Dueling(commands.Cog):
                 rating_str = f'{rating} ({duel_rank.title_abbr if duel_rank else "?"})'
                 t += table.Data(
                     _PER_PAGE * page_num + index,
-                    f'{member.display_name}',
+                    member.display_name,
                     handle,
                     rating_str,
                 )
 
-            table_str = f'```\n{t}\n```'
+            table_str = markdown.code_block(str(t))
             embed = discord_common.cf_color_embed(description=table_str)
             return 'List of duelists', embed
 

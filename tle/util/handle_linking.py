@@ -16,7 +16,7 @@ import discord
 from discord.ext import commands
 
 from tle import constants
-from tle.util import codeforces_api as cf, db, discord_common
+from tle.util import codeforces_api as cf, db, discord_common, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ def role_for_rank(guild: discord.Guild, rank: cf.Rank) -> discord.Role | None:
     role = discord.utils.get(guild.roles, name=rank.title)
     if role is None:
         raise HandleLinkError(
-            f'Role for rank `{rank.title}` not present in the server.'
+            f'Role for rank {markdown.code(rank.title)} not present in the server.'
         )
     return role
 
@@ -81,7 +81,8 @@ async def link_handle(
         await user_db.set_handle(member.id, guild.id, user.handle)
     except db.UniqueConstraintFailed as exc:
         raise HandleTakenError(
-            f'The handle `{user.handle}` is already associated with another user.'
+            f'The handle {markdown.code(user.handle)} is already associated with '
+            'another user.'
         ) from exc
     await user_db.cache_cf_user(user)
     await update_member_rank_role(

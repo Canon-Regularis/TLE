@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import discord
 from discord.ext import commands
 
-from tle.util import ansi, discord_common
+from tle.util import ansi, discord_common, markdown
 
 root_logger = logging.getLogger()
 logger = logging.getLogger(__name__)
@@ -83,6 +83,7 @@ def _block(text: str, color: str, limit: int = MESSAGE_LIMIT) -> str:
     traceback shows the last exception, with a ``CUT_LINE`` between them;
     ``CUT_NOTE`` follows the block.
     """
+    text = markdown.code_block_text(text)
     whole = f'```ansi\n{color}{text}{ansi.RESET}```'
     if len(whole) <= limit:
         return whole
@@ -421,7 +422,7 @@ class Logging(commands.Cog, logging.Handler):
         message_content = getattr(record, 'message_content', None)
         jump_url = getattr(record, 'jump_url', None)
         if message_content:
-            context.append(f'Original Command: {message_content}')
+            context.append(f'Original Command: {markdown.escape(message_content)}')
         if jump_url:
             context.append(f'Jump Url: {jump_url}')
         if note is None:

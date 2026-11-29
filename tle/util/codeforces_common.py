@@ -14,7 +14,7 @@ import discord
 from discord.ext import commands
 
 from tle import constants
-from tle.util import codeforces_api as cf, db, events
+from tle.util import codeforces_api as cf, db, events, markdown
 from tle.util.cache import CacheSystem, ContestNotFound
 
 logger = logging.getLogger(__name__)
@@ -190,13 +190,15 @@ class HandleCountOutOfBoundsError(ResolveHandleError):
 
 class FindMemberFailedError(ResolveHandleError):
     def __init__(self, member: str) -> None:
-        super().__init__(f'Unable to convert `{member}` to a server member')
+        super().__init__(
+            f'Unable to convert {markdown.code(member)} to a server member'
+        )
 
 
 class AmbiguousMemberError(ResolveHandleError):
     def __init__(self, name: str) -> None:
         super().__init__(
-            f'More than one member is called {discord.utils.escape_markdown(name)}.'
+            f'More than one member is called {markdown.escape(name)}.'
             ' Put ! before a mention of the one you mean, or before their ID.'
         )
 
@@ -414,7 +416,7 @@ def parse_date(arg: str) -> float:
             raise ValueError
         return time.mktime(datetime.datetime.strptime(arg, fmt).timetuple())
     except ValueError:
-        raise ParamParseError(f'{arg} is an invalid date argument')
+        raise ParamParseError(f'{markdown.code(arg)} is an invalid date argument')
 
 
 def parse_tags(args: Iterable[str], *, prefix: str) -> list[str]:
@@ -479,7 +481,9 @@ class SubFilter:
                 self.dlo = max(self.dlo, parse_date(arg[3:]))
             elif arg[0:3] in ['r<=', 'r>=']:
                 if len(arg) < 4:
-                    raise ParamParseError(f'{arg} is an invalid rating argument')
+                    raise ParamParseError(
+                        f'{markdown.code(arg)} is an invalid rating argument'
+                    )
                 elif arg[1] == '>':
                     self.rlo = max(self.rlo, int(arg[3:]))
                 else:

@@ -43,6 +43,7 @@ PURGATORY_ROLE_ID = 1_400_000_000_000_000_003
 EXPERT_ROLE_ID = 1_400_000_000_000_000_004
 BOT_ROLE_ID = 1_400_000_000_000_000_009
 HANDLE = 'Fake_Coder'  # a made-up account
+SHOWN_HANDLE = r'Fake\_Coder'  # as Discord's markdown needs it
 CONTEST_ID = 1950
 # The bot's highest role is at this position.
 BOT_POSITION = 10
@@ -402,7 +403,7 @@ async def test_handle_rget_finds_who_linked_a_handle(
 
     assert replies(ctx) == [
         f'Handle for {other.mention} is currently set to'
-        f' **[{HANDLE}](https://codeforces.com/profile/{HANDLE})**'
+        f' **[{SHOWN_HANDLE}](https://codeforces.com/profile/{HANDLE})**'
     ]
 
 
@@ -824,7 +825,7 @@ async def test_roleupdate_publish_of_a_contest_defers_before_asking_codeforces(
     heading, ranks, increases = ctx.send.await_args.kwargs['embeds']
     assert heading.title == 'Codeforces Round 1950'
     assert ranks.description == (
-        f'<@{MEMBER_ID}> [{HANDLE}](https://codeforces.com/profile/{HANDLE}):'
+        f'<@{MEMBER_ID}> [{SHOWN_HANDLE}](https://codeforces.com/profile/{HANDLE}):'
         ' Specialist \N{LONG RIGHTWARDS ARROW} Expert'
     )
     assert increases.author.name == 'Top rating increases'

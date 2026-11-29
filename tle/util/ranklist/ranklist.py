@@ -4,7 +4,7 @@ from typing import Any
 
 from discord.ext import commands
 
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, markdown
 from tle.util.codeforces_api import RanklistRow, make_from_dict
 from tle.util.handledict import HandleDict
 from tle.util.ranklist.rating_calculator import CodeforcesRatingCalculator
@@ -24,13 +24,15 @@ class RanklistError(commands.CommandError):
 
 class ContestNotRatedError(RanklistError):
     def __init__(self, contest: Any) -> None:
-        super().__init__(contest, f'`{contest.name}` is not rated')
+        super().__init__(contest, f'{markdown.code(contest.name)} is not rated')
 
 
 class HandleNotPresentError(RanklistError):
     def __init__(self, contest: Any, handle: str) -> None:
         super().__init__(
-            contest, f'Handle `{handle}`` not present in standings of `{contest.name}`'
+            contest,
+            f'Handle {markdown.code(handle)} not present in standings of '
+            f'{markdown.code(contest.name)}',
         )
         self.handle = handle
 
@@ -38,7 +40,8 @@ class HandleNotPresentError(RanklistError):
 class DeltasNotPresentError(RanklistError):
     def __init__(self, contest: Any) -> None:
         super().__init__(
-            contest, f'Rating changes for `{contest.name}` not calculated or set.'
+            contest,
+            f'Rating changes for {markdown.code(contest.name)} not calculated or set.',
         )
 
 

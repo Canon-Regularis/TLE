@@ -12,6 +12,8 @@ from typing import Any, NamedTuple, NoReturn
 import aiohttp
 from discord.ext import commands
 
+from tle.util import markdown
+
 # ruff: noqa: N815
 
 API_BASE_URL = 'https://codeforces.com/api/'
@@ -369,7 +371,9 @@ class HandleNotFoundError(TrueApiError):
     """An error caused by a handle not being found on Codeforces."""
 
     def __init__(self, comment: str, handle: str):
-        super().__init__(comment, f'Handle `{handle}` not found on Codeforces')
+        super().__init__(
+            comment, f'Handle {markdown.code(handle)} not found on Codeforces'
+        )
         self.handle = handle
 
 
@@ -377,7 +381,9 @@ class HandleInvalidError(TrueApiError):
     """An error caused by a handle not being valid on Codeforces."""
 
     def __init__(self, comment: str, handle: str):
-        super().__init__(comment, f'`{handle}` is not a valid Codeforces handle')
+        super().__init__(
+            comment, f'{markdown.code(handle)} is not a valid Codeforces handle'
+        )
         self.handle = handle
 
 
@@ -917,7 +923,9 @@ async def _resolve_redirect(handle: str) -> str | None:
                 # Ended up not on profile page, probably invalid handle
                 return None
             return str(redirected.split('/profile/')[-1])
-        raise CodeforcesApiError(f'Something went wrong trying to redirect {url}')
+        raise CodeforcesApiError(
+            f'Something went wrong trying to redirect {markdown.code(url)}'
+        )
 
 
 async def _resolve_handle_to_new_user(

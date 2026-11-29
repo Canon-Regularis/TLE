@@ -432,7 +432,8 @@ async def test_the_log_channel_pings_nobody() -> None:
     posts = channel.send.await_args_list
     texts = [post.args[0] for post in posts]
     assert texts[0] == (
-        'Original Command: ;duel challenge <@1234> <@&5678> @everyone\n'
+        r'Original Command: ;duel challenge \<@1234\> \<@&5678\> @everyone'
+        '\n'
         'Jump Url: https://discord.com/channels/1/2/3'
     )
     assert texts[1].startswith(f'```ansi\n{ANSI_RED}@everyone xxx')
@@ -993,11 +994,13 @@ async def test_a_summary_of_a_command_s_error_names_the_last_command(
 
     # The summary is one message, with the last command above its record.
     assert posted(channel) == [
-        'Original Command: ;duel challenge <@1>\n'
+        r'Original Command: ;duel challenge \<@1\>'
+        '\n'
         'Jump Url: https://discord.com/channels/1/2/1',
         block('Ignoring exception in command duel challenge:'),
         f'{repeated(2)}\n'
-        'Original Command: ;duel challenge <@3>\n'
+        r'Original Command: ;duel challenge \<@3\>'
+        '\n'
         'Jump Url: https://discord.com/channels/1/2/3\n'
         + block('Ignoring exception in command duel challenge:'),
         block('Something else'),

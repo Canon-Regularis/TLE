@@ -13,6 +13,9 @@ from matplotlib import pyplot as plt
 from tle import constants
 from tle.util import codeforces_api as cf
 
+# Labels hold names and handles as typed: a $ in one is text, not mathematics.
+matplotlib.rcParams['text.parse_math'] = False
+
 rating_color_cycler = cycler(
     'color', ['#5d4dff', '#009ccc', '#00ba6a', '#b99d27', '#cb2aff']
 )

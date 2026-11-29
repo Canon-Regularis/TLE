@@ -1034,7 +1034,9 @@ async def test_ratedvc_refuses_a_contest_it_cannot_score_before_asking_codeforce
     with pytest.raises(ContestCogError) as refused:
         await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID, make_member())
 
-    assert str(refused.value) == UNSCORABLE_RATED_VC_TEXT.format(name=CONTEST_NAME)
+    assert str(refused.value) == UNSCORABLE_RATED_VC_TEXT.format(
+        name=f'`{CONTEST_NAME}`'
+    )
     rating_changes.assert_not_awaited()
     ctx.command.reset_cooldown.assert_called_once_with(ctx)
 

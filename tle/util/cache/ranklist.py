@@ -7,7 +7,13 @@ from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from tle.util import codeforces_api as cf, codeforces_common as cf_common, events, tasks
+from tle.util import (
+    codeforces_api as cf,
+    codeforces_common as cf_common,
+    events,
+    markdown,
+    tasks,
+)
 from tle.util.cache._common import CacheError, _is_blacklisted, getUsersEffectiveRating
 from tle.util.ranklist import Ranklist, virtual
 
@@ -23,7 +29,9 @@ class RanklistCacheError(CacheError):
 
 class RanklistNotMonitored(RanklistCacheError):
     def __init__(self, contest: cf.Contest) -> None:
-        super().__init__(f'The ranklist for `{contest.name}` is not being monitored')
+        super().__init__(
+            f'The ranklist for {markdown.code(contest.name)} is not being monitored'
+        )
         self.contest = contest
 
 

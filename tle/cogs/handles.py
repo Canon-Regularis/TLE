@@ -22,6 +22,7 @@ from tle.util import (
     discord_common,
     events,
     handle_linking,
+    markdown,
     oauth,
     paginator,
     table,
@@ -222,12 +223,12 @@ def _make_profile_embed(
     if mode == 'set':
         desc = (
             f'Handle for {member.mention} successfully set to'
-            f' **[{user.handle}]({user.url})**'
+            f' **{markdown.link(user.handle, user.url)}**'
         )
     else:
         desc = (
             f'Handle for {member.mention} is currently set to'
-            f' **[{user.handle}]({user.url})**'
+            f' **{markdown.link(user.handle, user.url)}**'
         )
     if user.rating is None:
         embed = discord.Embed(description=desc)
@@ -266,7 +267,7 @@ def _make_pages(
                 f'{rating_str} ({rank.title_abbr})',
                 colors=colors,
             )
-        table_str = '```ansi\n' + str(t) + '\n```'
+        table_str = markdown.code_block(str(t), 'ansi')
         embed = discord_common.cf_color_embed(description=table_str)
         pages.append((title, embed))
         done += len(chunk)
@@ -275,7 +276,7 @@ def _make_pages(
 
 def _linked_handle_line(platform: str, handle: str, url: str) -> str:
     """'**Platform:** handle', the handle linked to its profile."""
-    return f'**{platform}:** [{discord.utils.escape_markdown(handle)}]({url})'
+    return f'**{platform}:** {markdown.link(handle, url)}'
 
 
 def _embed_batches(embeds: Sequence[discord.Embed]) -> list[list[discord.Embed]]:
@@ -456,8 +457,7 @@ class Handles(commands.Cog):
         if not lines:
             raise HandleCogError(f'{member.mention} has not linked any handles.')
         embed = discord_common.embed_neutral('\n'.join(lines))
-        name = discord.utils.escape_markdown(member.display_name)
-        embed.title = f'Handles of {name}'
+        embed.title = f'Handles of {markdown.escape(member.display_name)}'
         await ctx.send(embed=embed)
 
     async def _kcpc_handle_lines(
@@ -545,7 +545,7 @@ class Handles(commands.Cog):
                 self.bot.user_db, guild, member, user, log=self.logger
             )
         except handle_linking.HandleTakenError as e:
-            raise HandleCogError(f'When setting handle for {member}: {e}')
+            raise HandleCogError(f'When setting handle for {member.mention}: {e}')
         except handle_linking.HandleLinkError as e:
             raise HandleCogError(str(e))
 
@@ -645,12 +645,15 @@ class Handles(commands.Cog):
         """
         user_id = await self.bot.user_db.get_user_id(handle, ctx.guild.id)
         if not user_id:
-            raise HandleCogError(f'No member of this server has linked `{handle}`.')
+            raise HandleCogError(
+                f'No member of this server has linked {markdown.code(handle)}.'
+            )
         member = ctx.guild.get_member(user_id)
         if member is None:
             # TLE keeps the handles of members who leave, for if they come back.
             raise HandleCogError(
-                f'`{handle}` was linked by someone who has left this server.'
+                f'{markdown.code(handle)} was linked by someone who has left this '
+                'server.'
             )
         user = await self.bot.user_db.fetch_cf_user(handle)
         embed = _make_profile_embed(member, user, mode='get')
@@ -676,7 +679,9 @@ class Handles(commands.Cog):
         (handle,) = await cf_common.resolve_handles(ctx, self.converter, [handle])
         user_id = await self.bot.user_db.get_user_id(handle, ctx.guild.id)
         if user_id is None:
-            raise HandleCogError(f'No member of this server has linked `{handle}`.')
+            raise HandleCogError(
+                f'No member of this server has linked {markdown.code(handle)}.'
+            )
 
         await self.bot.user_db.remove_handle(handle, ctx.guild.id)
         member = ctx.guild.get_member(user_id)
@@ -685,7 +690,7 @@ class Handles(commands.Cog):
             await self.update_member_rank_role(
                 member, role_to_assign=None, reason='Handle unlinked'
             )
-        embed = discord_common.embed_success(f'Unlinked `{handle}`.')
+        embed = discord_common.embed_success(f'Unlinked {markdown.code(handle)}.')
         await ctx.send(embed=embed)
 
     @handle.command(brief='Update your handle after you change it on Codeforces')
@@ -753,9 +758,11 @@ class Handles(commands.Cog):
         lines = ['Resolved handles:']
         for handle, cf_user in handle_cf_user_mapping.items():
             if cf_user:
-                lines.append(f'{handle} -> {cf_user.handle}')
+                lines.append(
+                    f'{markdown.escape(handle)} -> {markdown.escape(cf_user.handle)}'
+                )
             else:
-                lines.append(f'{handle} -> None')
+                lines.append(f'{markdown.escape(handle)} -> None')
         await ctx.send(embed=discord_common.embed_success('\n'.join(lines)))
 
     async def _unmagic_handles(
@@ -794,7 +801,10 @@ class Handles(commands.Cog):
             )
         if fixed:
             lines.append('**Fixed**')
-            lines += (f'{old} -> {new}' for old, new in fixed)
+            lines += (
+                f'{markdown.escape(old)} -> {markdown.escape(new)}'
+                for old, new in fixed
+            )
         if failed:
             lines.append('**Failed**')
             lines += failed
@@ -886,7 +896,7 @@ class Handles(commands.Cog):
         )  # Sorting by (-rating, handle)
         title = 'Handles of server members'
         if country_list:
-            title += ' from ' + ', '.join(f'`{country}`' for country in country_list)
+            title += ' from ' + ', '.join(markdown.code(c) for c in country_list)
         pages = _make_pages(users, title)
         await paginator.paginate(
             ctx.channel,
@@ -969,7 +979,7 @@ class Handles(commands.Cog):
         ]
         if not member_change_pairs:
             raise HandleCogError(
-                f'Contest `{contest.id} | {contest.name}`'
+                f'Contest {markdown.code(f"{contest.id} | {contest.name}")}'
                 ' was not rated for any member of this server.'
             )
 
@@ -994,9 +1004,11 @@ class Handles(commands.Cog):
                 old_role = rating_to_displayable_rank(change.oldRating)
             new_role = rating_to_displayable_rank(change.newRating)
             if new_role != old_role:
+                profile = markdown.link(
+                    change.handle, cf.PROFILE_BASE_URL + change.handle
+                )
                 rank_change_str = (
-                    f'{member.mention}'
-                    f' [{change.handle}]({cf.PROFILE_BASE_URL}{change.handle}):'
+                    f'{member.mention} {profile}:'
                     f' {old_role} \N{LONG RIGHTWARDS ARROW} {new_role}'
                 )
                 rank_changes_str.append(rank_change_str)
@@ -1009,9 +1021,9 @@ class Handles(commands.Cog):
             delta = change.newRating - change.oldRating
             if delta <= 0:
                 break
+            profile = markdown.link(change.handle, cf.PROFILE_BASE_URL + change.handle)
             increase_str = (
-                f'{member.mention}'
-                f' [{change.handle}]({cf.PROFILE_BASE_URL}{change.handle}):'
+                f'{member.mention} {profile}:'
                 f' {change.oldRating} \N{HORIZONTAL BAR} **{delta:+}**'
                 f' \N{LONG RIGHTWARDS ARROW} {change.newRating}'
             )
@@ -1020,7 +1032,7 @@ class Handles(commands.Cog):
         rank_changes_str = rank_changes_str or ['No rank changes']
 
         embed_heading = discord.Embed(
-            title=contest.name, url=contest.url, description=''
+            title=markdown.escape(contest.name), url=contest.url, description=''
         )
         embed_heading.set_author(name='Rank updates')
         embeds = [embed_heading]
@@ -1160,7 +1172,8 @@ class Handles(commands.Cog):
             raise HandleCogError(f'Contest with ID `{e.contest_id}` not found.')
         if contest.phase != 'FINISHED':
             raise HandleCogError(
-                f'Contest `{contest_id} | {contest.name}` has not finished.'
+                f'Contest {markdown.code(f"{contest_id} | {contest.name}")} has not '
+                'finished.'
             )
         # Codeforces may take longer to answer than Discord waits for a slash
         # command's first answer.
@@ -1172,7 +1185,7 @@ class Handles(commands.Cog):
         if not changes:
             raise HandleCogError(
                 'Rating changes are not available for contest'
-                f' `{contest_id} | {contest.name}`.'
+                f' {markdown.code(f"{contest_id} | {contest.name}")}.'
             )
 
         change_by_handle = {change.handle: change for change in changes}
