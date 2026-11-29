@@ -19,7 +19,6 @@ from datetime import date
 
 from tle.kcpc.core.errors import KcpcUserError
 from tle.kcpc.core.messages import shorten
-from tle.kcpc.features.problems import markdown
 from tle.kcpc.features.problems.catalog import (
     ATCODER,
     CODEFORCES,
@@ -28,6 +27,7 @@ from tle.kcpc.features.problems.catalog import (
 )
 from tle.kcpc.features.problems.topics import ANY, resolve_topic
 from tle.kcpc.platforms.difficulty import Band, parse_band
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 

@@ -179,7 +179,7 @@ class TestParseRotation:
 
         assert str(raised.value).startswith(
             "Entry 1 ('cf easy # \\[x\\](https://example.com)'): There's no topic "
-            "called '# \\[x\\](https://example.com)'."
+            "called '\\# \\[x\\](https://example.com)'."
         )
 
     def test_a_long_bad_entry_is_shortened_in_the_error(self) -> None:

@@ -23,6 +23,7 @@ from tle.kcpc.features.workshops.settings import (
     WorkshopSettings,
     effective_calendar,
 )
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -208,9 +209,9 @@ def workshop_details(workshop: Occurrence, *, link: bool = False) -> str:
     if location is not None and location != workshop.url:
         if link:
             location = shorten(location, _FIELD_LOCATION_LIMIT) or location
-        lines.append(f'**Where:** {location}')
+        lines.append(f'**Where:** {markdown.escape(location)}')
     if link and workshop.url is not None:
-        target = _link_target(workshop.url)
+        target = markdown.link_target(workshop.url)
         if len(target) <= _FIELD_LINK_LIMIT:
             lines.append(f'[Event page]({target})')
     return '\n'.join(lines)
@@ -232,7 +233,9 @@ def _reminder(notice: Notice) -> OutgoingMessage:
         f'{heading}: {len(workshops)} workshops',
         fields=tuple(
             EmbedField(
-                shorten(workshop.title, _FIELD_TITLE_LIMIT) or workshop.title,
+                markdown.escape(
+                    shorten(workshop.title, _FIELD_TITLE_LIMIT) or workshop.title
+                ),
                 workshop_details(workshop, link=True),
             )
             for workshop in workshops
@@ -265,8 +268,3 @@ def _start(moment: datetime) -> str:
 def _location(workshop: Occurrence) -> str | None:
     # The occurrences this source lists are all WorkshopOccurrences.
     return workshop.location if isinstance(workshop, WorkshopOccurrence) else None
-
-
-def _link_target(url: str) -> str:
-    """``url`` as the target of a Markdown link, which a ')' would end early."""
-    return url.replace('(', '%28').replace(')', '%29')

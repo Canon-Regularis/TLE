@@ -30,6 +30,7 @@ MEMBER_ID = 1_200_000_000_000_000_001
 OTHER_MEMBER_ID = 1_200_000_000_000_000_002
 TRUSTED_ROLE_ID = 1_300_000_000_000_000_001
 HANDLE = 'Fake_Coder'  # a made-up account, in Codeforces' case
+SHOWN_HANDLE = r'Fake\_Coder'  # as Discord's markdown needs it
 EXPERT = 1700
 LOGGER_NAME = 'test.handle_linking'
 # Members rated 1900+ before this time (o1's release) become Trusted.
@@ -702,7 +703,7 @@ class TestHandlesCog:
         embed = ctx.send.await_args.kwargs['embed']
         assert embed.description == (
             f'Handle for {member.mention} successfully set to'
-            f' **[{HANDLE}](https://codeforces.com/profile/{HANDLE})**'
+            f' **[{SHOWN_HANDLE}](https://codeforces.com/profile/{HANDLE})**'
         )
 
     async def test_handle_set_with_a_missing_rank_role_links_nothing(
@@ -740,7 +741,7 @@ class TestHandlesCog:
             await cog.set.callback(cog, ctx, member, 'fake_coder')
 
         assert str(excinfo.value) == (
-            f'When setting handle for {member}: '
+            f'When setting handle for {member.mention}: '
             f'The handle `{HANDLE}` is already associated with another user.'
         )
         assert await handle_of(user_db) is None
@@ -856,7 +857,7 @@ def oauth_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
 
 LINKED = (
     f'Handle for <@{MEMBER_ID}> successfully set to'
-    f' **[{HANDLE}](https://codeforces.com/profile/{HANDLE})**'
+    f' **[{SHOWN_HANDLE}](https://codeforces.com/profile/{HANDLE})**'
 )
 NOT_LINKED = f'Could not link the Codeforces account of user {MEMBER_ID}'
 NOT_TOLD = f'Could not tell user {MEMBER_ID} how linking their Codeforces account went'

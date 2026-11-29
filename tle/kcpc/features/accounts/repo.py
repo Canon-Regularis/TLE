@@ -26,6 +26,7 @@ from datetime import datetime
 from tle.kcpc.core.db import Database, Row
 from tle.kcpc.core.errors import KcpcUserError
 from tle.kcpc.core.timeutil import ensure_utc, from_epoch, to_epoch
+from tle.util import markdown
 
 # How a member proved a link: a token in their profile's Affiliation field.
 AFFILIATION_TOKEN = 'affiliation-token'
@@ -59,7 +60,10 @@ class HandleTaken(KcpcUserError):
     def __init__(
         self, platform: str, handle: str, *, freeing: str | None = None
     ) -> None:
-        taken = f'The handle {handle} is already linked to someone else in this server.'
+        taken = (
+            f'The handle {markdown.escape(handle)} is already linked to someone else '
+            'in this server.'
+        )
         if freeing is None:
             freeing = _FREEING_A_HANDLE.get(platform)
         super().__init__(taken if freeing is None else f'{taken} {freeing}')

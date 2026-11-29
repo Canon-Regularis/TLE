@@ -27,6 +27,7 @@ from tle.util import (
     codeforces_common as cf_common,
     discord_common,
     graph_common as gc,
+    markdown,
 )
 from tle.util.cache import ContestNotFound, ProblemsetNotCached
 
@@ -405,7 +406,7 @@ class Graphs(commands.Cog):
         resp = [filt.filter_rating_changes(rating_changes) for rating_changes in resp]
 
         if not any(resp):
-            handles_str = ', '.join(f'`{handle}`' for handle in handles)
+            handles_str = ', '.join(markdown.code(handle) for handle in handles)
             if len(handles) == 1:
                 message = f'User {handles_str} is not rated'
             else:
@@ -491,7 +492,7 @@ class Graphs(commands.Cog):
         )
         ratingchanges = await cf.user.rating(handle=handle)
         if not ratingchanges:
-            raise GraphCogError(f'User {handle} is not rated')
+            raise GraphCogError(f'User {markdown.code(handle)} is not rated')
 
         # The contests whose problems the bot has; the others are left out.
         contests: list[tuple[cf.Contest, list[cf.Problem]]] = []
@@ -727,9 +728,7 @@ class Graphs(commands.Cog):
                 for solved_subs in all_solved_subs
             ]
 
-            # NOTE: matplotlib ignores labels that begin with _
-            # https://matplotlib.org/api/pyplot_api.html#matplotlib.pyplot.legend
-            # Add zero-width space to work around this
+            # StrWrap keeps a label that begins with _ in the legend.
             labels = [
                 gc.StrWrap(f'{handle}: {len(times)}')
                 for handle, times in zip(handles, all_times, strict=False)
@@ -918,7 +917,7 @@ class Graphs(commands.Cog):
 
         discord_file = gc.get_current_figure_as_file()
         embed = discord_common.cf_color_embed(
-            title=f'Rating vs solved problem rating for {handle}'
+            title=f'Rating vs solved problem rating for {markdown.escape(handle)}'
         )
         discord_common.attach_image(embed, discord_file)
         discord_common.set_author_footer(embed, ctx.author)

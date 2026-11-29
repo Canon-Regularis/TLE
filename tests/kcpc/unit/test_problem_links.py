@@ -1,13 +1,6 @@
-"""Tests for tle.kcpc.features.problems.markdown: text shown as written."""
+"""Tests for tle.kcpc.features.problems.links: links no longer than posts allow."""
 
-from tle.kcpc.features.problems.markdown import LINK_LIMIT, escape, fits, link
-
-
-def test_the_characters_discord_reads_are_escaped() -> None:
-    assert escape(r'[x](y) *b* _i_ ~s~ `c` ||h|| \ ') == (
-        r'\[x\](y) \*b\* \_i\_ \~s\~ \`c\` \|\|h\|\| \\ '
-    )
-    assert escape('1520D - Same Differences') == '1520D - Same Differences'
+from tle.kcpc.features.problems.links import LINK_LIMIT, fits, link
 
 
 def test_a_link_shows_its_text_escaped() -> None:

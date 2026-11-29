@@ -11,6 +11,7 @@ from tle.util import (
     codeforces_api as cf,
     codeforces_common as cf_common,
     discord_common,
+    markdown,
     paginator,
 )
 from tle.util.cache import ContestNotFound, ProblemsetNotCached
@@ -66,7 +67,9 @@ class Codeforces(commands.Cog):
             _, _, name, contest_id, index, _ = active
             url = f'{cf.CONTEST_BASE_URL}{contest_id}/problem/{index}'
             discord_common.undo_cooldown(ctx)
-            raise CodeforcesCogError(f'You have an active challenge {name} at {url}')
+            raise CodeforcesCogError(
+                f'You have an active challenge {markdown.escape(name)} at {url}'
+            )
 
     async def _gitgud(
         self, ctx: commands.Context, handle: str, problem: cf.Problem, delta: int
@@ -82,11 +85,12 @@ class Codeforces(commands.Cog):
                 'Your challenge has already been added to the database!'
             )
 
-        title = f'{problem.index}. {problem.name}'
-        desc = self.bot.cf_cache.contest_cache.get_contest(problem.contestId).name
+        title = markdown.escape(f'{problem.index}. {problem.name}')
+        contest = self.bot.cf_cache.contest_cache.get_contest(problem.contestId)
+        desc = markdown.escape(contest.name)
         embed = discord.Embed(title=title, url=problem.url, description=desc)
         embed.add_field(name='Rating', value=problem.rating)
-        await ctx.send(f'Challenge problem for `{handle}`', embed=embed)
+        await ctx.send(f'Challenge problem for {markdown.code(handle)}', embed=embed)
 
     # The cooldowns of the commands below count a use only once the command's
     # arguments are parsed, so that a mistyped command costs no wait.
@@ -152,7 +156,7 @@ class Codeforces(commands.Cog):
             await self._gitgud(ctx, handle, problem, problem.rating - rating)
         else:
             msg = '\n'.join(
-                f'{i + 1}: [{prob.name}]({prob.url}) [{prob.rating}]'
+                f'{i + 1}: {markdown.link(prob.name, prob.url)} [{prob.rating}]'
                 for i, prob in enumerate(problems[:5])
             )
             title = f'Select a problem to upsolve (1-{len(problems)}):'
@@ -212,14 +216,15 @@ class Codeforces(commands.Cog):
         choice = max([random.randrange(len(problems)) for _ in range(2)])
         problem = problems[choice]
 
-        title = f'{problem.index}. {problem.name}'
-        desc = self.bot.cf_cache.contest_cache.get_contest(problem.contestId).name
+        title = markdown.escape(f'{problem.index}. {problem.name}')
+        contest = self.bot.cf_cache.contest_cache.get_contest(problem.contestId)
+        desc = markdown.escape(contest.name)
         embed = discord.Embed(title=title, url=problem.url, description=desc)
         embed.add_field(name='Rating', value=problem.rating)
         if tags:
-            tagslist = ', '.join(problem.get_matched_tags(tags))
+            tagslist = markdown.escape(', '.join(problem.get_matched_tags(tags)))
             embed.add_field(name='Matched tags', value=tagslist)
-        await ctx.send(f'Recommended problem for `{handle}`', embed=embed)
+        await ctx.send(f'Recommended problem for {markdown.code(handle)}', embed=embed)
 
     @commands.command(
         brief='List the problems you or other Codeforces users solved, newest first',
@@ -274,15 +279,16 @@ class Codeforces(commands.Cog):
 
         def make_line(sub: cf.Submission) -> str:
             data = (
-                f'[{sub.problem.name}]({sub.problem.url})',
+                markdown.link(sub.problem.name, sub.problem.url),
                 f'[{sub.problem.rating if sub.problem.rating else "?"}]',
                 f'({cf_common.days_ago(sub.creationTimeSeconds)})',
             )
             return '\N{EN SPACE}'.join(data)
 
         def make_page(chunk: Sequence[cf.Submission]) -> tuple[str, discord.Embed]:
-            title = '{} solved problems by `{}`'.format(
-                'Hardest' if hardest else 'Recently', '`, `'.join(handles)
+            title = '{} solved problems by {}'.format(
+                'Hardest' if hardest else 'Recently',
+                ', '.join(markdown.code(handle) for handle in handles),
             )
             hist_str = '\n'.join(make_line(sub) for sub in chunk)
             embed = discord_common.cf_color_embed(description=hist_str)
@@ -366,12 +372,12 @@ class Codeforces(commands.Cog):
 
         problems = list(reversed([problems[k] for k in choices]))
         msg = '\n'.join(
-            f'{"ABCD"[i]}: [{p.name}]({p.url}) [{p.rating}]'
+            f'{"ABCD"[i]}: {markdown.link(p.name, p.url)} [{p.rating}]'
             for i, p in enumerate(problems)
         )
-        str_handles = '`, `'.join(handles)
+        str_handles = ', '.join(markdown.code(handle) for handle in handles)
         embed = discord_common.cf_color_embed(description=msg)
-        await ctx.send(f'Mashup contest for `{str_handles}`', embed=embed)
+        await ctx.send(f'Mashup contest for {str_handles}', embed=embed)
 
     @commands.hybrid_command(
         brief='Get a problem to solve for gitgud points', cooldown_after_parsing=True
@@ -460,7 +466,7 @@ class Codeforces(commands.Cog):
         def make_line(entry: tuple) -> str:
             issue, finish, name, contest, index, delta, status = entry
             problem = self.bot.cf_cache.problem_cache.problem_by_name[name]
-            line = f'[{name}]({problem.url})\N{EN SPACE}[{problem.rating}]'
+            line = f'{markdown.link(name, problem.url)}\N{EN SPACE}[{problem.rating}]'
             if finish:
                 time_str = cf_common.days_ago(finish)
                 points = f'{_GITGUD_SCORE_DISTRIB[delta // 100 + 3]:+}'
@@ -468,9 +474,7 @@ class Codeforces(commands.Cog):
             return line
 
         def make_page(chunk: Sequence[tuple]) -> tuple[str, discord.Embed]:
-            message = discord.utils.escape_mentions(
-                f'gitgud log for {member.display_name}'
-            )
+            message = f'gitgud log for {markdown.escape(member.display_name)}'
             log_str = '\n'.join(make_line(entry) for entry in chunk)
             embed = discord_common.cf_color_embed(description=log_str)
             return message, embed
@@ -527,7 +531,8 @@ class Codeforces(commands.Cog):
         if rc == 1:
             duration = cf_common.pretty_time_format(finish_time - issue_time)
             await ctx.send(
-                f'Challenge completed in {duration}. {handle} gained {delta} points.'
+                f'Challenge completed in {duration}. {markdown.escape(handle)} gained '
+                f'{delta} points.'
             )
         else:
             await ctx.send('You have already claimed your points')
@@ -651,11 +656,11 @@ class Codeforces(commands.Cog):
 
         def make_line(c: cf.Contest) -> str:
             dur = cf_common.pretty_time_format(c.durationSeconds or 0)
-            return f'[{c.name}]({c.url}) {dur}'
+            return f'{markdown.link(c.name, c.url)} {dur}'
 
         def make_page(chunk: Sequence[cf.Contest]) -> tuple[str, discord.Embed]:
-            str_handles = '`, `'.join(handles)
-            message = f'Recommended contest(s) for `{str_handles}`'
+            str_handles = ', '.join(markdown.code(handle) for handle in handles)
+            message = f'Recommended contest(s) for {str_handles}'
             vc_str = '\n'.join(make_line(contest) for contest in chunk)
             embed = discord_common.cf_color_embed(description=vc_str)
             return message, embed
@@ -731,17 +736,18 @@ class Codeforces(commands.Cog):
 
         if not contest_unsolved_pairs:
             raise CodeforcesCogError(
-                f'`{handle}` has no contests to fullsolve :confetti_ball:'
+                f'{markdown.code(handle)} has no contests to fullsolve :confetti_ball:'
             )
 
         def make_line(entry: tuple[cf.Contest, int, int]) -> str:
             contest, solved, total = entry
-            return f'[{contest.name}]({contest.url})\N{EN SPACE}[{solved}/{total}]'
+            shown = markdown.link(contest.name, contest.url)
+            return f'{shown}\N{EN SPACE}[{solved}/{total}]'
 
         def make_page(
             chunk: Sequence[tuple[cf.Contest, int, int]],
         ) -> tuple[str, discord.Embed]:
-            message = f'Fullsolve list for `{handle}`'
+            message = f'Fullsolve list for {markdown.code(handle)}'
             full_solve_list = '\n'.join(make_line(entry) for entry in chunk)
             embed = discord_common.cf_color_embed(description=full_solve_list)
             return message, embed
@@ -871,7 +877,7 @@ class Codeforces(commands.Cog):
         right = 10000.0
         teamRating = Codeforces.composeRatings(left, right, ratings)
         embed = discord.Embed(
-            title=user_str,
+            title=markdown.escape(user_str),
             description=teamRating,
             color=cf.rating2rank(teamRating).color_embed,
         )

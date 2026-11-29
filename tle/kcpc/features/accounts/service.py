@@ -21,7 +21,6 @@ ratings come from the snapshots that ``refresh`` keeps up to date.
 """
 
 import logging
-import re
 import secrets
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -43,6 +42,7 @@ from tle.kcpc.platforms import codeforces
 from tle.kcpc.platforms.atcoder import profile as atcoder
 from tle.kcpc.platforms.atcoder.profile import AtCoderProfile, AtCoderProfileClient
 from tle.kcpc.platforms.codeforces import CodeforcesUser
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -56,9 +56,6 @@ CHALLENGE_LIFETIME = timedelta(minutes=10)
 _TOKEN_BYTES = 5
 # /profile refreshes ratings older than this before showing them.
 SNAPSHOT_MAX_AGE = timedelta(hours=1)
-
-# The characters Discord's markdown gives a meaning to, as a handle may hold.
-_MARKDOWN = re.compile(r'([\\*_~`|>])')
 
 
 @dataclass(frozen=True)
@@ -253,7 +250,9 @@ class AccountService:
             raise HandleTaken(platform, handle)
         profile = await self._fetch(platform, handle)
         if profile is None:
-            raise KcpcUserError(f'No {details.name} user called {_escape(handle)}.')
+            raise KcpcUserError(
+                f'No {details.name} user called {markdown.escape(handle)}.'
+            )
         if vet is not None:
             vet(profile)
         now = self._clock.now()
@@ -293,7 +292,7 @@ class AccountService:
                 f'You have no {details.name} account waiting to be verified. '
                 f'Start with /link {platform} <handle>.'
             )
-        handle = _escape(challenge.handle)
+        handle = markdown.escape(challenge.handle)
         if challenge.expired(self._clock.now()):
             raise KcpcUserError(
                 f'Your token for {handle} has expired. Get a new one with '
@@ -400,7 +399,7 @@ class AccountService:
         if removed is None:
             raise KcpcUserError(
                 'Nobody in this server has linked the AtCoder account '
-                f'{_escape(handle)}.'
+                f'{markdown.escape(handle)}.'
             )
         return removed
 
@@ -492,11 +491,6 @@ def _ranking_key(
 
 def _codeforces_handle_set(handle: str) -> str:
     return (
-        f'Your Codeforces handle is already set to {_escape(handle)}. '
+        f'Your Codeforces handle is already set to {markdown.escape(handle)}. '
         'To change it, ask a moderator or admin.'
     )
-
-
-def _escape(text: str) -> str:
-    """``text`` to show as it is in a Discord message, whatever its characters."""
-    return _MARKDOWN.sub(r'\\\1', text)

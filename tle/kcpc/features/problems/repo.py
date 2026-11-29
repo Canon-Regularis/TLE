@@ -29,6 +29,7 @@ from tle.kcpc.core.db import Database, Row
 from tle.kcpc.core.errors import KcpcUserError
 from tle.kcpc.core.timeutil import ensure_utc, from_epoch, to_epoch
 from tle.kcpc.features.problems.catalog import problem_title
+from tle.util import markdown
 
 # The platforms that problems come from, as stored.
 SOURCES = ('codeforces', 'atcoder')
@@ -41,7 +42,10 @@ class ProblemAlreadyUsed(KcpcUserError):
     """The server had the problem as its weekly problem in ``week`` already."""
 
     def __init__(self, title: str, week: str) -> None:
-        super().__init__(f"{title} was already this server's weekly problem on {week}.")
+        super().__init__(
+            f"{markdown.escape(title)} was already this server's weekly problem "
+            f'on {week}.'
+        )
         self.week = week
 
 
@@ -49,7 +53,7 @@ class ProblemAlreadyQueued(KcpcUserError):
     """The problem is in the server's queue already."""
 
     def __init__(self, title: str) -> None:
-        super().__init__(f"{title} is already in this server's queue.")
+        super().__init__(f"{markdown.escape(title)} is already in this server's queue.")
 
 
 @dataclass(frozen=True)

@@ -6,7 +6,8 @@ in tle/kcpc/__init__.py):
 
 - core imports only the standard library, aiosqlite, aiohttp and core;
 - bot imports only the standard library, discord, aiohttp, core, bot,
-  tle.util.discord_common and tle.constants, and tle.kcpc.services only
+  tle.util.discord_common, tle.util.markdown and tle.constants, and
+  tle.kcpc.services only
   lazily (inside a function or for type checking), since services imports bot;
 - platforms import no discord, and from TLE only core, platforms and the
   Codeforces modules tle.util.codeforces_api and tle.util.cache;
@@ -199,6 +200,7 @@ _BOT_ALLOWED = (
     'tle.kcpc.core',
     'tle.kcpc.bot',
     'tle.util.discord_common',
+    'tle.util.markdown',
     'tle.constants',
 )
 # What the bridge to TLE's handle table may import besides: TLE's handle
@@ -233,7 +235,7 @@ def _check_bot(ref: ImportRef) -> str | None:
         return None
     return (
         'bot may import only the standard library, discord, aiohttp, core, bot, '
-        'tle.util.discord_common and tle.constants'
+        'tle.util.discord_common, tle.util.markdown and tle.constants'
     )
 
 
@@ -308,11 +310,10 @@ def test_the_rules_are_checked_on_real_modules() -> None:
         f'{PROBLEMS}.randomizer',
         f'{PROBLEMS}.solved',
         f'{PROBLEMS}.editorials',
-        f'{PROBLEMS}.markdown',
+        f'{PROBLEMS}.links',
         f'{PROBLEMS}.weekly',
         f'{PROBLEMS}.cog',
         f'{ALGO}.catalog',
-        f'{ALGO}.markdown',
         f'{ALGO}.repo',
         f'{ALGO}.service',
         f'{ALGO}.cog',
@@ -426,8 +427,7 @@ def test_problems_never_imports_accounts() -> None:
 
 
 def test_algo_never_imports_another_feature() -> None:
-    # It copies the few helpers it shares with the problems feature, so that
-    # it loads, and works, whichever other features are disabled.
+    # So that it loads, and works, whichever other features are disabled.
     refs = [ref for ref in kcpc_imports() if _under(ref.module, ALGO)]
 
     assert refs, 'the algo package has imports to check'
@@ -540,6 +540,8 @@ def test_tles_discord_common_imports_on_its_own() -> None:
         ('tle.kcpc.bot.x', 'from tle.kcpc.bot.embeds import to_embed', True),
         ('tle.kcpc.bot.x', 'from tle.util import discord_common', True),
         ('tle.kcpc.bot.x', 'from tle import constants', True),
+        ('tle.kcpc.bot.x', 'from tle.util import markdown', True),
+        ('tle.kcpc.bot.x', 'from tle.util import paginator', False),
         ('tle.kcpc.bot.x', 'from tle.util import codeforces_common', False),
         ('tle.kcpc.bot.x', 'from tle.kcpc.features.admin import cog', False),
         ('tle.kcpc.bot.x', 'from tle.kcpc.services import get_services', False),
@@ -693,13 +695,13 @@ def test_tles_discord_common_imports_on_its_own() -> None:
         (f'{ACCOUNTS}.cog', f'from {PROBLEMS}.solved import SolvedProblems', False),
         (f'{CONTESTS}.cog', f'from {PROBLEMS}.settings import WEEKLY', False),
         (f'{NOTIFY}.cog', f'from {PROBLEMS}.settings import WEEKLY', False),
-        # The algorithm of the month copies the problems feature's markdown
-        # helpers rather than import them.
+        # The algorithm of the month shares TLE's escaping, not the problems
+        # feature's links.
         (f'{ALGO}.cog', f'from {ALGO}.service import AlgoService', True),
         (f'{ALGO}.service', 'from tle.kcpc.core.publishing import Publisher', True),
-        (f'{ALGO}.service', f'from {ALGO} import markdown', True),
-        (f'{ALGO}.service', f'from {PROBLEMS} import markdown', False),
-        (f'{ALGO}.cog', f'from {PROBLEMS}.markdown import link', False),
+        (f'{ALGO}.service', 'from tle.util import markdown', True),
+        (f'{ALGO}.service', f'from {PROBLEMS} import links', False),
+        (f'{ALGO}.cog', f'from {PROBLEMS}.links import link', False),
         (f'{ALGO}.service', 'import discord', False),
         (f'{ALGO}.catalog', 'import discord', False),
         (f'{ALGO}.repo', 'import discord', False),

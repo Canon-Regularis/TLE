@@ -21,6 +21,7 @@ from tle.kcpc.core.settings import FeatureSettings
 from tle.kcpc.core.timeutil import describe_duration, discord_timestamp
 from tle.kcpc.features.contests.repo import ContestRepo, StoredContest
 from tle.kcpc.features.contests.settings import CONTESTS, MANUAL, contest_settings
+from tle.util import markdown
 
 logger = logging.getLogger(__name__)
 
@@ -218,14 +219,15 @@ def contest_link(url: str | None) -> str | None:
     """A Markdown link to the contest's page; None if it has none or it's too long."""
     if url is None:
         return None
-    # A ')' would end the link early.
-    target = url.replace('(', '%28').replace(')', '%29')
+    target = markdown.link_target(url)
     return f'[Contest page]({target})' if len(target) <= _LINK_LIMIT else None
 
 
 def contest_field(name: str, details: str) -> EmbedField:
     """An embed field about one contest, for a post about several."""
-    return EmbedField(shorten(name, _FIELD_NAME_LIMIT) or name, details)
+    return EmbedField(
+        markdown.escape(shorten(name, _FIELD_NAME_LIMIT) or name), details
+    )
 
 
 def _reminder(notice: Notice) -> OutgoingMessage:

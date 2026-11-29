@@ -8,7 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from tle import constants
-from tle.util import discord_common
+from tle.util import discord_common, markdown
 
 # A colour as admins type it: six hex digits, after an optional # or 0x.
 _COLOUR = re.compile(r'(?:#|0[xX])?([0-9a-fA-F]{6})')
@@ -154,7 +154,7 @@ class Starboard(commands.Cog):
             else:
                 embed.add_field(
                     name='Attachment',
-                    value=f'[{file.filename}]({file.url})',
+                    value=markdown.link(file.filename, file.url),
                     inline=False,
                 )
 

@@ -9,6 +9,7 @@ from collections.abc import Iterable
 import discord
 from discord.ext import commands
 
+from tle.util import markdown
 from tle.util.codeforces_common import pretty_time_format
 
 # The replies of meta git and meta guilds, besides what they show.
@@ -75,7 +76,7 @@ def _code_blocks(lines: Iterable[str]) -> list[str]:
     blocks: list[list[str]] = []
     size = 0
     for line in lines:
-        fitted = line[:room]
+        fitted = markdown.code_block_text(line)[:room]
         if blocks and size + 1 + len(fitted) <= room:
             blocks[-1].append(fitted)
             size += 1 + len(fitted)
@@ -136,7 +137,7 @@ class Meta(commands.Cog):
         if history is None:
             await ctx.send(GIT_FAILED_TEXT)
             return
-        await ctx.send(f'```yaml\n{history}```')
+        await ctx.send(f'```yaml\n{markdown.code_block_text(history)}```')
 
     @meta.command(brief='Show how long the bot has been running')
     async def uptime(self, ctx: commands.Context) -> None:

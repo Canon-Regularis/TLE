@@ -18,7 +18,7 @@ from types import MappingProxyType
 
 from tle.kcpc.core.errors import KcpcUserError
 from tle.kcpc.core.messages import shorten
-from tle.kcpc.features.problems import markdown
+from tle.util import markdown
 
 ANY = 'any'
 

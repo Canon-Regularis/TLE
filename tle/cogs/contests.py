@@ -22,6 +22,7 @@ from tle.util import (
     discord_common,
     events,
     graph_common as gc,
+    markdown,
     paginator,
     ranklist as rl,
     table,
@@ -91,7 +92,7 @@ RATED_VC_START_TEXT = (
     'minutes.'
 )
 UNSCORABLE_RATED_VC_TEXT = (
-    "`{name}` can't be a rated virtual contest: the bot scores only contests in "
+    "{name} can't be a rated virtual contest: the bot scores only contests in "
     'Codeforces or ICPC format.'
 )
 # The marks after a handle in standings: a virtual contestant, and a member
@@ -146,7 +147,7 @@ def _get_embed_fields_from_contests(contests: Sequence[Any]) -> list[tuple[str, 
         value = _get_formatted_contest_desc(
             id_str, start, duration, url, max_duration_len
         )
-        fields.append((name, value))
+        fields.append((markdown.escape(name), value))
     return fields
 
 
@@ -682,7 +683,8 @@ class Contests(commands.Cog):
             note = f'{UNLISTED_NOTE}\n' if unlisted else ''
 
             # We use yaml to get nice colors in the ranklist.
-            content = f'```yaml\n{t}\n{note}{page_num_footer}```'
+            rows = markdown.code_block_text(str(t))
+            content = f'```yaml\n{rows}\n{note}{page_num_footer}```'
             pages.append((content, None))
             num_pages += 1
 
@@ -692,7 +694,9 @@ class Contests(commands.Cog):
     def _make_contest_embed_for_ranklist(ranklist: Any) -> discord.Embed:
         contest = ranklist.contest
         assert contest.phase != 'BEFORE', f'Contest {contest.id} has not started.'
-        embed = discord_common.cf_color_embed(title=contest.name, url=contest.url)
+        embed = discord_common.cf_color_embed(
+            title=markdown.escape(contest.name), url=contest.url
+        )
         phase = contest.phase.capitalize().replace('_', ' ')
         embed.add_field(name='Phase', value=phase)
         if ranklist.is_rated:
@@ -733,7 +737,9 @@ class Contests(commands.Cog):
         vc_end_time: float | None = None,
     ) -> discord.Embed:
         contest = ranklist.contest
-        embed = discord_common.cf_color_embed(title=contest.name, url=contest.url)
+        embed = discord_common.cf_color_embed(
+            title=markdown.escape(contest.name), url=contest.url
+        )
         embed.set_author(name='Virtual contest standings')
         now = time.time()
         if vc_start_time and vc_end_time:
@@ -816,7 +822,8 @@ class Contests(commands.Cog):
             if contest.phase == 'BEFORE':
                 # Codeforces wasn't asked anything.
                 discord_common.undo_cooldown(ctx)
-                raise ContestCogError(f"`{contest.name}` hasn't started yet.")
+                name = markdown.code(contest.name)
+                raise ContestCogError(f"{name} hasn't started yet.")
             return await self.bot.cf_cache.ranklist_cache.generate_ranklist(
                 contest.id, fetch_changes=True, rated_only=show_official
             )
@@ -849,7 +856,10 @@ class Contests(commands.Cog):
             handle_standings.append((handle, standing))
 
         if not handle_standings:
-            error = f'None of these handles are in the standings of `{contest.name}`.'
+            error = (
+                'None of these handles are in the standings of '
+                f'{markdown.code(contest.name)}.'
+            )
             if vc:
                 await channel.send(
                     embed=discord_common.embed_alert(error), delete_after=delete_after
@@ -920,14 +930,17 @@ class Contests(commands.Cog):
         if contest.type not in virtual.SCORABLE_TYPES:
             # The bot couldn't score it. Codeforces wasn't asked anything.
             discord_common.undo_cooldown(ctx)
-            raise ContestCogError(UNSCORABLE_RATED_VC_TEXT.format(name=contest.name))
+            raise ContestCogError(
+                UNSCORABLE_RATED_VC_TEXT.format(name=markdown.code(contest.name))
+            )
         try:
             (await cf.contest.ratingChanges(contest_id=contest_id))[
                 _MIN_RATED_CONTESTANTS_FOR_RATED_VC - 1
             ]
         except (cf.RatingChangesUnavailableError, IndexError):
             error = (
-                f"`{contest.name}` can't be a rated virtual contest: fewer than "
+                f"{markdown.code(contest.name)} can't be a rated virtual contest: "
+                'fewer than '
                 f'{_MIN_RATED_CONTESTANTS_FOR_RATED_VC} contestants were rated in '
                 "it, or its rating changes aren't out yet."
             )
@@ -950,8 +963,9 @@ class Contests(commands.Cog):
         visited_contests = await cf_common.get_visited_contests(handles)
         if contest_id in visited_contests:
             raise ContestCogError(
-                f'Some of these handles have submitted to `{contest.name}` '
-                f'already: {", ".join(handles)}.'
+                'Some of these handles have submitted to '
+                f'{markdown.code(contest.name)} already: '
+                f'{markdown.escape(", ".join(handles))}.'
             )
         start_time = time.time()
         finish_time = start_time + contest.durationSeconds + _RATED_VC_EXTRA_TIME
@@ -962,10 +976,9 @@ class Contests(commands.Cog):
             ctx.guild.id,
             [member.id for member in members],
         )
-        title = f'Starting {contest.name} for:'
+        title = f'Starting {markdown.escape(contest.name)} for:'
         msg = '\n'.join(
-            f'[{discord.utils.escape_markdown(handle)}]({cf.PROFILE_BASE_URL}{handle})'
-            for handle in handles
+            markdown.link(handle, cf.PROFILE_BASE_URL + handle) for handle in handles
         )
         embed = discord_common.cf_color_embed(
             title=title, description=msg, url=contest.url
@@ -1012,7 +1025,7 @@ class Contests(commands.Cog):
                 old_role = rating_to_displayable_rank(change.oldRating)
             new_role = rating_to_displayable_rank(change.newRating)
             if new_role != old_role:
-                rank_change_str = f'{member.mention} [{discord.utils.escape_markdown(change.handle)}]({cf.PROFILE_BASE_URL}{change.handle}): {old_role} \N{LONG RIGHTWARDS ARROW} {new_role}'  # noqa: E501
+                rank_change_str = f'{member.mention} {markdown.link(change.handle, cf.PROFILE_BASE_URL + change.handle)}: {old_role} \N{LONG RIGHTWARDS ARROW} {new_role}'  # noqa: E501
                 rank_changes_str.append(rank_change_str)
 
         member_change_pairs.sort(
@@ -1021,12 +1034,12 @@ class Contests(commands.Cog):
         rating_changes_str = []
         for member, change in member_change_pairs:
             delta = change.newRating - change.oldRating
-            rating_change_str = f'{member.mention} [{discord.utils.escape_markdown(change.handle)}]({cf.PROFILE_BASE_URL}{change.handle}): {change.oldRating} \N{HORIZONTAL BAR} **{delta:+}** \N{LONG RIGHTWARDS ARROW} {change.newRating}'  # noqa: E501
+            rating_change_str = f'{member.mention} {markdown.link(change.handle, cf.PROFILE_BASE_URL + change.handle)}: {change.oldRating} \N{HORIZONTAL BAR} **{delta:+}** \N{LONG RIGHTWARDS ARROW} {change.newRating}'  # noqa: E501
             rating_changes_str.append(rating_change_str)
 
         desc = '\n'.join(rank_changes_str) or 'No rank changes'
         embed = discord_common.cf_color_embed(
-            title=contest.name, url=contest.url, description=desc
+            title=markdown.escape(contest.name), url=contest.url, description=desc
         )
         embed.set_author(name='Virtual contest results')
         embed.add_field(
@@ -1384,12 +1397,12 @@ class Contests(commands.Cog):
                 rating_str = f'{rating} ({cf.rating2rank(rating).title_abbr})'
                 t += table.Data(
                     _PER_PAGE * page_num + index,
-                    f'{member.display_name}',
+                    member.display_name,
                     handle,
                     rating_str,
                 )
 
-            table_str = f'```\n{t}\n```'
+            table_str = markdown.code_block(str(t))
             embed = discord_common.cf_color_embed(description=table_str)
             return 'Virtual contest ratings', embed
 

@@ -305,7 +305,7 @@ class TestLink:
             await link(bot, guild, member, 'no_such_coder')
 
         assert type(excinfo.value) is KcpcUserError
-        assert str(excinfo.value) == 'No Codeforces user called no_such_coder.'
+        assert str(excinfo.value) == r'No Codeforces user called no\_such\_coder.'
         assert await linked_handle(bot, GUILD_ID, MEMBER_ID) is None
 
     @pytest.mark.parametrize(

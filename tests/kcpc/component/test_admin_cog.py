@@ -677,7 +677,8 @@ async def test_status_describes_running_and_failing_jobs(
         'Next run: not scheduled',
         f'Last slot: <t:{to_epoch(LAST_SLOT)}:R>',
         'Failures: 2',
-        "Last error: `RuntimeError: 'boom'`",
+        # Its backticks shown as they are.
+        'Last error: ``RuntimeError: `boom` ``',
     )
 
 

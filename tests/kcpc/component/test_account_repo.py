@@ -163,11 +163,11 @@ class TestLinks:
         with pytest.raises(HandleTaken) as caught:
             await repo.link(link_of('aMBER_oWL', user_id=BOB, verified_at=at(hours=1)))
 
-        # The message is shown to Bob as it is: it names nobody, and says who
-        # can free the handle.
+        # The message names nobody, says who can free the handle, and shows it
+        # as Bob typed it.
         error = caught.value
         assert str(error) == (
-            'The handle aMBER_oWL is already linked to someone else in this server. '
+            r'The handle aMBER\_oWL is already linked to someone else in this server. '
             'If it is yours, ask an admin to unlink it with /kcpc accounts unlink.'
         )
         assert (error.platform, error.handle) == ('atcoder', 'aMBER_oWL')

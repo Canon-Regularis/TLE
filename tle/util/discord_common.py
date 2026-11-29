@@ -11,7 +11,7 @@ import discord
 from discord.ext import commands
 
 from tle import constants
-from tle.util import codeforces_api as cf, db
+from tle.util import codeforces_api as cf, db, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -371,6 +371,39 @@ async def _refuse(ctx: commands.Context[Any], denied: AccessDenied) -> None:
         )
 
 
+# discord.py's texts for arguments it can't convert repeat what was typed, with
+# its formatting: the bot's say the same, and show it as typed.
+_NOT_FOUND = (
+    (commands.MemberNotFound, 'No member of this server is called {}.'),
+    (commands.UserNotFound, "I can't find the user {}."),
+    (commands.ThreadNotFound, "I can't find the thread {} here."),
+    (commands.ChannelNotFound, "I can't find the channel {} here."),
+    (commands.RoleNotFound, "I can't find the role {} here."),
+    (commands.MessageNotFound, "I can't find the message {}."),
+    (commands.GuildNotFound, "I can't find the server {}."),
+    (commands.GuildStickerNotFound, "I can't find the sticker {}."),
+    (commands.ScheduledEventNotFound, "I can't find the event {}."),
+    (commands.EmojiNotFound, "I can't find the emoji {} here."),
+    (commands.PartialEmojiConversionFailure, '{} is not an emoji.'),
+    (commands.BadColourArgument, '{} is not a colour.'),
+    (commands.BadInviteArgument, '{} is not an invite.'),
+    (commands.BadBoolArgument, 'Use yes or no, not {}.'),
+)
+# The most of a typed argument that a reply repeats.
+_SHOWN_ARGUMENT = 50
+
+
+def input_error_text(error: commands.UserInputError) -> str:
+    """What to tell the member about ``error``, a mistake in what they typed."""
+    for error_type, text in _NOT_FOUND:
+        if isinstance(error, error_type):
+            typed = str(error.argument)
+            if len(typed) > _SHOWN_ARGUMENT:
+                typed = f'{typed[: _SHOWN_ARGUMENT - 1]}…'
+            return text.format(markdown.code(typed))
+    return str(error)
+
+
 async def bot_error_handler(ctx: commands.Context, exception: Exception) -> None:
     if getattr(exception, 'handled', False):
         # Errors already handled in cogs should have .handled = True
@@ -408,7 +441,9 @@ async def bot_error_handler(ctx: commands.Context, exception: Exception) -> None
             )
         else:
             await _reply(ctx, ALREADY_RUNNING_MESSAGE)
-    elif isinstance(exception, (cf.CodeforcesApiError, commands.UserInputError)):
+    elif isinstance(exception, commands.UserInputError):
+        await _reply(ctx, input_error_text(exception))
+    elif isinstance(exception, cf.CodeforcesApiError):
         await _reply(ctx, exception)
     elif isinstance(exception, commands.CommandNotFound):
         logger.debug('Ignoring unknown command %r', ctx.invoked_with)
