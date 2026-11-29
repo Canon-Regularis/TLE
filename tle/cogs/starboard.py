@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import logging
 import re
 from typing import Any
@@ -14,6 +15,14 @@ from tle.util import discord_common, markdown
 _COLOUR = re.compile(r'(?:#|0[xX])?([0-9a-fA-F]{6})')
 # Discord's limit on the value of an embed's field.
 _FIELD_LIMIT = 1024
+# A spoiler in a message's text: ||hidden||.
+_SPOILER = re.compile(r'\|\|(.+?)\|\|', re.DOTALL)
+_SPOILER_MARK = re.compile(r'\|\|')
+# How many deleted messages the cog remembers, so as not to repost one whose
+# deletion it handled while it was fetching it.
+_DELETED_KEPT = 1000
+# The name of the field that links a spoiler attachment, still hidden.
+SPOILER_FIELD = 'Attachment (spoiler)'
 
 # The replies to admins. Embeds never ping, so they show emojis and channels
 # as they are.
@@ -39,6 +48,10 @@ CLEARED_TEXT = (
     'stay, ready for `/starboard here`.'
 )
 FORGOTTEN_TEXT = "Forgot that message's repost for {emoji}: it can be reposted again."
+FOLLOWING_DELETES_TEXT = 'Deleting a message deletes its reposts too.'
+KEEPING_REPOSTS_TEXT = (
+    'Deleting a message keeps its reposts. Delete a repost to remove it.'
+)
 
 
 class StarboardCogError(commands.CommandError):
@@ -66,18 +79,36 @@ def _reactions(count: int, emoji: str) -> str:
     return f'{count} {emoji} reaction{"" if count == 1 else "s"}'
 
 
-def _hidden_from_some_readers(
-    guild: discord.Guild, source: Any, starboard: Any
-) -> bool:
-    """Whether a role of ``guild`` that can see the channel ``starboard`` can't
-    see the channel ``source``. The roles include @everyone, so a channel
-    hidden from it is hidden from someone, unless the starboard is too.
+def _hidden_from_some_readers(readers: Any, source: Any, starboard: Any) -> bool:
+    """Whether one of ``readers``, roles or members, can see the channel
+    ``starboard`` but not the channel ``source``.
     """
     return any(
-        starboard.permissions_for(role).view_channel
-        and not source.permissions_for(role).view_channel
-        for role in guild.roles
+        starboard.permissions_for(reader).view_channel
+        and not source.permissions_for(reader).view_channel
+        for reader in readers
     )
+
+
+def _shortened(content: str) -> str:
+    """``content``, cut to fit a field if it must, with any spoiler it cuts
+    into closed again, so that the rest of it stays hidden.
+    """
+    if len(content) <= _FIELD_LIMIT:
+        return content
+    # Without a lone | at the end, which would be half a spoiler's mark.
+    cut = content[: _FIELD_LIMIT - 1].rstrip('|')
+    if len(_SPOILER_MARK.findall(cut)) % 2:
+        cut = cut[: _FIELD_LIMIT - 3].rstrip('|')
+        if len(_SPOILER_MARK.findall(cut)) % 2:
+            cut += '||'
+    # The repost links to the whole message.
+    return f'{cut}…'
+
+
+def _in_spoiler(content: str, url: str | None) -> bool:
+    """Whether ``url`` is inside a spoiler in ``content``."""
+    return url is not None and any(url in part for part in _SPOILER.findall(content))
 
 
 class Starboard(commands.Cog):
@@ -88,12 +119,19 @@ class Starboard(commands.Cog):
     colour of the reposts. Messages in the server's staff channel, or in a
     thread in it, are never reposted, since they are for staff alone. Nor are
     those that some readers of the starboard channel couldn't read where they
-    were posted: in a private thread, or in a channel hidden from them.
+    were posted: in a private thread, or in a channel hidden from them. Those
+    in an age-restricted channel are reposted only in an age-restricted
+    starboard, and spoilers stay hidden in reposts.
+
+    Deleting a message deletes its reposts too, unless the server's admins
+    switch it off with /starboard follow_deletes.
     """
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.locks: dict[int, asyncio.Lock] = {}
+        # The messages most recently deleted, newest last.
+        self.deleted: collections.OrderedDict[int, None] = collections.OrderedDict()
         self.logger = logging.getLogger(self.__class__.__name__)
 
     @commands.Cog.listener()
@@ -119,15 +157,63 @@ class Starboard(commands.Cog):
     async def on_raw_message_delete(
         self, payload: discord.RawMessageDeleteEvent
     ) -> None:
-        if payload.guild_id is None:
+        if payload.guild_id is not None:
+            await self._after_deletion(payload.guild_id, [payload.message_id])
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(
+        self, payload: discord.RawBulkMessageDeleteEvent
+    ) -> None:
+        if payload.guild_id is not None:
+            await self._after_deletion(payload.guild_id, sorted(payload.message_ids))
+
+    async def _after_deletion(self, guild_id: int, message_ids: list[int]) -> None:
+        """Forget the deleted messages that were reposts, and delete the reposts
+        of the others, unless the server keeps them.
+        """
+        user_db = self.bot.user_db
+        follow = await user_db.get_starboard_follow_deletes(guild_id)
+        to_delete: list[tuple[str, int, int | None]] = []
+        # A repost being made holds the lock until it is recorded, so it is
+        # found here; one made later sees the message was deleted.
+        async with self.locks.setdefault(guild_id, asyncio.Lock()):
+            for message_id in message_ids:
+                self.deleted[message_id] = None
+                if await user_db.remove_starboard_message(starboard_msg_id=message_id):
+                    self.logger.info(f'Forgot repost {message_id}, which was deleted')
+                if not follow:
+                    continue
+                for repost in await user_db.get_starboard_reposts(message_id):
+                    to_delete.append(repost)
+                    await user_db.remove_starboard_message(
+                        original_msg_id=message_id, emoji=repost[0]
+                    )
+            while len(self.deleted) > _DELETED_KEPT:
+                self.deleted.popitem(last=False)
+        for emoji, repost_id, channel_id in to_delete:
+            await self._delete_repost(guild_id, emoji, repost_id, channel_id)
+
+    async def _delete_repost(
+        self, guild_id: int, emoji: str, repost_id: int, channel_id: int | None
+    ) -> None:
+        """Delete repost ``repost_id``, in channel ``channel_id`` or, for a repost
+        made before channels were recorded, in ``emoji``'s starboard channel.
+        """
+        if channel_id is None:
+            entry = await self.bot.user_db.get_starboard_entry(guild_id, emoji)
+            channel_id = None if entry is None else entry[0]
+        channel = None if channel_id is None else self.bot.get_channel(channel_id)
+        if channel is None:
+            self.logger.info(f'Kept repost {repost_id}: its channel is unknown')
             return
-        removed = await self.bot.user_db.remove_starboard_message(
-            starboard_msg_id=payload.message_id
-        )
-        if removed:
-            self.logger.info(
-                f'Removed starboard record for deleted message {payload.message_id}'
-            )
+        try:
+            await channel.get_partial_message(repost_id).delete()
+        except discord.NotFound:
+            pass  # deleted already
+        except discord.HTTPException as e:
+            self.logger.warning(f'Could not delete repost {repost_id}: {e}')
+        else:
+            self.logger.info(f'Deleted repost {repost_id}, as its original was')
 
     @staticmethod
     def prepare_embed(message: discord.Message, color: int) -> discord.Embed:
@@ -136,20 +222,25 @@ class Starboard(commands.Cog):
         embed.add_field(name='Jump to', value=f'[Original]({message.jump_url})')
 
         if message.content:
-            content = message.content
-            if len(content) > _FIELD_LIMIT:
-                # The repost links to the whole message.
-                content = f'{content[: _FIELD_LIMIT - 1]}…'
-            embed.add_field(name='Content', value=content, inline=False)
+            embed.add_field(
+                name='Content', value=_shortened(message.content), inline=False
+            )
 
         if message.embeds:
             data = message.embeds[0]
-            if data.type == 'image':
+            if data.type == 'image' and not _in_spoiler(message.content, data.url):
                 embed.set_image(url=data.url)
 
         if message.attachments:
             file = message.attachments[0]
-            if file.filename.lower().endswith(('png', 'jpeg', 'jpg', 'gif', 'webp')):
+            if file.is_spoiler():
+                # An image of an embed always shows: a link stays hidden.
+                embed.add_field(
+                    name=SPOILER_FIELD,
+                    value=f'||{markdown.link(file.filename, file.url)}||',
+                    inline=False,
+                )
+            elif file.filename.lower().endswith(('png', 'jpeg', 'jpg', 'gif', 'webp')):
                 embed.set_image(url=file.url)
             else:
                 embed.add_field(
@@ -193,9 +284,20 @@ class Starboard(commands.Cog):
         count = sum(r.count for r in message.reactions if str(r) == emoji)
         if count < threshold:
             return
+        # Every member, whose roles combine and who may have overwrites of their
+        # own: too slow to check at each reaction, so only now.
+        source = channel.parent if isinstance(channel, discord.Thread) else channel
+        if _hidden_from_some_readers(guild.members, source, starboard_channel):
+            self.logger.debug(
+                f'Not reposting message {message.id}: a member who reads the '
+                "starboard can't see its channel"
+            )
+            return
 
         lock = self.locks.setdefault(payload.guild_id, asyncio.Lock())
         async with lock:
+            if message.id in self.deleted:
+                return
             if await self.bot.user_db.check_exists_starboard_message(message.id, emoji):
                 return
             # Not `color or ...`: 0, which is #000000, is a colour too.
@@ -204,7 +306,7 @@ class Starboard(commands.Cog):
             embed = self.prepare_embed(message, color)
             star_msg = await starboard_channel.send(embed=embed)
             await self.bot.user_db.add_starboard_message(
-                message.id, star_msg.id, payload.guild_id, emoji
+                message.id, star_msg.id, payload.guild_id, emoji, starboard_channel.id
             )
             self.logger.info(f'Added message {message.id} to starboard under {emoji}')
 
@@ -219,7 +321,9 @@ class Starboard(commands.Cog):
         the starboard, messages that some of them couldn't read where they
         were posted stay there too: those in a private thread, or in a channel
         that a role able to see the starboard can't see (for a thread, the
-        channel it is in).
+        channel it is in). Those in an age-restricted channel are for adults
+        alone, so they go only to an age-restricted starboard. Members are
+        checked one by one only once a message has enough reactions.
 
         The bot's access service knows the staff channel; without one, no
         channel is the staff channel. While the server's access settings need
@@ -242,7 +346,9 @@ class Starboard(commands.Cog):
             channel = channel.parent
             if channel is None:
                 return "its thread's channel is unknown"
-        if _hidden_from_some_readers(guild, channel, starboard):
+        if channel.is_nsfw() and not starboard.is_nsfw():
+            return 'it is in an age-restricted channel, and the starboard is not'
+        if _hidden_from_some_readers(guild.roles, channel, starboard):
             return 'not every reader of the starboard can see its channel'
         return None
 
@@ -253,7 +359,10 @@ class Starboard(commands.Cog):
         Once a message gets enough reactions with a starboard emoji, the bot
         reposts it in that emoji's channel. Messages in the staff channel and
         its threads, in private threads, and in channels that some readers of
-        the starboard channel can't see are never reposted.
+        the starboard channel can't see are never reposted. Nor are those in an
+        age-restricted channel, unless the starboard channel is one too.
+        Spoilers stay hidden, and deleting a message deletes its reposts unless
+        you switch that off with /starboard follow_deletes.
 
         Examples:
             /starboard show
@@ -440,6 +549,28 @@ class Starboard(commands.Cog):
         await ctx.send(
             embed=discord_common.embed_success(FORGOTTEN_TEXT.format(emoji=emoji))
         )
+
+    @starboard.command(brief='Choose whether deleting a message deletes its reposts')
+    @app_commands.describe(
+        on='True to delete the reposts of a deleted message, False to keep them; '
+        'shows which it is if left out'
+    )
+    async def follow_deletes(
+        self, ctx: commands.Context, on: bool | None = None
+    ) -> None:
+        """Choose whether deleting a message also deletes its reposts. It does,
+        unless you switch it off. Leave the choice out to see which it is.
+
+        Examples:
+            /starboard follow_deletes on:False
+            ;starboard follow_deletes yes
+        """
+        if on is None:
+            on = await self.bot.user_db.get_starboard_follow_deletes(ctx.guild.id)
+        else:
+            await self.bot.user_db.set_starboard_follow_deletes(ctx.guild.id, on)
+        text = FOLLOWING_DELETES_TEXT if on else KEEPING_REPOSTS_TEXT
+        await ctx.send(embed=discord_common.embed_success(text))
 
     @discord_common.send_error_if(StarboardCogError)
     async def cog_command_error(

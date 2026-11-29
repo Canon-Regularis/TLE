@@ -101,6 +101,7 @@ SLASH_LIST: dict[str, tuple[int | None, set[str]]] = {
             'starboard add',
             'starboard delete',
             'starboard edit_threshold',
+            'starboard follow_deletes',
             'starboard edit_color',
             'starboard here',
             'starboard clear',
