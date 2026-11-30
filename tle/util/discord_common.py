@@ -395,6 +395,13 @@ _SHOWN_ARGUMENT = 50
 
 def input_error_text(error: commands.UserInputError) -> str:
     """What to tell the member about ``error``, a mistake in what they typed."""
+    if (
+        isinstance(error, commands.RangeError)
+        and isinstance(error.value, (int, float))
+        and error.minimum is not None
+        and error.maximum is not None
+    ):
+        return f'Give a number from {error.minimum} to {error.maximum}.'
     for error_type, text in _NOT_FOUND:
         if isinstance(error, error_type):
             typed = str(error.argument)
