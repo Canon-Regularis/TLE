@@ -124,6 +124,7 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'starboard here': Rule(Who.ADMIN, Where.ANYWHERE),
         'starboard clear': Rule(Who.ADMIN, Where.STAFF),
         'starboard remove': Rule(Who.ADMIN, Where.STAFF),
+        'starboard follow_deletes': Rule(Who.ADMIN, Where.STAFF),
         # KcpcAdmin. The status shows the bot's internals, so it stays in the
         # staff channel.
         'kcpc': Rule(Who.ADMIN, Where.STAFF),

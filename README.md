@@ -82,7 +82,10 @@ everything.
   `/link codeforces`.
 - **Starboard.** Messages in the staff channel and its threads, in private
   threads, and in channels that some readers of the starboard channel can't
-  see are never reposted.
+  see, by their roles or their own permissions, are never reposted. Messages
+  in an age-restricted channel go only to an age-restricted starboard, and a
+  spoiler stays hidden in the repost. Deleting a message deletes its reposts,
+  unless admins switch that off with `/starboard follow_deletes on:False`.
 - **The bot owner's commands.** `;meta guilds` sends the list of the bot's
   servers by direct message, never to a channel; `;meta kill` stops the bot;
   `;cache …` reloads the Codeforces caches that every server shares.

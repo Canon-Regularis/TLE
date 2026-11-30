@@ -30,6 +30,9 @@ from tle.cogs import starboard
 from tle.cogs.starboard import (
     ADDED_WITHOUT_CHANNEL_TEXT,
     BAD_COLOUR_TEXT,
+    FOLLOWING_DELETES_TEXT,
+    KEEPING_REPOSTS_TEXT,
+    SPOILER_FIELD,
     Starboard,
     StarboardCogError,
     parse_colour,
@@ -53,6 +56,7 @@ ADMIN_ID = 1_400_000_000_000_000_001
 MEMBER_ID = 1_400_000_000_000_000_002
 BOT_USER_ID = 1_400_000_000_000_000_050
 STAR = '\N{WHITE MEDIUM STAR}'
+URL = 'https://e.com/cat.png'
 GOLD = 0xFFD700
 DEFAULT_COLOUR = constants._DEFAULT_COLOR  # 0xFFAA10
 SUBCOMMANDS = [
@@ -61,6 +65,7 @@ SUBCOMMANDS = [
     'delete',
     'edit_color',
     'edit_threshold',
+    'follow_deletes',
     'here',
     'remove',
 ]
@@ -101,9 +106,13 @@ def ctx() -> MagicMock:
 
 
 def text_channel(channel_id: int) -> MagicMock:
-    return MagicMock(
+    """A channel that isn't age-restricted, without overwrites for members."""
+    channel = MagicMock(
         spec=discord.TextChannel, id=channel_id, mention=f'<#{channel_id}>'
     )
+    channel.is_nsfw.return_value = False
+    channel.overwrites = {}
+    return channel
 
 
 async def run(cog: Starboard, name: str, ctx: MagicMock, *args: object) -> None:
@@ -424,10 +433,12 @@ def channels(bot: MagicMock) -> dict[int, MagicMock]:
     found: dict[int, MagicMock] = {}
     guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
     guild.get_channel.side_effect = found.get
+    guild.members = []
     bot.get_guild.return_value = guild
     bot.get_channel.side_effect = found.get
     for channel_id in (STAFF_CHANNEL_ID, GENERAL_ID, STARBOARD_ID):
         found[channel_id] = text_channel(channel_id)
+        found[channel_id].guild = guild
     found[STARBOARD_ID].send = AsyncMock(
         return_value=MagicMock(spec=discord.Message, id=REPOST_ID)
     )
@@ -483,11 +494,15 @@ def roles(bot: MagicMock, channels: dict[int, MagicMock]) -> list[MagicMock]:
     return [everyone, moderators]
 
 
-def seen_by(channel: MagicMock, *roles: MagicMock) -> None:
-    """Let ``roles``, and no other role, see ``channel``."""
-    channel.permissions_for.side_effect = lambda role: discord.Permissions(
-        view_channel=role in roles
-    )
+def seen_by(channel: MagicMock, *readers: MagicMock) -> None:
+    """Let ``readers``, roles or members, and no one else see ``channel``."""
+
+    def permissions(reader: object) -> discord.Permissions:
+        # As discord.py: it works out the permissions of roles and members.
+        assert not isinstance(reader, discord.Object), 'not a role or member'
+        return discord.Permissions(view_channel=reader in readers)
+
+    channel.permissions_for.side_effect = permissions
 
 
 def starred(
@@ -707,6 +722,27 @@ async def test_a_message_whose_channel_the_bot_can_t_find_is_left_alone(
 
 
 @pytest.mark.parametrize(
+    ('content', 'shown'),
+    [
+        ('||' + 'x' * 1100 + '||', '||' + 'x' * 1019 + '||…'),
+        ('||a|| ' + 'x' * 1100, '||a|| ' + 'x' * 1017 + '…'),
+        ('x' * 1021 + '||secret||', 'x' * 1021 + '…'),
+        ('x' * 1022 + '||secret||', 'x' * 1022 + '…'),
+        ('x' * 1018 + '||ab||cd||', 'x' * 1018 + '||a||…'),
+    ],
+    ids=['across', 'before', 'at the cut', 'half a mark', 'a second one'],
+)
+def test_a_spoiler_that_a_cut_would_open_stays_closed(content: str, shown: str) -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3, content=content)
+
+    shown_text = fields(Starboard.prepare_embed(message, GOLD))['Content']
+
+    assert shown_text == shown
+    assert shown_text is not None and len(shown_text) <= 1024
+    assert shown_text.count('||') % 2 == 0
+
+
+@pytest.mark.parametrize(
     ('length', 'shown'),
     [(1024, 'x' * 1024), (1025, 'x' * 1023 + '…'), (2000, 'x' * 1023 + '…')],
     ids=['1024', '1025', '2000'],
@@ -720,6 +756,490 @@ def test_a_long_message_is_cut_short_in_its_repost(length: int, shown: str) -> N
 
     assert fields(embed)['Content'] == shown
     assert fields(embed)['Jump to'] == f'[Original]({message.jump_url})'
+
+
+# Spoilers, age limits and members' own permissions
+
+
+def attachment(filename: str) -> MagicMock:
+    """A file attached to a message; Discord marks a spoiler by its name."""
+    file = MagicMock(spec=discord.Attachment, filename=filename)
+    file.url = f'https://cdn.discordapp.com/attachments/1/2/{filename}'
+    file.is_spoiler.return_value = filename.startswith('SPOILER_')
+    return file
+
+
+@pytest.mark.parametrize('filename', ['SPOILER_cat.png', 'SPOILER_notes.pdf'])
+def test_a_spoiler_attachment_is_linked_as_a_spoiler_never_shown(
+    filename: str,
+) -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    file = attachment(filename)
+    message.attachments = [file]
+
+    embed = Starboard.prepare_embed(message, GOLD)
+
+    assert embed.image.url is None
+    shown = fields(embed)[SPOILER_FIELD]
+    assert shown == f'||[{filename.replace("_", chr(92) + "_")}]({file.url})||'
+    assert 'Attachment' not in fields(embed)
+
+
+@pytest.mark.parametrize(
+    ('filename', 'image'), [('cat.png', True), ('notes.pdf', False)]
+)
+def test_an_attachment_that_is_no_spoiler_shows_as_before(
+    filename: str, image: bool
+) -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    file = attachment(filename)
+    message.attachments = [file]
+
+    embed = Starboard.prepare_embed(message, GOLD)
+
+    assert embed.image.url == (file.url if image else None)
+    assert SPOILER_FIELD not in fields(embed)
+
+
+@pytest.mark.parametrize(
+    ('content', 'shown'),
+    [
+        ('Look: ||https://e.com/cat.png||', False),
+        ('||Look:\nhttps://e.com/cat.png||', False),
+        ('Look: https://e.com/cat.png', True),
+        ('||a spoiler|| and https://e.com/cat.png', True),
+    ],
+)
+def test_an_image_link_in_a_spoiler_is_not_shown_as_the_image(
+    content: str, shown: bool
+) -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3, content=content)
+    message.embeds = [MagicMock(spec=discord.Embed, type='image', url=URL)]
+
+    embed = Starboard.prepare_embed(message, GOLD)
+
+    assert embed.image.url == (URL if shown else None)
+    # The text keeps its spoiler.
+    assert fields(embed)['Content'] == content
+
+
+@pytest.mark.usefixtures('star', 'staff_channel', 'roles')
+@pytest.mark.parametrize('thread', [False, True], ids=['channel', 'thread'])
+async def test_an_age_restricted_message_stays_out_of_a_normal_starboard(
+    cog: Starboard, channels: dict[int, MagicMock], user_db: UserDbConn, thread: bool
+) -> None:
+    channels[GENERAL_ID].is_nsfw.return_value = True
+    channel = place(channels, GENERAL_ID, thread=thread)
+    starred(channel, reactions=10)
+
+    await react(cog, channel.id)
+
+    channels[STARBOARD_ID].send.assert_not_awaited()
+    channel.fetch_message.assert_not_awaited()
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel', 'roles')
+@pytest.mark.parametrize(
+    'restricted', [(True, True), (False, True)], ids=['both', 'the starboard']
+)
+async def test_an_age_restricted_starboard_takes_any_message(
+    cog: Starboard, channels: dict[int, MagicMock], restricted: tuple[bool, bool]
+) -> None:
+    source, board = restricted
+    channels[GENERAL_ID].is_nsfw.return_value = source
+    channels[STARBOARD_ID].is_nsfw.return_value = board
+    starred(channels[GENERAL_ID], reactions=3)
+
+    await react(cog, GENERAL_ID)
+
+    assert fields(repost(channels))['Content'] == 'A neat trick'
+
+
+def member_overwrite(channel: MagicMock, target: object, *, view: bool) -> None:
+    channel.overwrites = {target: discord.PermissionOverwrite(view_channel=view)}
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_message_hidden_from_one_member_who_reads_the_starboard_stays_put(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    roles: list[MagicMock],
+    user_db: UserDbConn,
+) -> None:
+    # Every role sees both channels, but an overwrite hides the source from one
+    # member.
+    member = MagicMock(spec=discord.Member, id=MEMBER_ID)
+    bot_guild(channels).members = [member]
+    seen_by(channels[STARBOARD_ID], *roles, member)
+    seen_by(channels[GENERAL_ID], *roles)
+    member_overwrite(channels[GENERAL_ID], member, view=False)
+    starred(channels[GENERAL_ID], reactions=10)
+
+    await react(cog, GENERAL_ID)
+
+    channels[STARBOARD_ID].send.assert_not_awaited()
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_member_whose_roles_combine_counts_as_a_reader(
+    cog: Starboard, channels: dict[int, MagicMock], roles: list[MagicMock]
+) -> None:
+    # No overwrite of their own and no single role says so, but together their
+    # roles let them see the starboard and not the source, as discord.py works
+    # it out for the member.
+    member = MagicMock(spec=discord.Member, id=MEMBER_ID)
+    bot_guild(channels).members = [member]
+    seen_by(channels[STARBOARD_ID], *roles, member)
+    seen_by(channels[GENERAL_ID], *roles)
+    starred(channels[GENERAL_ID], reactions=10)
+
+    await react(cog, GENERAL_ID)
+
+    channels[STARBOARD_ID].send.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_members_are_checked_only_once_a_message_has_enough_reactions(
+    cog: Starboard, channels: dict[int, MagicMock], roles: list[MagicMock]
+) -> None:
+    member = MagicMock(spec=discord.Member, id=MEMBER_ID)
+    bot_guild(channels).members = [member]
+    asked: list[object] = []
+    starboard_view = channels[STARBOARD_ID].permissions_for.side_effect
+
+    def recorded(reader: object) -> discord.Permissions:
+        asked.append(reader)
+        return starboard_view(reader)
+
+    channels[STARBOARD_ID].permissions_for.side_effect = recorded
+    starred(channels[GENERAL_ID], reactions=2)
+
+    await react(cog, GENERAL_ID)
+
+    assert member not in asked
+    starred(channels[GENERAL_ID], reactions=3)
+    await react(cog, GENERAL_ID)
+    assert member in asked
+    repost(channels)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_member_let_into_the_starboard_alone_keeps_others_messages_there(
+    cog: Starboard, channels: dict[int, MagicMock], roles: list[MagicMock]
+) -> None:
+    # Both channels are for moderators, and an overwrite lets one member who
+    # isn't one read the starboard.
+    _, moderators = roles
+    member = MagicMock(spec=discord.Member, id=MEMBER_ID)
+    bot_guild(channels).members = [member]
+    seen_by(channels[MODS_ID], moderators)
+    seen_by(channels[STARBOARD_ID], moderators, member)
+    member_overwrite(channels[STARBOARD_ID], member, view=True)
+    starred(channels[MODS_ID], reactions=10)
+
+    await react(cog, MODS_ID)
+
+    channels[STARBOARD_ID].send.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_the_overwrite_of_someone_who_left_counts_for_nothing(
+    cog: Starboard, channels: dict[int, MagicMock], roles: list[MagicMock]
+) -> None:
+    # discord.py gives an Object for someone it doesn't hold, such as a member
+    # who left: only the server's members are readers.
+    member_overwrite(channels[GENERAL_ID], discord.Object(MEMBER_ID), view=False)
+    starred(channels[GENERAL_ID], reactions=3)
+
+    await react(cog, GENERAL_ID)
+
+    repost(channels)
+
+
+def bot_guild(channels: dict[int, MagicMock]) -> MagicMock:
+    """The server, as the bot's cache holds it."""
+    guild: MagicMock = channels[STARBOARD_ID].guild
+    return guild
+
+
+# Deleted messages and their reposts
+
+OTHER_MESSAGE_ID = 1_300_000_000_000_000_003
+OTHER_REPOST_ID = 1_300_000_000_000_000_004
+HEART = '\N{HEAVY BLACK HEART}'
+
+
+@pytest.fixture
+def reposts(channels: dict[int, MagicMock]) -> dict[int, AsyncMock]:
+    """How each message in the starboard channels is deleted, by its id."""
+    channels[OTHER_STARBOARD_ID] = text_channel(OTHER_STARBOARD_ID)
+    deletes: dict[int, AsyncMock] = {}
+
+    def partial(message_id: int) -> MagicMock:
+        message = MagicMock(spec=discord.PartialMessage, id=message_id)
+        message.delete = deletes.setdefault(message_id, AsyncMock())
+        return message
+
+    for channel_id in (STARBOARD_ID, OTHER_STARBOARD_ID):
+        channels[channel_id].get_partial_message.side_effect = partial
+    return deletes
+
+
+async def deleted(cog: Starboard, *message_ids: int) -> None:
+    """Messages ``message_ids`` are deleted, as discord.py tells the cog: one
+    by one, or several at once.
+    """
+    if len(message_ids) == 1:
+        payload = MagicMock(
+            spec=discord.RawMessageDeleteEvent,
+            guild_id=GUILD_ID,
+            message_id=message_ids[0],
+        )
+        await cog.on_raw_message_delete(payload)
+    else:
+        bulk = MagicMock(
+            spec=discord.RawBulkMessageDeleteEvent,
+            guild_id=GUILD_ID,
+            message_ids=set(message_ids),
+        )
+        await cog.on_raw_bulk_message_delete(bulk)
+
+
+async def reposts_of(user_db: UserDbConn, message_id: int) -> list[Any]:
+    return await user_db.get_starboard_reposts(message_id)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_repost_records_its_channel(
+    cog: Starboard, channels: dict[int, MagicMock], user_db: UserDbConn
+) -> None:
+    starred(channels[GENERAL_ID], reactions=3)
+
+    await react(cog, GENERAL_ID)
+
+    assert await reposts_of(user_db, MESSAGE_ID) == [(STAR, REPOST_ID, STARBOARD_ID)]
+
+
+@pytest.mark.usefixtures('star')
+async def test_deleting_a_message_deletes_its_reposts_for_every_emoji(
+    cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock]
+) -> None:
+    await user_db.add_starboard_message(
+        MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
+    )
+    await user_db.add_starboard_message(
+        MESSAGE_ID, OTHER_REPOST_ID, GUILD_ID, HEART, OTHER_STARBOARD_ID
+    )
+
+    await deleted(cog, MESSAGE_ID)
+
+    reposts[REPOST_ID].assert_awaited_once_with()
+    reposts[OTHER_REPOST_ID].assert_awaited_once_with()
+    assert await reposts_of(user_db, MESSAGE_ID) == []
+
+
+@pytest.mark.usefixtures('star')
+async def test_a_bulk_deletion_deletes_the_reposts_of_each_message(
+    cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock]
+) -> None:
+    await user_db.add_starboard_message(
+        MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
+    )
+    await user_db.add_starboard_message(
+        OTHER_MESSAGE_ID, OTHER_REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
+    )
+
+    # With a message that has no repost, and a repost deleted with them.
+    await deleted(cog, MESSAGE_ID, OTHER_MESSAGE_ID, 1, OTHER_REPOST_ID)
+
+    reposts[REPOST_ID].assert_awaited_once_with()
+    reposts[OTHER_REPOST_ID].assert_awaited_once_with()
+    assert await reposts_of(user_db, MESSAGE_ID) == []
+    assert await reposts_of(user_db, OTHER_MESSAGE_ID) == []
+
+
+@pytest.mark.usefixtures('star')
+async def test_an_old_repost_is_looked_for_in_its_emoji_s_starboard(
+    cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock]
+) -> None:
+    # Made before reposts recorded their channel.
+    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+
+    await deleted(cog, MESSAGE_ID)
+
+    reposts[REPOST_ID].assert_awaited_once_with()
+    assert await reposts_of(user_db, MESSAGE_ID) == []
+
+
+@pytest.mark.usefixtures('star')
+@pytest.mark.parametrize(
+    'failure',
+    [
+        discord.NotFound(MagicMock(status=404, reason='Not Found'), 'gone'),
+        discord.Forbidden(MagicMock(status=403, reason='Forbidden'), 'no'),
+    ],
+    ids=['gone already', 'refused'],
+)
+async def test_a_repost_that_can_t_be_deleted_is_forgotten_all_the_same(
+    cog: Starboard,
+    user_db: UserDbConn,
+    reposts: dict[int, AsyncMock],
+    failure: discord.HTTPException,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await user_db.add_starboard_message(
+        MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
+    )
+    reposts[REPOST_ID] = AsyncMock(side_effect=failure)
+
+    with caplog.at_level(logging.INFO):
+        await deleted(cog, MESSAGE_ID)
+
+    reposts[REPOST_ID].assert_awaited_once_with()
+    assert await reposts_of(user_db, MESSAGE_ID) == []
+    # A repost deleted already is no failure; a refusal is worth a warning.
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == (0 if isinstance(failure, discord.NotFound) else 1)
+
+
+@pytest.mark.usefixtures('channels')
+async def test_a_repost_in_a_channel_the_bot_can_t_find_is_forgotten(
+    cog: Starboard, user_db: UserDbConn
+) -> None:
+    # Its channel was deleted, say; and an old one whose emoji has no channel.
+    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, 5)
+    await user_db.add_starboard_message(MESSAGE_ID, OTHER_REPOST_ID, GUILD_ID, HEART)
+
+    await deleted(cog, MESSAGE_ID)
+
+    assert await reposts_of(user_db, MESSAGE_ID) == []
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_message_deleted_while_its_repost_is_made_loses_it(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    user_db: UserDbConn,
+    reposts: dict[int, AsyncMock],
+) -> None:
+    # The deletion comes while the repost is being sent: it waits for the
+    # repost to be recorded, then deletes it.
+    starred(channels[GENERAL_ID], reactions=3)
+    deletion: list[asyncio.Task[None]] = []
+
+    async def send(**kwargs: Any) -> MagicMock:
+        deletion.append(asyncio.create_task(deleted(cog, MESSAGE_ID)))
+        # Long enough for the deletion to finish, if nothing held it back.
+        await asyncio.wait(deletion, timeout=0.5)
+        return MagicMock(spec=discord.Message, id=REPOST_ID)
+
+    channels[STARBOARD_ID].send = AsyncMock(side_effect=send)
+
+    await react(cog, GENERAL_ID)
+    await deletion[0]
+
+    reposts[REPOST_ID].assert_awaited_once_with()
+    assert await reposts_of(user_db, MESSAGE_ID) == []
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_message_deleted_while_it_is_fetched_is_not_reposted(
+    cog: Starboard, channels: dict[int, MagicMock], user_db: UserDbConn
+) -> None:
+    channel = channels[GENERAL_ID]
+    message = starred(channel, reactions=3)
+
+    async def fetch(message_id: int) -> MagicMock:
+        await deleted(cog, MESSAGE_ID)
+        return message
+
+    channel.fetch_message = AsyncMock(side_effect=fetch)
+
+    await react(cog, GENERAL_ID)
+
+    channels[STARBOARD_ID].send.assert_not_awaited()
+    assert await reposts_of(user_db, MESSAGE_ID) == []
+
+
+async def test_the_cog_remembers_only_the_latest_deletions(
+    cog: Starboard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(starboard, '_DELETED_KEPT', 2)
+
+    await deleted(cog, 1, 2, 3)
+    await deleted(cog, 4)
+
+    assert list(cog.deleted) == [3, 4]
+
+
+@pytest.mark.usefixtures('star')
+async def test_a_server_that_keeps_reposts_keeps_them(
+    cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock]
+) -> None:
+    await user_db.set_starboard_follow_deletes(GUILD_ID, False)
+    await user_db.add_starboard_message(
+        MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
+    )
+
+    await deleted(cog, MESSAGE_ID)
+    await deleted(cog, MESSAGE_ID, OTHER_MESSAGE_ID)
+
+    assert reposts == {}
+    assert await reposts_of(user_db, MESSAGE_ID) == [(STAR, REPOST_ID, STARBOARD_ID)]
+
+
+@pytest.mark.usefixtures('star')
+@pytest.mark.parametrize('follow', [True, False], ids=['following', 'keeping'])
+async def test_deleting_a_repost_only_forgets_it(
+    cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock], follow: bool
+) -> None:
+    await user_db.set_starboard_follow_deletes(GUILD_ID, follow)
+    await user_db.add_starboard_message(
+        MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
+    )
+
+    await deleted(cog, REPOST_ID)
+
+    assert reposts == {}
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+async def test_a_deletion_outside_a_server_is_ignored(
+    cog: Starboard, user_db: UserDbConn
+) -> None:
+    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    for event in (discord.RawMessageDeleteEvent, discord.RawBulkMessageDeleteEvent):
+        payload = MagicMock(
+            spec=event, guild_id=None, message_id=REPOST_ID, message_ids={REPOST_ID}
+        )
+        listener = (
+            cog.on_raw_message_delete
+            if event is discord.RawMessageDeleteEvent
+            else cog.on_raw_bulk_message_delete
+        )
+        await listener(payload)
+
+    assert await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+async def test_follow_deletes_sets_and_shows_the_server_s_choice(
+    cog: Starboard, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    answers = []
+    for on in (None, False, None, True):
+        ctx.send.reset_mock()
+        await run(cog, 'follow_deletes', ctx, on)
+        answers.append(reply(ctx))
+
+    assert answers == [
+        FOLLOWING_DELETES_TEXT,
+        KEEPING_REPOSTS_TEXT,
+        KEEPING_REPOSTS_TEXT,
+        FOLLOWING_DELETES_TEXT,
+    ]
+    assert await user_db.get_starboard_follow_deletes(GUILD_ID)
 
 
 # As admins and members use the commands
@@ -833,7 +1353,7 @@ async def use(
     name: str,
     *,
     slash: bool,
-    **options: str | int,
+    **options: str | int | bool,
 ) -> TLEContext:
     """Use the starboard command ``name`` with ``options``, as ``member`` in a
     channel: as a prefix command, from its message, as ``process_commands``
@@ -867,10 +1387,10 @@ async def use_slash(
     member: MagicMock,
     channel: MagicMock,
     name: str,
-    options: dict[str, str | int],
+    options: dict[str, str | int | bool],
 ) -> Any:
     given = [
-        {'type': 4 if isinstance(value, int) else 3, 'name': option, 'value': value}
+        {'type': _option_type(value), 'name': option, 'value': value}
         for option, value in options.items()
     ]
     subcommand = {'type': 1, 'name': name, 'options': given}
@@ -898,6 +1418,13 @@ async def use_slash(
     )
     await bot.tree._call(interaction)
     return interaction._baton
+
+
+def _option_type(value: str | int | bool) -> int:
+    """The type of a slash command's option, as Discord gives it."""
+    if isinstance(value, bool):
+        return 5
+    return 4 if isinstance(value, int) else 3
 
 
 def answers(ctx: TLEContext, posted: AsyncMock) -> list[tuple[str | None, bool]]:
@@ -986,3 +1513,39 @@ async def test_a_bad_colour_gets_a_friendly_error(
     assert answers(ctx, posted) == [(BAD_COLOUR_TEXT, slash)]
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
     assert await stored(user_db) == {}
+
+
+@pytest.mark.parametrize('slash', [False, True], ids=['prefix', 'slash'])
+async def test_an_admin_can_keep_reposts_of_deleted_messages(
+    live_bot: TLELikeBot,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    posted: AsyncMock,
+    slash: bool,
+) -> None:
+    admin = make_member(guild, ADMIN_ID, manage_guild=True)
+
+    ctx = await use(
+        live_bot, admin, STAFF_CHANNEL_ID, 'follow_deletes', slash=slash, on=False
+    )
+
+    assert answers(ctx, posted) == [(KEEPING_REPOSTS_TEXT, False)]
+    assert not await user_db.get_starboard_follow_deletes(GUILD_ID)
+
+
+@pytest.mark.parametrize('slash', [False, True], ids=['prefix', 'slash'])
+async def test_members_can_t_change_what_deletions_do(
+    live_bot: TLELikeBot,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    posted: AsyncMock,
+    slash: bool,
+) -> None:
+    member = make_member(guild, MEMBER_ID, manage_guild=False)
+
+    ctx = await use(
+        live_bot, member, STAFF_CHANNEL_ID, 'follow_deletes', slash=slash, on=False
+    )
+
+    assert answers(ctx, posted) == ([(NOT_ALLOWED_MESSAGE, True)] if slash else [])
+    assert await user_db.get_starboard_follow_deletes(GUILD_ID)
