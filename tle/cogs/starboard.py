@@ -1,7 +1,9 @@
 import asyncio
 import collections
+import contextlib
 import logging
 import re
+import unicodedata
 from typing import Any
 
 import discord
@@ -23,6 +25,31 @@ _SPOILER_MARK = re.compile(r'\|\|')
 _DELETED_KEPT = 1000
 # The name of the field that links a spoiler attachment, still hidden.
 SPOILER_FIELD = 'Attachment (spoiler)'
+# The least room worth a description in a field.
+_MIN_DESCRIPTION = 20
+_BACKSLASH = chr(92)
+# How many reactions a message may need.
+Threshold = commands.Range[int, 1, 1000]
+# The permissions the bot needs to read a starred message, and to repost it.
+_READ_PERMISSIONS = ('view_channel', 'read_message_history')
+_POST_PERMISSIONS = ('view_channel', 'send_messages', 'embed_links')
+# A message's link, as Discord's Copy Message Link gives it.
+_MESSAGE_LINK = re.compile(
+    r'<?https?://(?:(?:www|ptb|canary)\.)?discord(?:app)?\.com/channels/'
+    r'(\d+)/(\d+)/(\d+)/?(?:[?#]\S*)?>?'
+)
+_MESSAGE_ID = re.compile(r'\d{15,20}')
+_CUSTOM_EMOJI = re.compile(r'<a?:\w{2,32}:\d{15,20}>')
+# What joins and changes the symbols of a Unicode emoji: a joiner, variation
+# selectors and the keycap.
+_EMOJI_GLUE = frozenset('\u200d\ufe0e\ufe0f\u20e3')
+# The blocks of emoji, whose newer ones the Unicode data of an older Python
+# doesn't know yet.
+_EMOJI_BLOCKS = ((0x1F000, 0x1FAFF), (0x2600, 0x27BF), (0x2B00, 0x2BFF))
+# Emoji whose characters Unicode counts as letters or punctuation.
+_OTHER_EMOJI = frozenset('\u2139\u24c2\u203c\u2049\u3030\u303d')
+_MAX_CHOICES = 25  # the most autocomplete suggestions Discord shows
+_CHOICE_LIMIT = 100
 
 # The replies to admins. Embeds never ping, so they show emojis and channels
 # as they are.
@@ -49,6 +76,14 @@ CLEARED_TEXT = (
 )
 FORGOTTEN_TEXT = "Forgot that message's repost for {emoji}: it can be reposted again."
 FOLLOWING_DELETES_TEXT = 'Deleting a message deletes its reposts too.'
+BAD_EMOJI_TEXT = "Give one emoji, such as ⭐, or one of this server's own emojis."
+BAD_MESSAGE_TEXT = (
+    "Give the message's link, from Copy Message Link in its menu, or its ID."
+)
+OTHER_SERVER_TEXT = 'That message is in another server.'
+CANT_POST_HERE_TEXT = "I can't post here yet: give me {permissions} in this channel."
+MORE_ATTACHMENTS_FIELD = 'More attachments'
+DESCRIPTION_FIELD = 'Image description'
 KEEPING_REPOSTS_TEXT = (
     'Deleting a message keeps its reposts. Delete a repost to remove it.'
 )
@@ -79,6 +114,82 @@ def _reactions(count: int, emoji: str) -> str:
     return f'{count} {emoji} reaction{"" if count == 1 else "s"}'
 
 
+def is_emoji(text: str) -> bool:
+    """Whether ``text`` is one emoji: a custom one, as ``<:name:id>``, or a
+    Unicode one, with any modifiers, joined parts or keycap.
+    """
+    if _CUSTOM_EMOJI.fullmatch(text):
+        return True
+    if text[:1] in '0123456789#*' and len(text) > 1:  # a keycap, such as 1️⃣
+        return text[-1] == '\u20e3' and set(text[1:]) <= _EMOJI_GLUE
+    symbols = 0
+    regional = 0
+    previous = ''
+    for index, char in enumerate(text):
+        code = ord(char)
+        if 0x1F1E6 <= code <= 0x1F1FF:  # half a flag
+            regional += 1
+            symbols += regional % 2
+        elif (
+            char in _EMOJI_GLUE
+            or 0x1F3FB <= code <= 0x1F3FF  # a skin tone
+            or 0xE0020 <= code <= 0xE007F  # the tags of a flag such as England's
+            or (code > 0x7F and unicodedata.category(char) in ('Mn', 'Me'))
+        ):
+            pass
+        elif _emoji_symbol(char, text[index + 1 : index + 2]):
+            symbols += previous != '\u200d'
+        else:
+            return False
+        previous = char
+    return symbols == 1 and regional % 2 == 0
+
+
+def _emoji_symbol(char: str, after: str) -> bool:
+    """Whether ``char``, followed by ``after``, is an emoji's own symbol."""
+    code = ord(char)
+    if code <= 0x7F:
+        return False
+    if char in _OTHER_EMOJI or any(low <= code <= high for low, high in _EMOJI_BLOCKS):
+        return True
+    kind = unicodedata.category(char)
+    # Arrows and the like are emoji only as Discord sends them: with U+FE0F.
+    return kind == 'So' or (kind in ('Sm', 'Po', 'Pd') and after == '\ufe0f')
+
+
+def message_id_in(text: str, guild_id: int) -> int:
+    """The ID of the message that ``text`` gives as a link or as an ID.
+
+    ``StarboardCogError`` if it gives none, or a message of another server.
+    """
+    text = text.strip()
+    if _MESSAGE_ID.fullmatch(text):
+        return int(text)
+    link = _MESSAGE_LINK.fullmatch(text)
+    if link is None:
+        raise StarboardCogError(BAD_MESSAGE_TEXT)
+    if int(link[1]) != guild_id:
+        raise StarboardCogError(OTHER_SERVER_TEXT)
+    return int(link[3])
+
+
+def _missing(channel: Any, member: Any, names: tuple[str, ...]) -> list[str]:
+    """The permissions of ``names`` that ``member`` lacks in ``channel``, as
+    Discord names them, such as 'Send Messages'.
+    """
+    permissions = channel.permissions_for(member)
+    return [
+        name.replace('_', ' ').title()
+        for name in names
+        if not getattr(permissions, name)
+    ]
+
+
+def _joined(names: list[str]) -> str:
+    """'a', 'a and b', or 'a, b and c'."""
+    return names[0] if len(names) == 1 else f'{", ".join(names[:-1])} and {names[-1]}'
+
+
 def _hidden_from_some_readers(readers: Any, source: Any, starboard: Any) -> bool:
     """Whether one of ``readers``, roles or members, can see the channel
     ``starboard`` but not the channel ``source``.
@@ -88,6 +199,29 @@ def _hidden_from_some_readers(readers: Any, source: Any, starboard: Any) -> bool
         and not source.permissions_for(reader).view_channel
         for reader in readers
     )
+
+
+def _emoji_name(emoji: str) -> str:
+    """How a suggestion shows ``emoji``: a custom one by its name, ':kcpc:'."""
+    if _CUSTOM_EMOJI.fullmatch(emoji):
+        return f':{discord.PartialEmoji.from_str(emoji).name}:'
+    return emoji
+
+
+def _description(file: discord.Attachment, room: int) -> str | None:
+    """What describes the attachment ``file``, escaped and cut to ``room``
+    characters; None if nothing does or there is no room.
+    """
+    if not file.description or room < _MIN_DESCRIPTION:
+        return None
+    text = markdown.escape(file.description)
+    if len(text) <= room:
+        return text
+    cut = text[: room - 1]
+    # Not half an escape: a backslash whose character was cut off.
+    if (len(cut) - len(cut.rstrip(_BACKSLASH))) % 2:
+        cut = cut[:-1]
+    return f'{cut}…'
 
 
 def _shortened(content: str) -> str:
@@ -133,6 +267,38 @@ class Starboard(commands.Cog):
         # The messages most recently deleted, newest last.
         self.deleted: collections.OrderedDict[int, None] = collections.OrderedDict()
         self.logger = logging.getLogger(self.__class__.__name__)
+        # The problems reported in each server, by what they are about, until
+        # a repost shows them fixed.
+        self.reported: dict[int, set[tuple[str, object]]] = {}
+
+    def _report_once(
+        self, guild: discord.Guild, about: tuple[str, object], problem: str
+    ) -> None:
+        """Warn of ``problem`` in ``guild``, unless a problem ``about`` the same
+        thing was reported and isn't fixed yet.
+        """
+        reported = self.reported.setdefault(guild.id, set())
+        if about not in reported:
+            reported.add(about)
+            self.logger.warning(f'Starboard of {guild.name} ({guild.id}): {problem}')
+
+    def _fixed(self, guild: discord.Guild, *about: tuple[str, object]) -> None:
+        """Forget the problems ``about`` these, which a repost shows fixed."""
+        self.reported.get(guild.id, set()).difference_update(about)
+
+    async def emoji_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """The server's starboard emojis, those with ``current`` in them first."""
+        emojis = await self.bot.user_db.get_starboard_emojis(interaction.guild_id)
+        # Discord takes no suggestion longer than 100 characters.
+        emojis = [emoji for emoji in emojis if len(emoji) <= _CHOICE_LIMIT]
+        typed = current.strip()
+        emojis.sort(key=lambda emoji: typed not in emoji)
+        return [
+            app_commands.Choice(name=_emoji_name(emoji), value=emoji)
+            for emoji in emojis[:_MAX_CHOICES]
+        ]
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(
@@ -232,20 +398,37 @@ class Starboard(commands.Cog):
                 embed.set_image(url=data.url)
 
         if message.attachments:
-            file = message.attachments[0]
+            file, *others = message.attachments
             if file.is_spoiler():
-                # An image of an embed always shows: a link stays hidden.
-                embed.add_field(
-                    name=SPOILER_FIELD,
-                    value=f'||{markdown.link(file.filename, file.url)}||',
-                    inline=False,
-                )
+                # An image of an embed always shows: a link stays hidden, and so
+                # does what describes it.
+                shown = markdown.link(file.filename, file.url)
+                room = _FIELD_LIMIT - len(f'||{shown}: ||')
+                description = _description(file, room)
+                if description:
+                    # A URL in it keeps its || whole, which would end the spoiler.
+                    shown += ': ' + description.replace('||', '|\u200b|')
+                embed.add_field(name=SPOILER_FIELD, value=f'||{shown}||', inline=False)
             elif file.filename.lower().endswith(('png', 'jpeg', 'jpg', 'gif', 'webp')):
                 embed.set_image(url=file.url)
+                description = _description(file, _FIELD_LIMIT)
+                if description:
+                    # An embed's image has no description of its own.
+                    embed.add_field(
+                        name=DESCRIPTION_FIELD, value=description, inline=False
+                    )
             else:
                 embed.add_field(
                     name='Attachment',
                     value=markdown.link(file.filename, file.url),
+                    inline=False,
+                )
+            if others:
+                # Counted, not shown: one may be a spoiler.
+                more = 'attachment' if len(others) == 1 else 'attachments'
+                embed.add_field(
+                    name=MORE_ATTACHMENTS_FIELD,
+                    value=f'{len(others)} more {more}, in the original',
                     inline=False,
                 )
 
@@ -266,7 +449,13 @@ class Starboard(commands.Cog):
         guild = self.bot.get_guild(payload.guild_id)
         starboard_channel = guild.get_channel(channel_id)
         if starboard_channel is None:
-            raise StarboardCogError('Starboard channel not found')
+            self._report_once(
+                guild,
+                ('channel', emoji),
+                f'the starboard channel of {emoji} no longer exists: use '
+                '/starboard here in another',
+            )
+            return
 
         channel = self.bot.get_channel(payload.channel_id)
         if channel is None:
@@ -275,7 +464,36 @@ class Starboard(commands.Cog):
         if kept is not None:
             self.logger.debug(f'Not reposting message {payload.message_id}: {kept}')
             return
-        message = await channel.fetch_message(payload.message_id)
+        if guild.me.is_timed_out():
+            # Discord then lets the bot read alone, whatever its permissions say.
+            self._report_once(
+                guild, ('timeout', None), 'I am timed out, so I repost nothing'
+            )
+            return
+        for place, names, to in (
+            (channel, _READ_PERMISSIONS, 'read starred messages'),
+            (starboard_channel, _POST_PERMISSIONS, 'repost them'),
+        ):
+            missing = _missing(place, guild.me, names)
+            if missing:
+                self._report_once(
+                    guild,
+                    (to, place.id),
+                    f'I need {_joined(missing)} in #{place.name} ({place.id}) to {to}',
+                )
+                return
+        try:
+            message = await channel.fetch_message(payload.message_id)
+        except discord.NotFound:
+            return  # deleted since the reaction
+        except discord.HTTPException as e:
+            self._report_once(
+                guild,
+                ('read starred messages', channel.id),
+                f'Discord refused to let me read #{channel.name} ({channel.id}): '
+                f'{e.status} {e.text}',
+            )
+            return
         if message.type != discord.MessageType.default or (
             not message.content and not message.attachments
         ):
@@ -304,7 +522,24 @@ class Starboard(commands.Cog):
             if color is None:
                 color = constants._DEFAULT_COLOR
             embed = self.prepare_embed(message, color)
-            star_msg = await starboard_channel.send(embed=embed)
+            try:
+                star_msg = await starboard_channel.send(embed=embed)
+            except discord.HTTPException as e:
+                self._report_once(
+                    guild,
+                    ('repost them', starboard_channel.id),
+                    'Discord refused to let me post in '
+                    f'#{starboard_channel.name} ({starboard_channel.id}): '
+                    f'{e.status} {e.text}',
+                )
+                return
+            self._fixed(
+                guild,
+                ('timeout', None),
+                ('channel', emoji),
+                ('read starred messages', channel.id),
+                ('repost them', starboard_channel.id),
+            )
             await self.bot.user_db.add_starboard_message(
                 message.id, star_msg.id, payload.guild_id, emoji, starboard_channel.id
             )
@@ -375,7 +610,7 @@ class Starboard(commands.Cog):
     )
     @app_commands.describe(
         emoji='The emoji members react with, such as ⭐',
-        threshold='How many reactions with the emoji a message needs to be reposted',
+        threshold='How many reactions with the emoji a message needs, from 1 to 1000',
         color=(
             "The colour of the emoji's reposts, as six hex digits such as #ffd700; "
             f'{_colour_text(constants._DEFAULT_COLOR)} if left out'
@@ -385,7 +620,7 @@ class Starboard(commands.Cog):
         self,
         ctx: commands.Context,
         emoji: str,
-        threshold: int,
+        threshold: Threshold,
         color: str | None = None,
     ) -> None:
         """Add a starboard emoji, and set how many reactions with it a message
@@ -398,6 +633,9 @@ class Starboard(commands.Cog):
             /starboard add ⭐ 5
             ;starboard add ⭐ 5 #ffd700
         """
+        emoji = emoji.strip()
+        if not is_emoji(emoji):
+            raise StarboardCogError(BAD_EMOJI_TEXT)
         colour = constants._DEFAULT_COLOR if color is None else parse_colour(color)
         await self.bot.user_db.add_starboard_emoji(
             ctx.guild.id, emoji, threshold, colour
@@ -419,6 +657,7 @@ class Starboard(commands.Cog):
 
     @starboard.command(brief='Delete a starboard emoji and its settings')
     @app_commands.describe(emoji='The starboard emoji to delete')
+    @app_commands.autocomplete(emoji=emoji_autocomplete)
     async def delete(self, ctx: commands.Context, emoji: str) -> None:
         """Delete a starboard emoji, with its channel, threshold and colour. Its
         reposts stay.
@@ -439,10 +678,11 @@ class Starboard(commands.Cog):
     )
     @app_commands.describe(
         emoji='The starboard emoji to change',
-        threshold='How many reactions with the emoji a message needs to be reposted',
+        threshold='How many reactions with the emoji a message needs, from 1 to 1000',
     )
+    @app_commands.autocomplete(emoji=emoji_autocomplete)
     async def edit_threshold(
-        self, ctx: commands.Context, emoji: str, threshold: int
+        self, ctx: commands.Context, emoji: str, threshold: Threshold
     ) -> None:
         """Change how many reactions with a starboard emoji a message needs to
         be reposted.
@@ -463,6 +703,7 @@ class Starboard(commands.Cog):
         emoji='The starboard emoji to change',
         color='The new colour of its reposts, as six hex digits such as #ffd700',
     )
+    @app_commands.autocomplete(emoji=emoji_autocomplete)
     async def edit_color(self, ctx: commands.Context, emoji: str, color: str) -> None:
         """Change the colour of a starboard emoji's reposts. Reposts made
         already keep their colour.
@@ -484,6 +725,7 @@ class Starboard(commands.Cog):
     @app_commands.describe(
         emoji='The emoji whose starred messages are posted in this channel'
     )
+    @app_commands.autocomplete(emoji=emoji_autocomplete)
     async def here(self, ctx: commands.Context, emoji: str) -> None:
         """Post an emoji's starred messages in this channel: a message that gets
         enough reactions with the emoji is reposted here. This replaces the
@@ -497,14 +739,29 @@ class Starboard(commands.Cog):
         """
         if isinstance(ctx.channel, discord.Thread):
             raise StarboardCogError(discord_common.NOT_IN_A_THREAD_MESSAGE)
+        emoji = emoji.strip()
+        if not is_emoji(emoji):
+            raise StarboardCogError(BAD_EMOJI_TEXT)
         await self.bot.user_db.set_starboard_channel(
             ctx.guild.id, emoji, ctx.channel.id
         )
         text = HERE_TEXT.format(emoji=emoji, channel=ctx.channel.mention)
-        await ctx.send(embed=discord_common.embed_success(text))
+        missing = _missing(ctx.channel, ctx.guild.me, _POST_PERMISSIONS)
+        if not missing:
+            await ctx.send(embed=discord_common.embed_success(text))
+            return
+        text += ' ' + CANT_POST_HERE_TEXT.format(permissions=_joined(missing))
+        if ctx.interaction is not None:
+            # The answer to a slash command needs no permission in the channel.
+            await ctx.send(embed=discord_common.embed_success(text))
+            return
+        # Plain text needs no Embed Links; without Send Messages nothing goes.
+        with contextlib.suppress(discord.Forbidden):
+            await ctx.send(text)
 
     @starboard.command(brief="Stop posting an emoji's starred messages")
     @app_commands.describe(emoji='The emoji whose starred messages to stop posting')
+    @app_commands.autocomplete(emoji=emoji_autocomplete)
     async def clear(self, ctx: commands.Context, emoji: str) -> None:
         """Stop posting an emoji's starred messages, by clearing its channel. The
         emoji keeps its threshold and colour, so /starboard here starts posting
@@ -525,25 +782,34 @@ class Starboard(commands.Cog):
     )
     @app_commands.describe(
         emoji='The starboard emoji the message was reposted with',
-        original_message_id=(
-            "The original message's ID, not the repost's: the last number of the "
-            "repost's Original link"
+        message=(
+            "The message's link, from Copy Message Link in its menu, or its ID; "
+            "the repost's works too"
         ),
     )
-    async def remove(
-        self, ctx: commands.Context, emoji: str, original_message_id: int
-    ) -> None:
+    @app_commands.autocomplete(emoji=emoji_autocomplete)
+    async def remove(self, ctx: commands.Context, emoji: str, message: str) -> None:
         """Forget that a message was reposted with a starboard emoji, so that it
         can be reposted again. The repost stays, but deleting it has the same
-        effect. Use ;starboard remove, as Discord's slash options can't take a
-        number as big as a message ID.
+        effect. Give the link of the message or of its repost, from Copy Message
+        Link in its menu, or its ID.
 
         Examples:
+            /starboard remove ⭐ https://discord.com/channels/1/2/3
             ;starboard remove ⭐ 1234567890123456789
         """
-        removed = await self.bot.user_db.remove_starboard_message(
-            original_msg_id=original_message_id, emoji=emoji
+        message_id = message_id_in(message, ctx.guild.id)
+        user_db = self.bot.user_db
+        removed = await user_db.remove_starboard_message(
+            original_msg_id=message_id, emoji=emoji
         )
+        if not removed:
+            # The link of the repost, then.
+            found = await user_db.get_starboard_original(message_id)
+            if found is not None:
+                removed = await user_db.remove_starboard_message(
+                    original_msg_id=found[0], emoji=emoji
+                )
         if not removed:
             raise StarboardCogError(NO_REPOST_TEXT.format(emoji=emoji))
         await ctx.send(
