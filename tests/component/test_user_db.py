@@ -626,6 +626,19 @@ class TestStarboard:
         await user_db.set_starboard_follow_deletes(1, True)
         assert await user_db.get_starboard_follow_deletes(1)
 
+    async def test_the_server_s_emojis_are_those_added_or_with_a_channel(self, user_db):
+        await user_db.add_starboard_emoji('1', 'star', 5, 0)
+        await user_db.set_starboard_channel('1', 'star', '9')
+        await user_db.set_starboard_channel('1', 'heart', '9')
+        await user_db.add_starboard_emoji('2', 'fire', 5, 0)
+        assert await user_db.get_starboard_emojis(1) == ['heart', 'star']
+        assert await user_db.get_starboard_emojis(3) == []
+
+    async def test_a_repost_leads_to_its_original(self, user_db):
+        await user_db.add_starboard_message('11', '12', 'guild1', 'star', '13')
+        assert await user_db.get_starboard_original(12) == (11, 'star')
+        assert await user_db.get_starboard_original(11) is None
+
     async def test_remove_message_by_starboard_id(self, user_db):
         await user_db.add_starboard_message('orig1', 'star1', 'guild1', 'star')
         rc = await user_db.remove_starboard_message(starboard_msg_id='star1')
