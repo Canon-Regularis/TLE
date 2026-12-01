@@ -679,6 +679,39 @@ class TestHandlesCog:
 
         check.assert_awaited_once_with(member, user_db=cog.bot.user_db, log=cog.logger)
 
+    async def test_a_rank_update_caches_every_account_in_one_statement(
+        self,
+        cog: Any,
+        guild: MagicMock,
+        roles: dict[str, MagicMock],
+        user_db: UserDbConn,
+        user_info: AsyncMock,
+        rating_history: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        handles = [f'Coder{n}' for n in range(5)]
+        user_info.side_effect = lambda handles: [
+            codeforces_user(1500 + n)._replace(handle=handle)
+            for n, handle in enumerate(handles)
+        ]
+        rating_history.side_effect = cf.ClientError()
+        members = {n: make_member(guild, member_id=n) for n in range(1, 6)}
+        guild.get_member.side_effect = members.get
+        for member_id, handle in zip(members, handles, strict=True):
+            await user_db.set_handle(member_id, GUILD_ID, handle)
+        cache_one = AsyncMock(side_effect=AssertionError('one at a time'))
+        monkeypatch.setattr(user_db, 'cache_cf_user', cache_one)
+
+        await cog._update_ranks_all(guild)
+
+        assert [(await user_db.fetch_cf_user(handle)).rating for handle in handles] == [
+            1500,
+            1501,
+            1502,
+            1503,
+            1504,
+        ]
+
     async def test_a_rank_update_while_codeforces_fails_logs_no_warning(
         self,
         cog: Any,

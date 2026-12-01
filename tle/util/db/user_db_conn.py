@@ -1,7 +1,7 @@
 # mypy: disable-error-code="no-any-return"
 import sqlite3
 from collections import namedtuple
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
 from enum import IntEnum
 from typing import Any
@@ -84,6 +84,37 @@ class RatedVcBusyError(UserDbError):
     def __init__(self, user_ids: list[str]) -> None:
         super().__init__(f'Already in a rated virtual contest: {", ".join(user_ids)}')
         self.user_ids = user_ids
+
+
+_CF_USER_UPSERT = """
+    INSERT INTO cf_user_cache
+    (
+        handle, first_name, last_name, country, city, organization,
+        contribution, rating, maxRating, last_online_time,
+        registration_time, friend_of_count, title_photo)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (handle) DO UPDATE SET
+        first_name = excluded.first_name,
+        last_name = excluded.last_name,
+        country = excluded.country,
+        city = excluded.city,
+        organization = excluded.organization,
+        contribution = excluded.contribution,
+        rating = excluded.rating,
+        maxRating = excluded.maxRating,
+        last_online_time = excluded.last_online_time,
+        registration_time = excluded.registration_time,
+        friend_of_count = excluded.friend_of_count,
+        title_photo = excluded.title_photo
+"""
+
+# A member's latest rating in rated vcs, for a query that names the member
+# u.user_id; NULL if they have none.
+_LATEST_VC_RATING = """
+    (SELECT r.rating FROM rated_vc_users AS r
+     WHERE r.user_id = u.user_id AND r.rating IS NOT NULL
+     ORDER BY r.vc_id DESC LIMIT 1)
+"""
 
 
 def _expect_one(result: ExecResult) -> None:
@@ -320,29 +351,12 @@ class UserDbConn:
             return 1
 
     async def cache_cf_user(self, user: Any) -> int:
-        query = """
-            INSERT INTO cf_user_cache
-            (
-                handle, first_name, last_name, country, city, organization,
-                contribution, rating, maxRating, last_online_time,
-                registration_time, friend_of_count, title_photo)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (handle) DO UPDATE SET
-                first_name = excluded.first_name,
-                last_name = excluded.last_name,
-                country = excluded.country,
-                city = excluded.city,
-                organization = excluded.organization,
-                contribution = excluded.contribution,
-                rating = excluded.rating,
-                maxRating = excluded.maxRating,
-                last_online_time = excluded.last_online_time,
-                registration_time = excluded.registration_time,
-                friend_of_count = excluded.friend_of_count,
-                title_photo = excluded.title_photo
-        """
-        result = await self.database.execute(query, user)
+        result = await self.database.execute(_CF_USER_UPSERT, user)
         return result.rowcount
+
+    async def cache_cf_users(self, users: Iterable[Any]) -> int:
+        """Cache each of ``users``, in one statement; the rows changed."""
+        return await self.database.executemany(_CF_USER_UPSERT, users)
 
     async def fetch_cf_user(self, handle: str) -> Any:
         query = """
@@ -401,9 +415,13 @@ class UserDbConn:
         return int(res[0]) if res else None
 
     async def remove_handle(self, handle: str, guild_id: int) -> int:
+        # The rows are found by a SELECT: as a DELETE's own WHERE, SQLite
+        # searches the server's handles by guild alone, not by UPPER(handle).
         query = """
-            DELETE FROM user_handle
-            WHERE UPPER(handle) = UPPER(?) AND guild_id = ?
+            DELETE FROM user_handle WHERE rowid IN (
+                SELECT rowid FROM user_handle
+                WHERE UPPER(handle) = UPPER(?) AND guild_id = ?
+            )
         """
         result = await self.database.execute(query, (handle, guild_id))
         return result.rowcount
@@ -751,7 +769,8 @@ class UserDbConn:
         """Store a pending duel; its id.
 
         A member already in a pending or ongoing duel, the challenger first,
-        raises ``DuelistBusyError``, and nothing is stored.
+        raises ``DuelistBusyError``, and nothing is stored. The database
+        refuses the duel (see migration 3); this finds whom it refused for.
         """
         query = """
             INSERT INTO duel (
@@ -759,23 +778,26 @@ class UserDbConn:
                 p_index, status, type
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """
+        params = (
+            challenger,
+            challengee,
+            issue_time,
+            prob.name,
+            prob.contestId,
+            prob.index,
+            Duel.PENDING,
+            dtype,
+        )
         async with self.transaction() as db:
-            for user_id in (challenger, challengee):
-                if await self.check_duel_challenge(user_id):
-                    raise DuelistBusyError(user_id)
-            result = await db.execute(
-                query,
-                (
-                    challenger,
-                    challengee,
-                    issue_time,
-                    prob.name,
-                    prob.contestId,
-                    prob.index,
-                    Duel.PENDING,
-                    dtype,
-                ),
-            )
+            try:
+                result = await db.execute(query, params)
+            except sqlite3.IntegrityError as error:
+                if user_migrations.DUEL_BUSY not in str(error):
+                    raise
+                for user_id in (challenger, challengee):
+                    if await self.check_duel_challenge(user_id):
+                        raise DuelistBusyError(user_id) from error
+                raise
             assert result.lastrowid is not None
             return result.lastrowid
 
@@ -997,6 +1019,26 @@ class UserDbConn:
         """
         return await self.database.fetchall(query)
 
+    async def get_ranked_duelists(
+        self, guild_id: int
+    ) -> list[tuple[int, int, str | None]]:
+        """(member id, duel rating, handle in the server or None) of each
+        duelist with a completed duel, best rated first, in one query.
+        """
+        query = """
+            SELECT d.user_id, d.rating, h.handle
+            FROM duelist AS d
+            LEFT JOIN user_handle AS h
+                ON h.user_id = CAST(d.user_id AS TEXT) AND h.guild_id = ?
+            WHERE EXISTS (
+                SELECT 1 FROM duel
+                WHERE status = ? AND (challenger = d.user_id OR challengee = d.user_id)
+            )
+            ORDER BY d.rating DESC
+        """
+        rows = await self.database.fetchall(query, (guild_id, Duel.COMPLETE))
+        return [(row.user_id, row.rating, row.handle) for row in rows]
+
     async def get_complete_official_duels(self) -> list[Any]:
         query = """
             SELECT challenger, challengee, winner, finish_time
@@ -1084,6 +1126,11 @@ class UserDbConn:
 
         Members already in an ongoing one raise ``RatedVcBusyError``, and
         nothing is stored. ``user_ids`` must name each member once.
+
+        They are looked for before anything is written, so that a refusal
+        leaves nothing behind even inside a caller's transaction: the
+        database's own refusal (see migration 3) would undo only the member
+        it refused.
         """
         ids = [str(user_id) for user_id in user_ids]
         if not ids:
@@ -1156,41 +1203,68 @@ class UserDbConn:
         before, keeps their rating. A vc that isn't ongoing is left as it is.
         Returns the (old, new) rating of each member rated now.
         """
+        members_query = f"""
+            SELECT u.user_id, u.rating, {_LATEST_VC_RATING} AS latest
+            FROM rated_vc_users AS u
+            WHERE u.vc_id = ?
+        """
         rate_query = """
             UPDATE rated_vc_users SET rating = ?
             WHERE vc_id = ? AND user_id = ? AND rating IS NULL
         """
         changes: dict[str, tuple[int, int]] = {}
+        removed: list[tuple[int, str]] = []
         async with self.transaction() as db:
             vc = await db.fetchone(
                 'SELECT status FROM rated_vcs WHERE id = ?', (vc_id,)
             )
             if vc is None or vc.status != RatedVC.ONGOING:
                 return changes
-            rating_by_member = {
-                row.user_id: row.rating
-                for row in await db.fetchall(
-                    'SELECT user_id, rating FROM rated_vc_users WHERE vc_id = ?',
-                    (vc_id,),
-                )
+            members = {
+                row.user_id: row for row in await db.fetchall(members_query, (vc_id,))
             }
             for user_id, delta in deltas.items():
-                if user_id not in rating_by_member:
+                member = members.get(user_id)
+                if member is None:
                     continue  # taken out since
-                if rating_by_member[user_id] is not None:
+                if member.rating is not None:
                     continue  # rated by a finish tried before
                 if delta is None:
-                    await db.execute(
-                        'DELETE FROM rated_vc_users WHERE vc_id = ? AND user_id = ?',
-                        (vc_id, user_id),
-                    )
+                    removed.append((vc_id, user_id))
                     continue
-                old = await self.get_vc_rating(user_id)
-                assert old is not None
-                _expect_one(await db.execute(rate_query, (old + delta, vc_id, user_id)))
+                # This vc's own rating is still NULL, so isn't the latest.
+                old = _DEFAULT_VC_RATING if member.latest is None else member.latest
                 changes[user_id] = (old, old + delta)
+            await db.executemany(
+                'DELETE FROM rated_vc_users WHERE vc_id = ? AND user_id = ?', removed
+            )
+            rated = await db.executemany(
+                rate_query,
+                [(new, vc_id, user_id) for user_id, (_, new) in changes.items()],
+            )
+            # (Some Pythons give -1 for an executemany of nothing.)
+            if changes and rated != len(changes):
+                raise RuntimeError(f'Expected to rate {len(changes)}, rated {rated}')
             await self.finish_rated_vc(vc_id)
         return changes
+
+    async def get_vc_ratings_for_guild(
+        self, guild_id: int
+    ) -> list[tuple[int, str, int]]:
+        """(member id, handle, rated vc rating) of each member of the server
+        with a linked handle and a rating, in one query.
+        """
+        query = f"""
+            SELECT u.user_id, u.handle, {_LATEST_VC_RATING} AS rating
+            FROM user_handle AS u
+            WHERE u.guild_id = ? AND u.active = 1
+        """
+        rows = await self.database.fetchall(query, (guild_id,))
+        return [
+            (int(row.user_id), row.handle, row.rating)
+            for row in rows
+            if row.rating is not None
+        ]
 
     async def get_vc_rating(
         self, user_id: str, default_if_not_exist: bool = True

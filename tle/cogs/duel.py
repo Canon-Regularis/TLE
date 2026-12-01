@@ -279,6 +279,15 @@ class Dueling(commands.Cog):
         handle = await self.bot.user_db.get_handle(userid, guild_id)
         return await self.bot.user_db.fetch_cf_user(handle)
 
+    async def _get_cf_users(
+        self, user_ids: Iterable[int], guild_id: int
+    ) -> dict[int, Any]:
+        """The Codeforces user of each of ``user_ids``, each looked up once."""
+        return {
+            user_id: await self._get_cf_user(user_id, guild_id)
+            for user_id in dict.fromkeys(user_ids)
+        }
+
     async def _complete_duel(
         self,
         duelid: int,
@@ -873,12 +882,10 @@ class Dueling(commands.Cog):
             when = cf_common.days_ago(start_time)
             idstr = f'{duelid}: '
             if winner != Winner.DRAW:
-                loser = await self._get_cf_user(
-                    challenger if winner == Winner.CHALLENGEE else challengee, guild_id
-                )
-                winner = await self._get_cf_user(
-                    challenger if winner == Winner.CHALLENGER else challengee, guild_id
-                )
+                loser = users[challenger if winner == Winner.CHALLENGEE else challengee]
+                winner = users[
+                    challenger if winner == Winner.CHALLENGER else challengee
+                ]
                 return (
                     f'{idstr if show_id else str()}{markdown.link(name, problem.url)}'
                     f' [{problem.rating}] won by'
@@ -887,8 +894,8 @@ class Dueling(commands.Cog):
                     f' {when} in {duel_time}'
                 )
             else:
-                challenger = await self._get_cf_user(challenger, guild_id)
-                challengee = await self._get_cf_user(challengee, guild_id)
+                challenger = users[challenger]
+                challengee = users[challengee]
                 return (
                     f'{idstr if show_id else str()}{markdown.link(name, problem.url)}'
                     f' [{problem.rating}] drawn by'
@@ -906,6 +913,10 @@ class Dueling(commands.Cog):
         if not data:
             raise DuelCogError('There are no duels to show.')
 
+        # Each member once, however many lines they are on.
+        users = await self._get_cf_users(
+            (user_id for entry in data for user_id in (entry[4], entry[5])), guild_id
+        )
         return [await make_page(chunk) for chunk in paginator.chunkify(data, 7)]
 
     @duel.command(brief='Show the duels between two members', aliases=['versushistory'])
@@ -1043,8 +1054,8 @@ class Dueling(commands.Cog):
             when = cf_common.pretty_time_format(
                 now - start_time, shorten=True, always_seconds=True
             )
-            challenger = await self._get_cf_user(challenger, ctx.guild.id)
-            challengee = await self._get_cf_user(challengee, ctx.guild.id)
+            challenger = users[challenger]
+            challengee = users[challengee]
             return (
                 f'{markdown.link(challenger.handle, challenger.url)}'
                 f' vs {markdown.link(challengee.handle, challengee.url)}:'
@@ -1073,6 +1084,10 @@ class Dueling(commands.Cog):
                 )
             raise DuelCogError('There are no ongoing duels in this server.')
 
+        users = await self._get_cf_users(
+            (user_id for entry in data for user_id in (entry[2], entry[3])),
+            ctx.guild.id,
+        )
         pages = [await make_page(chunk) for chunk in paginator.chunkify(data, 7)]
         await paginator.paginate(
             ctx.channel,
@@ -1090,19 +1105,11 @@ class Dueling(commands.Cog):
         Examples:
             /duel ranklist
         """
-        user_pairs = [
-            (ctx.guild.get_member(user_id), rating)
-            for user_id, rating in await self.bot.user_db.get_duelists()
-        ]
+        ranked = await self.bot.user_db.get_ranked_duelists(ctx.guild.id)
         users = [
-            (
-                member,
-                await self.bot.user_db.get_handle(member.id, ctx.guild.id),
-                rating,
-            )
-            for member, rating in user_pairs
-            if member is not None
-            and await self.bot.user_db.get_num_duel_completed(member.id) > 0
+            (member, handle, rating)
+            for user_id, rating, handle in ranked
+            if (member := ctx.guild.get_member(user_id)) is not None
         ]
 
         _PER_PAGE = 10

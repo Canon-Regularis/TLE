@@ -25,6 +25,7 @@ import discord
 import pytest
 from discord.ext import commands
 
+from tests.dbfaults import fails_cleanly_at_every_statement
 from tle import constants
 from tle.__main__ import TLEBot
 from tle.access.cog import RATED_VC_STAFF_WARNING, RATED_VC_WARNING
@@ -1298,6 +1299,29 @@ async def test_vcratings_defers_its_answer_before_finding_the_members(
 
 
 @pytest.mark.usefixtures('rated')
+async def test_vcratings_lists_the_rated_members_in_one_query(
+    cog: Contests, guild: MagicMock, user_db: UserDbConn
+) -> None:
+    await user_db.set_handle(OTHER_ID, GUILD_ID, 'petr')  # linked, never rated
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+    found: list[int] = []
+
+    async def find(ctx: Any, argument: str) -> MagicMock:
+        found.append(int(argument))
+        return make_member()
+
+    cog.member_converter = MagicMock(convert=AsyncMock(side_effect=find))
+
+    async def show() -> None:
+        found.clear()
+        await type(cog).vcratings.callback(cog, ctx)
+
+    assert await fails_cleanly_at_every_statement(user_db.database, show) == 1
+    # Only the rated member is looked up.
+    assert found == [MEMBER_ID]
+
+
+@pytest.mark.usefixtures('rated')
 async def test_vcrating_plots_each_member_once_whatever_they_are_called(
     cog: Contests,
     guild: MagicMock,
@@ -1776,16 +1800,16 @@ async def test_a_finish_tried_again_after_a_failure_changes_each_rating_once(
         submissions.by_handle[handle] = [virtual_submission(handle, 10)]
     vc_standings.deltas.update(alice=40, bob=-30)
     clock.now = VC_FINISH + 60
-    # The database fails as the second rating is saved.
-    execute = user_db.database.execute
+    # The database fails as the ratings are saved, all in one statement.
+    executemany = user_db.database.executemany
     saves = itertools.count(1)
 
     async def failing_once(sql: str, params: Sequence[Any] = ()) -> Any:
-        if 'SET rating' in sql and next(saves) == 2:
+        if 'SET rating' in sql and next(saves) == 1:
             raise sqlite3.OperationalError('disk I/O error')
-        return await execute(sql, params)
+        return await executemany(sql, params)
 
-    monkeypatch.setattr(user_db.database, 'execute', failing_once)
+    monkeypatch.setattr(user_db.database, 'executemany', failing_once)
 
     await tick(cog)
     assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]

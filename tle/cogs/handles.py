@@ -925,8 +925,7 @@ class Handles(commands.Cog):
             )
         members, handles = zip(*member_handles, strict=False)
         users = await cf.user.info(handles=handles)
-        for user in users:
-            await self.bot.user_db.cache_cf_user(user)
+        await self.bot.user_db.cache_cf_users(users)
 
         required_roles = {
             user.rank.title for user in users if user.rank != cf.UNRATED_RANK
