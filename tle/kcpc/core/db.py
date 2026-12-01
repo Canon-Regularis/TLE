@@ -18,6 +18,7 @@ connection mid-transaction for the next one.
 import asyncio
 import functools
 import logging
+import os
 import sqlite3
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Sequence
 from contextlib import asynccontextmanager
@@ -193,8 +194,12 @@ class Database:
         return None if row is None else row[0]
 
     async def backup_to(self, dest: str | Path) -> None:
-        """Copy the committed database to ``dest``, replacing what is there."""
+        """Copy the committed database to ``dest``, replacing what is there.
+
+        The copy is one file, without WAL, and only the bot's user may read it.
+        """
         self._refuse_inside_own_transaction('back up the database')
+        make_private(Path(dest))
         # aiosqlite runs the backup on its worker thread, so the target must be a
         # plain sqlite3 connection that may be used from any thread.
         target = sqlite3.connect(str(dest), check_same_thread=False)
@@ -203,6 +208,9 @@ class Database:
                 await self._conn.backup(target)
         finally:
             target.close()
+        # The backup copies the source's header, WAL mark included, so the copy
+        # would make -wal and -shm files beside it whenever it is opened.
+        await asyncio.to_thread(leave_wal, Path(dest))
 
     def in_transaction(self) -> bool:
         """Whether the calling task is inside one of its ``transaction()`` blocks.
@@ -290,6 +298,29 @@ class Database:
             await self._conn.rollback()
         except Exception:
             logger.exception('Rolling back a %s transaction failed', self._name)
+
+
+def make_private(path: Path) -> None:
+    """Make ``path`` a file that only its owner may read or write.
+
+    A new file is created that way; an existing one keeps its content. SQLite
+    gives a database's -journal, -wal and -shm files the database's mode.
+    """
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+    # O_CREAT's mode applies only to a new file. On Windows this sets nothing
+    # but the read-only flag, which it leaves off.
+    os.chmod(path, 0o600)
+
+
+def leave_wal(path: Path) -> None:
+    """Take the database at ``path`` out of WAL mode, so that it is one file."""
+    conn = sqlite3.connect(path)
+    try:
+        # Opening it saw the WAL mark; this checkpoints, removes the -wal and
+        # -shm files, and marks it as using a rollback journal.
+        conn.execute('PRAGMA journal_mode = DELETE')
+    finally:
+        conn.close()
 
 
 async def _configure(

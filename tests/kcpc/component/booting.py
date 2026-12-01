@@ -129,9 +129,11 @@ async def booted(
                 yield bot
         finally:
             sys.modules.update(imported)
-            # bot.close() should have done this already (shutting down twice
-            # is fine), but a database left open would keep pytest from
-            # exiting.
+            # bot.close() should have done this already (stopping or shutting
+            # down twice is fine), but a database left open would keep pytest
+            # from exiting.
+            if bot.backups is not None:
+                await bot.backups.stop()
             if bot.kcpc is not None:
                 await bot.kcpc.shutdown()
 

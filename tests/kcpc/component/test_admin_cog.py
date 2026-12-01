@@ -12,6 +12,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -32,18 +33,19 @@ from tle.kcpc.bot.checks import (
 )
 from tle.kcpc.bot.embeds import KCPC_COLOR, SUCCESS_COLOR
 from tle.kcpc.bot.publisher import DiscordPublisher
+from tle.kcpc.core.backups import Backups
 from tle.kcpc.core.clock import UTC, FakeClock
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.errors import KcpcDisabledError, KcpcUserError
 from tle.kcpc.core.http import HttpClient
 from tle.kcpc.core.ledger import Delivery, DeliveryLedger
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.migrations import ALL_MIGRATIONS
+from tle.kcpc.core.migrations import ALL_MIGRATIONS, open_database
 from tle.kcpc.core.reminders import ReminderEngine
 from tle.kcpc.core.schedule import Every
 from tle.kcpc.core.scheduler import JobStatus, ScheduledJob, Scheduler
 from tle.kcpc.core.settings import FeatureRegistry, FeatureSpec, GuildSettingsRepo
-from tle.kcpc.core.timeutil import to_epoch
+from tle.kcpc.core.timeutil import discord_timestamp, to_epoch
 from tle.kcpc.features.admin.cog import (
     OWNER_ONLY_NOTE,
     OWNER_PREFIX_NOTE,
@@ -518,6 +520,7 @@ async def test_status_shows_the_schema_zone_and_this_servers_posts(
     assert fields_of(embed) == {
         'Database': SCHEMA,
         'Time zone': 'Europe/London',
+        'Backups': 'Not running',
         'Posts in this server': 'sent: 0 · skipped: 0 · pending: 0',
         'Recently skipped posts': 'none',
     }
@@ -526,6 +529,44 @@ async def test_status_shows_the_schema_zone_and_this_servers_posts(
         'Extensions, jobs and their last errors are shown only to the bot owner.'
     )
     assert ':memory:' not in str(embed.to_dict())
+
+
+async def test_status_shows_when_each_database_was_last_copied(
+    bot: MagicMock,
+    cog: KcpcAdmin,
+    ctx: MagicMock,
+    clock: FakeClock,
+    tmp_path: Path,
+) -> None:
+    kcpc_db = await open_database(tmp_path / 'kcpc.db')
+    user_db = await open_database(tmp_path / 'user.db')
+    await Backups([kcpc_db], clock).back_up_now()
+    bot.backups = Backups([kcpc_db, user_db], clock)
+    copied = discord_timestamp(clock.now(), 'R')
+
+    await run(cog, 'status', ctx)
+    assert fields_of(reply(ctx))['Backups'] == lines(
+        f'`kcpc.db`: {copied}', '`user.db`: none yet'
+    )
+
+    await clock.advance(timedelta(hours=27))
+    ctx.send.reset_mock()
+    await run(cog, 'status', ctx)
+    assert fields_of(reply(ctx))['Backups'] == lines(
+        f'`kcpc.db`: {copied} · **late**', '`user.db`: none yet'
+    )
+
+
+async def test_status_says_when_the_copies_cant_be_read(
+    bot: MagicMock, cog: KcpcAdmin, ctx: MagicMock, clock: FakeClock, tmp_path: Path
+) -> None:
+    (tmp_path / 'backups').write_bytes(b'')  # a file where the folder should be
+    bot.backups = Backups([await open_database(tmp_path / 'kcpc.db')], clock)
+
+    await run(cog, 'status', ctx)
+
+    # Not the path, which the log has.
+    assert fields_of(reply(ctx))['Backups'] == "`kcpc.db`: its copies can't be read"
 
 
 @pytest.mark.usefixtures('owner')
@@ -539,6 +580,7 @@ async def test_status_shows_the_bot_owner_the_kcpc_extensions_too(
     assert list(fields) == [
         'Database',
         'Time zone',
+        'Backups',
         'Extensions',
         'Posts in this server',
         'Recently skipped posts',
@@ -566,6 +608,7 @@ async def test_the_owners_prefix_status_keeps_the_internals_out_of_the_channel(
     assert list(fields_of(embed)) == [
         'Database',
         'Time zone',
+        'Backups',
         'Posts in this server',
         'Recently skipped posts',
     ]
@@ -590,6 +633,7 @@ async def test_status_hides_the_jobs_and_their_errors_from_others(
     assert list(fields_of(embed)) == [
         'Database',
         'Time zone',
+        'Backups',
         'Posts in this server',
         'Recently skipped posts',
     ]

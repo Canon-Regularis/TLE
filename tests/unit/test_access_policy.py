@@ -167,6 +167,7 @@ def test_an_empty_limit_changes_nothing() -> None:
         'cache contests',
         'meta kill',
         'meta guilds',
+        'meta backup',
         'kcpc contests add',
         'kcpc contests settime',
         'kcpc contests remove',

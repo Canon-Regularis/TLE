@@ -9,6 +9,8 @@ command whose replies are recorded. git and Discord are mocked.
 import subprocess
 import threading
 from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -22,15 +24,27 @@ from tle.cogs.meta import (
     GIT_TIMEOUT,
     GUILDS_SENT_TEXT,
     MESSAGE_LIMIT,
+    NO_BACKUPS_TEXT,
+    NO_DATABASE_FILES_TEXT,
     NO_DM_DELETE_AFTER,
     NO_DM_TEXT,
     Meta,
     git_history,
 )
+from tle.kcpc.core.backups import Copy, CopyResult
 
 # Real snowflakes are 64-bit, so use big ones.
 OWNER_ID = 1_400_000_000_000_000_009
-COMMANDS = ('meta', 'meta kill', 'meta ping', 'meta git', 'meta uptime', 'meta guilds')
+COMMANDS = (
+    'meta',
+    'meta kill',
+    'meta ping',
+    'meta git',
+    'meta uptime',
+    'meta guilds',
+    'meta backup',
+)
+NOW = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
 # What git answers to meta git's two commands.
 HISTORY = {
     'rev-parse': b'main\n',
@@ -259,6 +273,60 @@ async def test_uptime_says_how_long_the_bot_has_been_running(
     ctx.send.assert_awaited_once_with(
         'The bot has been running for 2 days 3 hours 4 minutes.'
     )
+
+
+# meta backup
+
+
+class FakeBackups:
+    """Backups whose copies went as ``results`` say."""
+
+    def __init__(self, results: list[CopyResult]) -> None:
+        self.results = results
+
+    async def back_up_now(self) -> list[CopyResult]:
+        return self.results
+
+
+async def test_backup_names_each_copy_and_why_one_failed(
+    cog: Meta, bot: MagicMock
+) -> None:
+    copy = Path('data/db/backups/user.db.20261001T120000Z.bak')
+    bot.backups = FakeBackups(
+        [
+            CopyResult('user.db', Copy('user.db', copy, NOW, 1_234_567), None),
+            CopyResult('kcpc.db', None, 'OSError: [Errno 28] No space left'),
+        ]
+    )
+    ctx = make_context(bot, slash=False)
+
+    await Meta.backup.callback(cog, ctx)
+
+    ctx.send.assert_awaited_once_with(
+        '`user.db`: copied to `user.db.20261001T120000Z.bak` (1.2 MB)\n'
+        '`kcpc.db`: not copied: `OSError: [Errno 28] No space left`'
+    )
+
+
+async def test_backup_says_when_the_backups_are_not_running(
+    cog: Meta, bot: MagicMock
+) -> None:
+    ctx = make_context(bot, slash=False)
+
+    await Meta.backup.callback(cog, ctx)
+
+    ctx.send.assert_awaited_once_with(NO_BACKUPS_TEXT)
+
+
+async def test_backup_says_when_there_is_no_database_file(
+    cog: Meta, bot: MagicMock
+) -> None:
+    bot.backups = FakeBackups([])  # TLE's user database in memory, say
+    ctx = make_context(bot, slash=False)
+
+    await Meta.backup.callback(cog, ctx)
+
+    ctx.send.assert_awaited_once_with(NO_DATABASE_FILES_TEXT)
 
 
 # meta kill

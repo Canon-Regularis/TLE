@@ -88,7 +88,8 @@ everything.
   unless admins switch that off with `/starboard follow_deletes on:False`.
 - **The bot owner's commands.** `;meta guilds` sends the list of the bot's
   servers by direct message, never to a channel; `;meta kill` stops the bot;
-  `;cache …` reloads the Codeforces caches that every server shares.
+  `;meta backup` copies the databases now (see §6); `;cache …` reloads the
+  Codeforces caches that every server shares.
 
 ### KCPC club features
 
@@ -637,10 +638,10 @@ server's admins choose its bot channels and its staff channel with
 - Staff are moderators, developers, admins and the bot owner.
 - Being the bot owner doesn't make you an admin, nor does being an admin make
   you the bot owner. The owner's commands concern every server the bot is in:
-  `;meta kill`, `;meta guilds`, `;cache …` and the club contests
-  (`/kcpc contests add`, `settime`, `remove` and `sync`). They work in any
-  channel, for the owner alone; the club contest commands also need the owner
-  to be an admin of the server they are used in (Manage Server or the
+  `;meta kill`, `;meta guilds`, `;meta backup`, `;cache …` and the club
+  contests (`/kcpc contests add`, `settime`, `remove` and `sync`). They work
+  in any channel, for the owner alone; the club contest commands also need the
+  owner to be an admin of the server they are used in (Manage Server or the
   `TLE_ADMIN` role).
 - The bot finds its owners when it starts, so changes to the application's
   team take effect after a restart.
@@ -949,9 +950,10 @@ log file, `logs/tle.log` in the container.
   the progress of KCPC's scheduled jobs, and the delivery ledger, which
   records KCPC's automatic posts so that none goes out twice. Before each
   upgrade of its database the bot copies it to `kcpc.db.v<N>.bak`, next to
-  it. If you set `KCPC_DB_PATH`, these files are there instead; under Docker,
-  keep that path inside `data/`, or they are lost when the container is
-  recreated.
+  it. If you set `KCPC_DB_PATH`, these files are there instead, with the
+  `backups` folder of its daily copies; under Docker, keep that path inside
+  `data/`, or they are lost when the container is recreated.
+- `db/backups/`: the daily copies of `user.db` and `kcpc.db` (see below).
 - `db/cache.db`: TLE's Codeforces cache. The bot refills most of it by itself.
   Every hour it takes the problems of finished contests from Codeforces'
   problem list, and downloads the standings once for each new contest that
@@ -969,14 +971,77 @@ log file, `logs/tle.log` in the container.
 - `temp/`: images the bot is drawing.
 
 Only `db/cache.db` (then refill it as above) and `temp/` are safe to delete.
-Keep the rest and back it up: losing `kcpc.db` loses every server's KCPC
-setup, members' AtCoder links and the record of what was posted, so reminders
-could go out again.
+Keep the rest: losing `kcpc.db` loses every server's KCPC setup, members'
+AtCoder links and the record of what was posted, so reminders could go out
+again.
 
-To back up the databases, stop the bot (`docker compose stop`) and copy
-`data/db`, or use sqlite3's `.backup` command while it runs. The databases use
-WAL mode, so while the bot runs, recent writes can still be in the `-wal` file
-next to each one, and a copy of the database file alone can miss them.
+### Backups
+
+Every day the bot copies `user.db` and `kcpc.db` into `db/backups/`, as
+`<database>.<time>.bak`, with the time in UTC: `user.db.20261201T120000Z.bak`,
+say. The first copies come when the bot first connects to Discord, and then
+one a day, at the same hour; a copy made with `;meta backup` counts as that
+day's. The bot copies with SQLite's backup call, so it keeps running
+meanwhile, and checks each copy before giving it that name. It keeps the 7
+newest copies of each database, and the last copy of each of the 7 latest
+days, so copies made with `;meta backup` never push out a week of daily ones;
+it deletes the others. It doesn't copy `cache.db`, which it refills.
+
+- The bot owner's `;meta backup` copies both databases now, and names each
+  copy.
+- `/kcpc status` shows when each database was last copied, and marks a copy
+  more than 26 hours old as late.
+- A copy that fails, or is late, posts one warning in the log channel, until a
+  copy works again.
+- Only the bot's user can read the copies, the `.v<N>.bak` copies made before
+  upgrades and the `backups` folder. Under Docker, that user is `botuser`
+  (UID 1000).
+- The copies are on the same disk as the databases, so a failed disk takes
+  both. Copy `data/db/backups` to another machine too.
+
+A copy made by hand while the bot runs can miss recent writes: the databases
+use WAL mode, so these can still be in the `-wal` file next to each one. Use
+`;meta backup`, or stop the bot (`docker compose stop`) before copying.
+
+### Restoring a database
+
+Restoring puts a copy in place of its database. Whatever changed since the copy
+was made is lost.
+
+1. Stop the bot: `docker compose stop`.
+2. Restore the copy. Its name says which database it replaces:
+
+   ```bash
+   docker compose run --rm tle python -m tle.restore data/db/backups/user.db.20261201T120000Z.bak
+   ```
+
+3. Start the bot: `docker compose start`.
+
+The command checks the copy first, and changes nothing if the copy is
+damaged. It keeps the database it replaces next to it, as
+`user.db.replaced-<time>`, with that database's `-wal` and `-shm` files; the
+restored database must never meet those, as SQLite would apply them to it. Never
+restore while the bot runs: it would go on writing to the database it had
+open. Without Docker, run `python -m tle.restore` from the bot's folder, as
+the bot's user.
+
+### Going back to an older version
+
+An older version of the bot can't use a database that a newer version has
+upgraded. Recent versions refuse it, and the log names the file and both
+versions: for `user.db` the bot stops, and for `kcpc.db` KCPC stays off. So,
+to go back to an older version, restore the databases as they were before the
+upgrade:
+
+1. Stop the bot: `docker compose stop`.
+2. Before checking out the older version, which may not have `tle.restore`,
+   restore each database that the upgrade changed (see above). Use the copy
+   the upgrade made, `<database>.v<N>.bak`, where `<N>` is the version before
+   the upgrade (the log then said "Backed up … (schema version N)"), or a
+   daily copy from before the upgrade. Whatever changed since that copy is
+   lost.
+3. Check out the older version.
+4. Rebuild and start the bot: `docker compose up -d --build`.
 
 ---
 

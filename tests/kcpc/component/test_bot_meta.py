@@ -26,6 +26,7 @@ from tle.access.rules import Outcome
 from tle.access.service import cached_decision
 from tle.access.settings import GuildAccess
 from tle.cogs.cache_control import NOT_A_RATING_CHANGES_MODE
+from tle.kcpc.core.backups import describe_size
 
 # Real snowflakes are 64-bit, so use big ones.
 GUILD_ID = 1_100_000_000_000_000_001
@@ -175,6 +176,21 @@ async def test_the_bot_owner_gets_the_server_list_without_any_role(
     posted.assert_not_awaited()
 
 
+async def test_the_bot_owner_backs_up_the_databases_without_any_role(
+    bot: TLEBot, guild: MagicMock, posted: AsyncMock, tmp_path: Path
+) -> None:
+    owner = make_member(guild, OWNER_ID)
+
+    await use_prefix(bot, owner, BOT_CHANNEL_ID, ';meta backup')
+
+    # The stand-in user database is in memory, so only kcpc.db is copied.
+    [copy] = (tmp_path / 'db' / 'backups').glob('kcpc.db.*.bak')
+    [answer] = posted.await_args_list
+    assert answer.kwargs['content'] == (
+        f'`kcpc.db`: copied to `{copy.name}` ({describe_size(copy.stat().st_size)})'
+    )
+
+
 async def test_the_bot_owner_reloads_a_cache_without_any_role(
     bot: TLEBot, guild: MagicMock, posted: AsyncMock, cf_cache: MagicMock
 ) -> None:
@@ -212,7 +228,13 @@ async def test_tle_s_admins_get_no_reply_from_the_bot_owner_s_commands(
         guild, ADMIN_ID, 'Admin', permissions=discord.Permissions(manage_guild=True)
     )
 
-    for content in (';meta guilds', ';meta kill', ';cache', ';cache contests'):
+    for content in (
+        ';meta guilds',
+        ';meta kill',
+        ';meta backup',
+        ';cache',
+        ';cache contests',
+    ):
         ctx = await use_prefix(bot, admin, STAFF_CHANNEL_ID, content)
         # As if the command didn't exist.
         decision = cached_decision(ctx)

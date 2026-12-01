@@ -23,6 +23,7 @@ from tle.kcpc.bot.checks import kcpc_admin_only, kcpc_status_only
 from tle.kcpc.bot.cog import KcpcCog
 from tle.kcpc.bot.embeds import success_embed, to_embed
 from tle.kcpc.bot.publisher import PostChannel, can_ping_role, missing_post_permissions
+from tle.kcpc.core.backups import Backups
 from tle.kcpc.core.errors import KcpcDisabledError, KcpcUserError
 from tle.kcpc.core.ledger import DeliveryRecord, DeliveryStatus
 from tle.kcpc.core.messages import EmbedField, OutgoingMessage
@@ -130,7 +131,8 @@ class KcpcAdmin(KcpcCog):
         """Show how KCPC is doing in this server.
 
         You see this server's post counts and latest skipped posts, the
-        database's schema version and the time zone. The bot owner also sees
+        database's schema version, the time zone, and when each database was
+        last backed up. The bot owner also sees
         KCPC's extensions and jobs, with their last errors, on /kcpc status,
         whose answer only they see.
 
@@ -152,6 +154,7 @@ class KcpcAdmin(KcpcCog):
         fields = (
             EmbedField('Database', f'Schema version {version}'),
             EmbedField('Time zone', services.settings.kcpc_timezone, inline=True),
+            EmbedField('Backups', _describe_backups(self.bot)),
             *(self._internals() if internals else ()),
             EmbedField('Posts in this server', _describe_counts(counts)),
             EmbedField(
@@ -415,6 +418,28 @@ def _check_pings_only(role: discord.Role) -> None:
             f"({problem}), and every member can give themselves a feature's "
             'ping role with /notify. Choose a pings-only role.'
         )
+
+
+def _describe_backups(bot: commands.Bot) -> str:
+    """When each database was last copied, and whether that is late."""
+    # TLE starts the backups and attaches them to the bot.
+    backups = getattr(bot, 'backups', None)
+    if not isinstance(backups, Backups):
+        return 'Not running'
+    lines = []
+    for status in backups.status():
+        if status.error is not None:
+            # The path in the error is for the log, which has it.
+            lines.append(f"{markdown.code(status.name)}: its copies can't be read")
+            continue
+        when = (
+            'none yet'
+            if status.last_copy is None
+            else discord_timestamp(status.last_copy, 'R')
+        )
+        late = ' · **late**' if status.late else ''
+        lines.append(f'{markdown.code(status.name)}: {when}{late}')
+    return '\n'.join(lines) or 'none'
 
 
 def _describe_job(job: JobStatus) -> str:

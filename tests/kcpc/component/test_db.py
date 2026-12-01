@@ -3,7 +3,9 @@
 import asyncio
 import contextlib
 import logging
+import os
 import sqlite3
+import stat
 import threading
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -550,6 +552,38 @@ async def test_backup_to_produces_a_readable_copy(
     await insert(database, 'memory')
     await database.backup_to(tmp_path / 'memory.db')
     assert committed_names(tmp_path / 'memory.db') == ['memory']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+async def test_only_the_owner_may_read_a_copy(
+    file_database: Database, tmp_path: Path
+) -> None:
+    new = tmp_path / 'new.db'
+    older = tmp_path / 'older.db'
+    older.write_bytes(b'')
+    older.chmod(0o644)
+
+    await file_database.backup_to(new)
+    await file_database.backup_to(older)
+
+    assert stat.S_IMODE(new.stat().st_mode) == 0o600
+    assert stat.S_IMODE(older.stat().st_mode) == 0o600
+
+
+async def test_a_copy_is_one_file_without_wal(
+    file_database: Database, tmp_path: Path
+) -> None:
+    dest = tmp_path / 'copy.db'
+    await insert(file_database, 'a')
+
+    await file_database.backup_to(dest)
+
+    # Bytes 18 and 19 of the header are 2 for WAL, 1 for a rollback journal.
+    assert dest.read_bytes()[18:20] == b'\x01\x01'
+    assert committed_names(dest) == ['a']
+    assert sorted(path.name for path in tmp_path.iterdir() if 'copy' in path.name) == [
+        'copy.db'
+    ]
 
 
 async def test_close_is_idempotent_and_later_use_fails(database: Database) -> None:

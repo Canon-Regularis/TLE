@@ -254,6 +254,7 @@ EXPECTED: tuple[tuple[Who, Where, tuple[str, ...]], ...] = (
         (
             'meta kill',
             'meta guilds',
+            'meta backup',
             'cache',
             'cache contests',
             'cache problems',
@@ -290,7 +291,7 @@ def test_every_rule() -> None:
     }
     assert wrong == {}
     assert sorted(set(RULES) - set(expected)) == []
-    assert len(RULES) == len(expected) == 155
+    assert len(RULES) == len(expected) == 156
 
 
 @pytest.mark.parametrize(
@@ -308,7 +309,7 @@ def test_every_rule() -> None:
         ),
         # The group's own callback only shows its help.
         (['kcpc contests'], Rule(ADMIN, STAFF)),
-        (['meta kill', 'meta guilds'], Rule(OWNER, ANYWHERE)),
+        (['meta kill', 'meta guilds', 'meta backup'], Rule(OWNER, ANYWHERE)),
         (
             [
                 'cache',
@@ -415,6 +416,7 @@ def test_the_staff_commands_in_members_trees() -> None:
         'meta git',
         'meta kill',
         'meta guilds',
+        'meta backup',
     }
 
 
@@ -683,6 +685,7 @@ def test_the_cog_categories() -> None:
         ('cache', 'CacheControl', 'owner'),
         ('meta kill', 'Meta', 'owner'),
         ('meta guilds', 'Meta', 'owner'),
+        ('meta backup', 'Meta', 'owner'),
         ('kcpc contests add', 'KcpcContests', 'owner'),
         ('kcpc contests sync', 'KcpcContests', 'owner'),
         # A command with no rule is the owner's alone.
@@ -1123,8 +1126,8 @@ def test_the_reader_refuses_what_it_cannot_read(source: str) -> None:
         declared_commands(source)
 
 
-def test_the_cogs_declare_101_tle_and_50_kcpc_commands() -> None:
-    assert len(declared_in(TLE_COG_FILES)) == 101
+def test_the_cogs_declare_102_tle_and_50_kcpc_commands() -> None:
+    assert len(declared_in(TLE_COG_FILES)) == 102
     assert len(declared_in(KCPC_COG_FILES)) == 50
 
 
@@ -1134,8 +1137,8 @@ def test_the_table_has_a_rule_for_exactly_the_declared_commands() -> None:
 
     assert sorted(names - ruled) == [], 'commands without a rule'
     assert sorted(ruled - names) == [], 'rules for no command'
-    assert len(names) == 159
-    assert len(RULES) == 159 - len(TWINS) == 155
+    assert len(names) == 160
+    assert len(RULES) == 160 - len(TWINS) == 156
 
 
 def test_the_kcpc_admin_groups_are_attached_under_kcpc() -> None:
