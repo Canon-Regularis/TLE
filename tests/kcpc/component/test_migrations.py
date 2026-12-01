@@ -45,6 +45,7 @@ async def _apply_then_take_its_version(db: Database) -> None:
 
 EXTRA = Migration(2, 'extra', _create_extra_table)
 BROKEN = Migration(2, 'broken', _fail_halfway)
+BROKEN_FIRST = Migration(1, 'broken', _fail_halfway)
 
 
 async def table_names(db: Database) -> set[str]:
@@ -112,7 +113,7 @@ async def test_failed_migration_leaves_the_previous_version_intact(
     db = await open_database(tmp_path / 'kcpc.db', [CORE])
     try:
         with pytest.raises(
-            MigrationError, match=r'^Migration 2 \(broken\) failed: boom$'
+            MigrationError, match=r'^Migration 2 \(broken\) of .*kcpc\.db failed: boom$'
         ):
             await migrate(db, [CORE, BROKEN])
         assert await schema_version(db) == 1
@@ -131,7 +132,7 @@ async def test_a_failed_version_row_rolls_the_migration_back() -> None:
         await migrate(db, [CORE])
         late = Migration(2, 'late', _apply_then_take_its_version)
         with pytest.raises(
-            MigrationError, match=r'^Migration 2 \(late\) failed: UNIQUE'
+            MigrationError, match=r'^Migration 2 \(late\) of :memory: failed: UNIQUE'
         ):
             await migrate(db, [CORE, late])
         assert await schema_version(db) == 1
@@ -155,8 +156,52 @@ async def test_database_newer_than_the_code_is_refused(tmp_path: Path) -> None:
     path = tmp_path / 'kcpc.db'
     db = await open_database(path, [CORE, EXTRA])
     await db.close()
-    with pytest.raises(MigrationError, match='newer than this code'):
+    with pytest.raises(MigrationError) as refused:
         await open_database(path, [CORE])
+    # It names the file and both versions.
+    assert str(refused.value) == (
+        f'The database {path} has schema version 2, newer than this code '
+        '(version 1); refusing to start.'
+    )
+
+
+async def test_a_failed_first_migration_leaves_nothing(tmp_path: Path) -> None:
+    path = tmp_path / 'kcpc.db'
+    with pytest.raises(MigrationError):
+        await open_database(path, [BROKEN_FIRST])
+    assert tables_in_file(path) == set()  # schema_version neither
+
+
+async def test_a_database_without_versions_is_backed_up_before_its_first(
+    tmp_path: Path,
+) -> None:
+    # A file made before it had versions holds data at version 0.
+    path = tmp_path / 'user.db'
+    db = await Database.open(path)
+    await db.execute('CREATE TABLE old (id INTEGER PRIMARY KEY)')
+    await db.execute('INSERT INTO old (id) VALUES (7)')
+    await db.close()
+
+    db = await open_database(path, [Migration(1, 'adopt', _create_extra_table)])
+    try:
+        assert await schema_version(db) == 1
+    finally:
+        await db.close()
+
+    backup = tmp_path / 'user.db.v0.bak'
+    assert tables_in_file(backup) == {'old'}
+    with contextlib.closing(sqlite3.connect(backup)) as conn:
+        assert conn.execute('SELECT id FROM old').fetchall() == [(7,)]
+
+
+async def test_open_database_passes_its_options_on(tmp_path: Path) -> None:
+    db = await open_database(
+        tmp_path / 'user.db', [CORE], synchronous='NORMAL', row_factory=None
+    )
+    try:
+        assert await db.fetchone('PRAGMA synchronous') == (1,)
+    finally:
+        await db.close()
 
 
 async def test_open_database_closes_the_database_when_migrating_fails(
@@ -445,7 +490,8 @@ async def test_schema_version() -> None:
     try:
         assert await schema_version(db) == 0  # no schema_version table
         assert await migrate(db, []) == []
-        assert await schema_version(db) == 0  # the table exists but is empty
+        assert await schema_version(db) == 0
+        assert await table_names(db) == set()  # nothing to apply, nothing written
         await migrate(db, [CORE, EXTRA])
         assert await schema_version(db) == 2
     finally:

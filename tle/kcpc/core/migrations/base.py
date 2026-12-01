@@ -13,7 +13,7 @@ from tle.kcpc.core.db import Database
 
 @dataclass(frozen=True)
 class Migration:
-    """One step of the kcpc.db schema, from ``version - 1`` to ``version``.
+    """One step of a database's schema, from ``version - 1`` to ``version``.
 
     ``apply`` runs inside an open transaction, with one ``db.execute()`` per
     statement: ``executescript`` would commit on its own.
