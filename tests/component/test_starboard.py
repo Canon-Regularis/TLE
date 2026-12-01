@@ -57,7 +57,6 @@ MEMBER_ID = 1_400_000_000_000_000_002
 BOT_USER_ID = 1_400_000_000_000_000_050
 # The bot, as a member of the server.
 BOT = MagicMock(spec=discord.Member, id=BOT_USER_ID)
-BOT.is_timed_out.return_value = False
 STAR = '\N{WHITE MEDIUM STAR}'
 URL = 'https://e.com/cat.png'
 GOLD = 0xFFD700
@@ -72,6 +71,12 @@ SUBCOMMANDS = [
     'here',
     'remove',
 ]
+
+
+@pytest.fixture(autouse=True)
+def bot_not_timed_out() -> None:
+    """The bot isn't timed out, until a test says it is."""
+    BOT.is_timed_out.return_value = False
 
 
 @pytest.fixture(autouse=True)
@@ -1636,9 +1641,8 @@ async def test_a_timed_out_bot_says_so_once_and_reposts_nothing(
     cog: Starboard,
     channels: dict[int, MagicMock],
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(BOT, 'is_timed_out', MagicMock(return_value=True))
+    BOT.is_timed_out.return_value = True
     starred(channels[GENERAL_ID], reactions=3)
 
     with caplog.at_level(logging.WARNING):
