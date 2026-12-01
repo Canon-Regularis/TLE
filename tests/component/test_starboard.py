@@ -37,7 +37,7 @@ from tle.cogs.starboard import (
     StarboardCogError,
     parse_colour,
 )
-from tle.util import discord_common
+from tle.util import discord_common, markdown
 from tle.util.db.user_db_conn import UserDbConn
 from tle.util.discord_common import NOT_ALLOWED_MESSAGE, NOT_IN_A_THREAD_MESSAGE
 
@@ -55,6 +55,8 @@ REPOST_ID = 1_300_000_000_000_000_002
 ADMIN_ID = 1_400_000_000_000_000_001
 MEMBER_ID = 1_400_000_000_000_000_002
 BOT_USER_ID = 1_400_000_000_000_000_050
+# The bot, as a member of the server.
+BOT = MagicMock(spec=discord.Member, id=BOT_USER_ID)
 STAR = '\N{WHITE MEDIUM STAR}'
 URL = 'https://e.com/cat.png'
 GOLD = 0xFFD700
@@ -69,6 +71,12 @@ SUBCOMMANDS = [
     'here',
     'remove',
 ]
+
+
+@pytest.fixture(autouse=True)
+def bot_not_timed_out() -> None:
+    """The bot isn't timed out, until a test says it is."""
+    BOT.is_timed_out.return_value = False
 
 
 @pytest.fixture(autouse=True)
@@ -102,6 +110,8 @@ def ctx() -> MagicMock:
     ctx.guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
     ctx.channel = text_channel(STARBOARD_ID)
     ctx.send = AsyncMock()
+    # A slash command's, unless a test says it was typed with ;.
+    ctx.interaction = MagicMock(spec=discord.Interaction)
     return ctx
 
 
@@ -393,7 +403,7 @@ async def test_remove_forgets_a_repost_so_that_the_message_can_be_reposted(
 ) -> None:
     await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
 
-    await run(cog, 'remove', ctx, STAR, MESSAGE_ID)
+    await run(cog, 'remove', ctx, STAR, str(MESSAGE_ID))
 
     assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
     assert reply(ctx) == (
@@ -404,11 +414,15 @@ async def test_remove_forgets_a_repost_so_that_the_message_can_be_reposted(
 async def test_remove_of_a_message_without_a_repost_says_so(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    # The repost's own ID, which isn't the one the command takes.
     await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    other = str(MESSAGE_ID + 100)
 
-    assert await refusal(cog, 'remove', ctx, STAR, REPOST_ID) == (
+    assert await refusal(cog, 'remove', ctx, STAR, other) == (
         f"That message hasn't been reposted with {STAR}."
+    )
+    # Nor with another emoji, by the repost's ID.
+    assert await refusal(cog, 'remove', ctx, HEART, str(REPOST_ID)) == (
+        f"That message hasn't been reposted with {HEART}."
     )
     assert await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
 
@@ -434,6 +448,8 @@ def channels(bot: MagicMock) -> dict[int, MagicMock]:
     guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
     guild.get_channel.side_effect = found.get
     guild.members = []
+    guild.me = BOT
+    guild.name = 'KCPC'
     bot.get_guild.return_value = guild
     bot.get_channel.side_effect = found.get
     for channel_id in (STAFF_CHANNEL_ID, GENERAL_ID, STARBOARD_ID):
@@ -495,11 +511,15 @@ def roles(bot: MagicMock, channels: dict[int, MagicMock]) -> list[MagicMock]:
 
 
 def seen_by(channel: MagicMock, *readers: MagicMock) -> None:
-    """Let ``readers``, roles or members, and no one else see ``channel``."""
+    """Let ``readers``, roles or members, and no one else see ``channel``. The
+    bot sees it, and may do anything in it.
+    """
 
     def permissions(reader: object) -> discord.Permissions:
         # As discord.py: it works out the permissions of roles and members.
         assert not isinstance(reader, discord.Object), 'not a role or member'
+        if reader is BOT:
+            return discord.Permissions.all()
         return discord.Permissions(view_channel=reader in readers)
 
     channel.permissions_for.side_effect = permissions
@@ -761,9 +781,10 @@ def test_a_long_message_is_cut_short_in_its_repost(length: int, shown: str) -> N
 # Spoilers, age limits and members' own permissions
 
 
-def attachment(filename: str) -> MagicMock:
+def attachment(filename: str, description: str | None = None) -> MagicMock:
     """A file attached to a message; Discord marks a spoiler by its name."""
     file = MagicMock(spec=discord.Attachment, filename=filename)
+    file.description = description
     file.url = f'https://cdn.discordapp.com/attachments/1/2/{filename}'
     file.is_spoiler.return_value = filename.startswith('SPOILER_')
     return file
@@ -1242,6 +1263,627 @@ async def test_follow_deletes_sets_and_shows_the_server_s_choice(
     assert await user_db.get_starboard_follow_deletes(GUILD_ID)
 
 
+# Clear commands: links, emojis, thresholds and suggestions
+
+LINK = f'https://discord.com/channels/{GUILD_ID}/{GENERAL_ID}/{MESSAGE_ID}'
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        str(MESSAGE_ID),
+        f' {MESSAGE_ID} ',
+        LINK,
+        f'<{LINK}>',
+        LINK.replace('discord.com', 'ptb.discord.com'),
+        LINK.replace('discord.com', 'canary.discord.com'),
+        LINK.replace('discord.com', 'discordapp.com'),
+        f'{LINK}/',
+        f'{LINK}?context=1',
+        f'{LINK}#top',
+        LINK.replace('discord.com', 'www.discord.com'),
+        LINK.replace('https://', 'http://'),
+    ],
+)
+def test_a_message_is_given_by_its_link_or_its_id(text: str) -> None:
+    assert starboard.message_id_in(text, GUILD_ID) == MESSAGE_ID
+
+
+@pytest.mark.parametrize(
+    ('text', 'refusal'),
+    [
+        ('', starboard.BAD_MESSAGE_TEXT),
+        ('the one about dp', starboard.BAD_MESSAGE_TEXT),
+        ('123', starboard.BAD_MESSAGE_TEXT),
+        (f'{LINK} and more', starboard.BAD_MESSAGE_TEXT),
+        (f'https://example.com/channels/{GUILD_ID}/1/2', starboard.BAD_MESSAGE_TEXT),
+        (
+            f'https://discord.com/channels/@me/1/{MESSAGE_ID}',
+            starboard.BAD_MESSAGE_TEXT,
+        ),
+        (LINK.replace(str(GUILD_ID), str(GUILD_ID + 1)), starboard.OTHER_SERVER_TEXT),
+    ],
+    ids=[
+        'empty',
+        'words',
+        'short',
+        'words after it',
+        'another site',
+        'a direct message',
+        'another server',
+    ],
+)
+def test_anything_else_is_refused_with_how_to_give_it(text: str, refusal: str) -> None:
+    with pytest.raises(StarboardCogError) as refused:
+        starboard.message_id_in(text, GUILD_ID)
+
+    assert str(refused.value) == refusal
+
+
+@pytest.mark.parametrize(
+    'given', [LINK, str(MESSAGE_ID), f'{LINK[: -len(str(MESSAGE_ID))]}{REPOST_ID}']
+)
+async def test_remove_takes_the_link_or_id_of_the_message_or_its_repost(
+    cog: Starboard, ctx: MagicMock, user_db: UserDbConn, given: str
+) -> None:
+    await user_db.add_starboard_message(
+        MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
+    )
+
+    await run(cog, 'remove', ctx, STAR, given)
+
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert reply(ctx) == starboard.FORGOTTEN_TEXT.format(emoji=STAR)
+
+
+@pytest.mark.parametrize(
+    'emoji',
+    [
+        STAR,
+        '\N{HEAVY BLACK HEART}\N{VARIATION SELECTOR-16}',
+        '1\N{VARIATION SELECTOR-16}\N{COMBINING ENCLOSING KEYCAP}',
+        '#\N{COMBINING ENCLOSING KEYCAP}',
+        '\N{THUMBS UP SIGN}\N{EMOJI MODIFIER FITZPATRICK TYPE-4}',
+        '\N{WAVING WHITE FLAG}\N{VARIATION SELECTOR-16}\N{ZERO WIDTH JOINER}'
+        '\N{RAINBOW}',
+        '\N{REGIONAL INDICATOR SYMBOL LETTER P}\N{REGIONAL INDICATOR SYMBOL LETTER L}',
+        '\N{WAVING BLACK FLAG}\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067'
+        '\U000e007f',
+        '<:kcpc:1500000000000000001>',
+        '<a:party:1500000000000000002>',
+        # Newer than the Unicode data of the bot's Python 3.11.
+        '\U0001fa77',
+        '\U0001fae8',
+        # Letters and punctuation to Unicode.
+        '\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16}',
+        '\N{DOUBLE EXCLAMATION MARK}\N{VARIATION SELECTOR-16}',
+        '\N{LEFT RIGHT ARROW}\N{VARIATION SELECTOR-16}',
+    ],
+    ids=[
+        'star',
+        'heart',
+        'keycap',
+        'hash keycap',
+        'skin tone',
+        'zwj',
+        'flag',
+        'tag flag',
+        'custom',
+        'animated',
+        'pink heart',
+        'shaking face',
+        'information',
+        'double exclamation',
+        'arrow',
+    ],
+)
+def test_an_emoji_is_one_emoji_of_any_kind(emoji: str) -> None:
+    assert starboard.is_emoji(emoji)
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        '',
+        'hello',
+        '5',
+        '12',
+        ':star:',
+        STAR * 2,
+        f'{STAR} x',
+        '\N{REGIONAL INDICATOR SYMBOL LETTER P}' * 4,
+        '<:kcpc:12>',
+        '\N{VARIATION SELECTOR-16}',
+        '\N{EMOJI MODIFIER FITZPATRICK TYPE-4}',
+        '\N{EM DASH}',
+        '\N{HORIZONTAL ELLIPSIS}',
+        '\N{RIGHTWARDS ARROW}',
+        '\N{REGIONAL INDICATOR SYMBOL LETTER P}',
+        f'{STAR}^',
+        f'{STAR}\N{LATIN SMALL LETTER E WITH ACUTE}',
+    ],
+)
+def test_anything_else_is_no_emoji(text: str) -> None:
+    assert not starboard.is_emoji(text)
+
+
+async def test_add_refuses_what_is_no_emoji(
+    cog: Starboard, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    assert await refusal(cog, 'add', ctx, 'hello', 5) == starboard.BAD_EMOJI_TEXT
+    assert await stored(user_db) == {}
+
+
+@pytest.mark.parametrize('name', ['add', 'edit_threshold'])
+def test_discord_takes_thresholds_from_1_to_1000(name: str) -> None:
+    command = getattr(Starboard, name).app_command
+    (threshold,) = [p for p in command.parameters if p.name == 'threshold']
+
+    assert (threshold.min_value, threshold.max_value) == (1, 1000)
+
+
+def interaction_in(guild_id: int) -> MagicMock:
+    return MagicMock(spec=discord.Interaction, guild_id=guild_id)
+
+
+async def test_the_emoji_is_suggested_from_the_server_s_own(
+    cog: Starboard, user_db: UserDbConn
+) -> None:
+    await user_db.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
+    await user_db.set_starboard_channel(GUILD_ID, HEART, STARBOARD_ID)
+    await user_db.add_starboard_emoji(GUILD_ID, '<:kcpc:1500000000000000001>', 3, GOLD)
+    await user_db.add_starboard_emoji(GUILD_ID + 1, '\N{FIRE}', 3, GOLD)
+
+    choices = await cog.emoji_autocomplete(interaction_in(GUILD_ID), '')
+    typed = await cog.emoji_autocomplete(interaction_in(GUILD_ID), HEART)
+
+    assert sorted((c.name, c.value) for c in choices) == sorted(
+        [(STAR, STAR), (HEART, HEART), (':kcpc:', '<:kcpc:1500000000000000001>')]
+    )
+    assert typed[0].value == HEART and len(typed) == 3
+
+
+async def test_at_most_25_emojis_are_suggested(
+    cog: Starboard, user_db: UserDbConn
+) -> None:
+    for number in range(30):
+        await user_db.add_starboard_emoji(
+            GUILD_ID, f'<:e{number:02}:{1500000000000000000 + number}>', 3, GOLD
+        )
+
+    choices = await cog.emoji_autocomplete(interaction_in(GUILD_ID), '')
+
+    assert len(choices) == 25
+
+
+@pytest.mark.parametrize(
+    'name', ['delete', 'edit_threshold', 'edit_color', 'here', 'clear', 'remove']
+)
+def test_every_command_that_names_a_starboard_emoji_suggests_it(name: str) -> None:
+    command = getattr(Starboard, name).app_command
+    (emoji,) = [p for p in command.parameters if p.name == 'emoji']
+
+    assert emoji.autocomplete
+
+
+def test_add_suggests_nothing_as_the_emoji_is_new() -> None:
+    (emoji,) = [p for p in Starboard.add.app_command.parameters if p.name == 'emoji']
+
+    assert not emoji.autocomplete
+
+
+# Failures, reported once
+
+BOT_NAME = 'TLE'
+
+
+def warnings_in(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def bot_may(channel: MagicMock, **permissions: bool) -> None:
+    """Let the bot do only what ``permissions`` say in ``channel``."""
+    channel.permissions_for.side_effect = lambda reader: (
+        discord.Permissions(**permissions)
+        if reader is BOT
+        else discord.Permissions(view_channel=True)
+    )
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_deleted_starboard_channel_is_reported_once(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    del channels[STARBOARD_ID]
+    starred(channels[GENERAL_ID], reactions=3)
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            await react(cog, GENERAL_ID)
+
+    (warning,) = warnings_in(caplog)
+    text = warning.getMessage()
+    assert f'Starboard of KCPC ({GUILD_ID})' in text
+    assert f'the starboard channel of {STAR} no longer exists' in text
+    assert warning.exc_info is None
+    channels[GENERAL_ID].fetch_message.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+@pytest.mark.parametrize(
+    ('place', 'allowed', 'missing', 'to'),
+    [
+        (
+            STARBOARD_ID,
+            {'view_channel': True, 'embed_links': True},
+            'Send Messages',
+            'repost them',
+        ),
+        (
+            STARBOARD_ID,
+            {'view_channel': True},
+            'Send Messages and Embed Links',
+            'repost them',
+        ),
+        (
+            STARBOARD_ID,
+            {},
+            'View Channel, Send Messages and Embed Links',
+            'repost them',
+        ),
+        (
+            GENERAL_ID,
+            {'view_channel': True},
+            'Read Message History',
+            'read starred messages',
+        ),
+    ],
+    ids=['send', 'send and embed', 'all', 'history'],
+)
+async def test_a_missing_permission_is_reported_once_by_name(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+    place: int,
+    allowed: dict[str, bool],
+    missing: str,
+    to: str,
+) -> None:
+    channel = channels[place]
+    channel.name = 'board' if place == STARBOARD_ID else 'general'
+    bot_may(channel, **allowed)
+    starred(channels[GENERAL_ID], reactions=3)
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            await react(cog, GENERAL_ID)
+
+    (warning,) = warnings_in(caplog)
+    assert warning.getMessage() == (
+        f'Starboard of KCPC ({GUILD_ID}): I need {missing} in '
+        f'#{channel.name} ({place}) to {to}'
+    )
+    assert warning.exc_info is None
+    channels[STARBOARD_ID].send.assert_not_awaited()
+    channels[GENERAL_ID].fetch_message.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_problem_is_reported_again_once_a_repost_has_worked(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    board = channels[STARBOARD_ID]
+    bot_may(board, view_channel=True)
+    starred(channels[GENERAL_ID], reactions=3)
+
+    with caplog.at_level(logging.WARNING):
+        await react(cog, GENERAL_ID)
+        bot_may(board, view_channel=True, send_messages=True, embed_links=True)
+        await react(cog, GENERAL_ID)
+        repost(channels)
+        await user_db.remove_starboard_message(original_msg_id=MESSAGE_ID, emoji=STAR)
+        bot_may(board, view_channel=True)
+        await react(cog, GENERAL_ID)
+        await react(cog, GENERAL_ID)
+
+    assert len(warnings_in(caplog)) == 2
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_problem_with_one_channel_stays_reported_while_others_work(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # HEART's starboard is broken, STAR's works: STAR's reposts prove nothing
+    # about HEART's.
+    channels[OTHER_STARBOARD_ID] = text_channel(OTHER_STARBOARD_ID)
+    channels[OTHER_STARBOARD_ID].name = 'hearts'
+    bot_may(channels[OTHER_STARBOARD_ID], view_channel=True)
+    await user_db.add_starboard_emoji(GUILD_ID, HEART, 3, GOLD)
+    await user_db.set_starboard_channel(GUILD_ID, HEART, OTHER_STARBOARD_ID)
+    message = starred(channels[GENERAL_ID], reactions=3)
+    heart = MagicMock(spec=discord.Reaction, count=3)
+    heart.__str__.return_value = HEART
+    message.reactions.append(heart)
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            await react_with(cog, GENERAL_ID, HEART)
+            await react(cog, GENERAL_ID)
+            await user_db.remove_starboard_message(
+                original_msg_id=MESSAGE_ID, emoji=STAR
+            )
+
+    assert len(warnings_in(caplog)) == 1
+    assert channels[STARBOARD_ID].send.await_count == 2
+
+
+async def react_with(cog: Starboard, channel_id: int, emoji: str) -> None:
+    payload = MagicMock(
+        spec=discord.RawReactionActionEvent,
+        guild_id=GUILD_ID,
+        channel_id=channel_id,
+        message_id=MESSAGE_ID,
+        emoji=discord.PartialEmoji(name=emoji),
+    )
+    await cog.on_raw_reaction_add(payload)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_timed_out_bot_says_so_once_and_reposts_nothing(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    BOT.is_timed_out.return_value = True
+    starred(channels[GENERAL_ID], reactions=3)
+
+    with caplog.at_level(logging.WARNING):
+        await react(cog, GENERAL_ID)
+        await react(cog, GENERAL_ID)
+
+    (warning,) = warnings_in(caplog)
+    assert warning.getMessage().endswith('I am timed out, so I repost nothing')
+    channels[GENERAL_ID].fetch_message.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+@pytest.mark.parametrize(
+    'failure',
+    [
+        discord.Forbidden(MagicMock(status=403, reason='Forbidden'), 'no'),
+        discord.HTTPException(MagicMock(status=400, reason='Bad'), 'too long'),
+        discord.NotFound(MagicMock(status=404, reason='Not Found'), 'gone'),
+    ],
+    ids=['forbidden', 'bad request', 'channel gone'],
+)
+async def test_any_refusal_to_post_is_reported_once_without_a_traceback(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+    failure: discord.HTTPException,
+) -> None:
+    channels[STARBOARD_ID].send = AsyncMock(side_effect=failure)
+    starred(channels[GENERAL_ID], reactions=3)
+
+    with caplog.at_level(logging.WARNING):
+        await react(cog, GENERAL_ID)
+        await react(cog, GENERAL_ID)
+
+    (warning,) = warnings_in(caplog)
+    assert f'{failure.status} {failure.text}' in warning.getMessage()
+    assert warning.exc_info is None
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_refusal_from_discord_is_reported_once_and_nothing_is_recorded(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The permissions said yes, but Discord said no, such as for a channel's
+    # own rule the cache didn't have yet.
+    refused = discord.Forbidden(MagicMock(status=403, reason='Forbidden'), 'no')
+    channels[STARBOARD_ID].send = AsyncMock(side_effect=refused)
+    starred(channels[GENERAL_ID], reactions=3)
+
+    with caplog.at_level(logging.WARNING):
+        await react(cog, GENERAL_ID)
+        await react(cog, GENERAL_ID)
+
+    (warning,) = warnings_in(caplog)
+    assert 'Discord refused to let me post in' in warning.getMessage()
+    assert warning.exc_info is None
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+@pytest.mark.parametrize(
+    ('failure', 'reported'),
+    [
+        (discord.NotFound(MagicMock(status=404, reason='Not Found'), 'gone'), 0),
+        (discord.Forbidden(MagicMock(status=403, reason='Forbidden'), 'no'), 1),
+    ],
+    ids=['deleted in between', 'refused'],
+)
+async def test_a_message_that_can_t_be_fetched_is_left_alone(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+    failure: discord.HTTPException,
+    reported: int,
+) -> None:
+    channels[GENERAL_ID].fetch_message = AsyncMock(side_effect=failure)
+
+    with caplog.at_level(logging.WARNING):
+        await react(cog, GENERAL_ID)
+        await react(cog, GENERAL_ID)
+
+    assert len(warnings_in(caplog)) == reported
+    channels[STARBOARD_ID].send.assert_not_awaited()
+
+
+async def test_here_refuses_what_is_no_emoji(
+    cog: Starboard, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    assert await refusal(cog, 'here', ctx, 'star') == starboard.BAD_EMOJI_TEXT
+    assert await user_db.get_starboard_emojis(GUILD_ID) == []
+
+
+@pytest.mark.parametrize('embeds', [True, False], ids=['embed links', 'none'])
+async def test_a_prefix_here_without_embed_links_warns_in_plain_text(
+    cog: Starboard, ctx: MagicMock, embeds: bool
+) -> None:
+    ctx.guild.me = BOT
+    ctx.interaction = None
+    bot_may(ctx.channel, view_channel=True, send_messages=True, embed_links=embeds)
+
+    await run(cog, 'here', ctx, STAR)
+
+    ctx.send.assert_awaited_once()
+    if embeds:
+        assert 'embed' in ctx.send.await_args.kwargs
+    else:
+        (text,) = ctx.send.await_args.args
+        assert text.endswith('give me Embed Links in this channel.')
+
+
+async def test_a_prefix_here_that_can_t_be_answered_fails_quietly(
+    cog: Starboard, ctx: MagicMock
+) -> None:
+    ctx.guild.me = BOT
+    ctx.interaction = None
+    bot_may(ctx.channel, view_channel=True)
+    ctx.send.side_effect = discord.Forbidden(
+        MagicMock(status=403, reason='Forbidden'), 'no'
+    )
+
+    await run(cog, 'here', ctx, STAR)  # raises nothing
+
+
+@pytest.mark.parametrize(
+    ('allowed', 'said'),
+    [
+        ({'view_channel': True, 'send_messages': True, 'embed_links': True}, None),
+        ({'view_channel': True}, 'Send Messages and Embed Links'),
+    ],
+    ids=['all', 'some'],
+)
+async def test_here_says_what_the_bot_lacks_in_the_channel(
+    cog: Starboard,
+    ctx: MagicMock,
+    allowed: dict[str, bool],
+    said: str | None,
+) -> None:
+    ctx.guild.me = BOT
+    bot_may(ctx.channel, **allowed)
+
+    await run(cog, 'here', ctx, STAR)
+
+    text = reply(ctx)
+    assert text is not None
+    assert text.startswith(f'Reposts for {STAR} now go to <#{STARBOARD_ID}>.')
+    if said is None:
+        assert "can't post" not in text
+    else:
+        assert text.endswith(f"I can't post here yet: give me {said} in this channel.")
+
+
+# What reposts keep of attachments
+
+
+def test_an_image_s_description_is_kept() -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    message.attachments = [attachment('cat.png', 'A *tabby* cat asleep')]
+
+    embed = Starboard.prepare_embed(message, GOLD)
+
+    assert embed.image.url is not None
+    assert fields(embed)[starboard.DESCRIPTION_FIELD] == r'A \*tabby\* cat asleep'
+
+
+def test_a_spoiler_s_description_stays_in_its_spoiler() -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    file = attachment('SPOILER_end.png', 'The ending')
+    message.attachments = [file]
+
+    shown = fields(Starboard.prepare_embed(message, GOLD))
+
+    assert shown[SPOILER_FIELD] == (rf'||[SPOILER\_end.png]({file.url}): The ending||')
+    assert starboard.DESCRIPTION_FIELD not in shown
+
+
+def test_a_long_description_is_cut_short() -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    message.attachments = [attachment('cat.png', 'x' * 1500)]
+
+    shown = fields(Starboard.prepare_embed(message, GOLD))
+
+    assert shown[starboard.DESCRIPTION_FIELD] == 'x' * 1023 + '…'
+
+
+@pytest.mark.parametrize('filename', ['cat.png', 'SPOILER_' + 'c' * 200 + '.png'])
+@pytest.mark.parametrize('description', ['_' * 1024, '\\' * 600, 'x' * 1024])
+def test_a_description_escaped_still_fits_its_field(
+    filename: str, description: str
+) -> None:
+    # Discord refuses a field over 1024 characters, and escaping makes the
+    # text longer; a cut leaves no half an escape behind.
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    message.attachments = [attachment(filename, description)]
+
+    embed = Starboard.prepare_embed(message, GOLD)
+
+    for field in embed.fields:
+        assert field.value is not None and len(field.value) <= 1024
+        body = field.value.removesuffix('||').removesuffix('…')
+        assert (len(body) - len(body.rstrip(chr(92)))) % 2 == 0
+
+
+def test_a_link_in_a_spoiler_s_description_can_t_end_the_spoiler() -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    file = attachment('SPOILER_end.png', 'see https://e.com/a||the twist')
+    message.attachments = [file]
+
+    shown = fields(Starboard.prepare_embed(message, GOLD))[SPOILER_FIELD]
+
+    assert shown is not None
+    assert shown.startswith('||') and shown.endswith('||')
+    assert shown.count('||') == 2
+    assert 'the twist' in shown
+
+
+@pytest.mark.parametrize(
+    ('others', 'said'),
+    [
+        (0, None),
+        (1, '1 more attachment, in the original'),
+        (3, '3 more attachments, in the original'),
+    ],
+)
+def test_more_attachments_are_counted_but_not_shown(
+    others: int, said: str | None
+) -> None:
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    extra = [attachment(f'SPOILER_{n}.png') for n in range(others)]
+    message.attachments = [attachment('cat.png'), *extra]
+
+    embed = Starboard.prepare_embed(message, GOLD)
+
+    assert fields(embed).get(starboard.MORE_ATTACHMENTS_FIELD) == said
+    assert all(file.url not in str(embed.to_dict()) for file in extra)
+
+
 # As admins and members use the commands
 
 
@@ -1549,3 +2191,108 @@ async def test_members_can_t_change_what_deletions_do(
 
     assert answers(ctx, posted) == ([(NOT_ALLOWED_MESSAGE, True)] if slash else [])
     assert await user_db.get_starboard_follow_deletes(GUILD_ID)
+
+
+@pytest.mark.parametrize('slash', [False, True], ids=['prefix', 'slash'])
+async def test_an_admin_forgets_a_repost_by_the_message_s_link(
+    live_bot: TLELikeBot,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    posted: AsyncMock,
+    slash: bool,
+) -> None:
+    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    admin = make_member(guild, ADMIN_ID, manage_guild=True)
+
+    ctx = await use(
+        live_bot,
+        admin,
+        STAFF_CHANNEL_ID,
+        'remove',
+        slash=slash,
+        emoji=STAR,
+        message=LINK,
+    )
+
+    assert answers(ctx, posted) == [
+        (starboard.FORGOTTEN_TEXT.format(emoji=STAR), False)
+    ]
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+@pytest.mark.parametrize('threshold', [0, 1001])
+async def test_a_typed_threshold_out_of_range_says_which_are_taken(
+    live_bot: TLELikeBot,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    posted: AsyncMock,
+    threshold: int,
+) -> None:
+    # In the ; form; Discord itself refuses them in the slash form.
+    admin = make_member(guild, ADMIN_ID, manage_guild=True)
+
+    ctx = await use(
+        live_bot,
+        admin,
+        STAFF_CHANNEL_ID,
+        'add',
+        slash=False,
+        emoji=STAR,
+        threshold=threshold,
+    )
+
+    assert answers(ctx, posted) == [('Give a number from 1 to 1000.', False)]
+    assert await stored(user_db) == {}
+
+
+@pytest.mark.parametrize('threshold', [1, 1000])
+async def test_a_typed_threshold_at_either_end_is_taken(
+    live_bot: TLELikeBot,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    posted: AsyncMock,
+    threshold: int,
+) -> None:
+    admin = make_member(guild, ADMIN_ID, manage_guild=True)
+
+    await use(
+        live_bot,
+        admin,
+        STAFF_CHANNEL_ID,
+        'add',
+        slash=False,
+        emoji=STAR,
+        threshold=threshold,
+    )
+
+    assert await stored(user_db) == {STAR: (threshold, DEFAULT_COLOUR)}
+
+
+def test_a_spoiler_s_description_is_left_out_when_its_link_leaves_no_room() -> None:
+    url = 'https://cdn.discordapp.com/attachments/1/2/'
+    for length in range(300, 700):
+        name = 'SPOILER_' + 'c' * length + '.png'
+        shown = markdown.link(name, url + name)
+        room = 1024 - len(f'||{shown}: ||')
+        if 0 < room < 20:
+            break
+    message = starred(text_channel(GENERAL_ID), reactions=3)
+    file = attachment(name, 'x' * 50)
+    message.attachments = [file]
+
+    value = fields(Starboard.prepare_embed(message, GOLD))[SPOILER_FIELD]
+
+    assert value == f'||{shown}||'
+
+
+async def test_an_emoji_too_long_for_discord_s_suggestions_is_left_out(
+    cog: Starboard, user_db: UserDbConn
+) -> None:
+    # Stored before emojis were checked: Discord refuses every suggestion if
+    # one is over 100 characters.
+    await user_db.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
+    await user_db.set_starboard_channel(GUILD_ID, 'x' * 101, STARBOARD_ID)
+
+    choices = await cog.emoji_autocomplete(interaction_in(GUILD_ID), '')
+
+    assert [choice.value for choice in choices] == [STAR]

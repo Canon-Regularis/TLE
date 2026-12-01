@@ -844,6 +844,33 @@ class UserDbConn:
             for emoji, repost, channel in await cursor.fetchall()
         ]
 
+    async def get_starboard_emojis(self, guild_id: int) -> list[str]:
+        """The server's starboard emojis: those added, and those with a channel."""
+        cursor = await self.conn.execute(
+            """
+            SELECT emoji FROM starboard_emoji_v1 WHERE guild_id = ?
+            UNION
+            SELECT emoji FROM starboard_config_v1 WHERE guild_id = ?
+            ORDER BY emoji
+            """,
+            (guild_id, guild_id),
+        )
+        return [emoji for (emoji,) in await cursor.fetchall()]
+
+    async def get_starboard_original(
+        self, starboard_msg_id: int
+    ) -> tuple[int, str] | None:
+        """The original message and emoji of a repost; None if it isn't one."""
+        cursor = await self.conn.execute(
+            """
+            SELECT original_msg_id, emoji FROM starboard_message_v1
+            WHERE starboard_msg_id = ?
+            """,
+            (starboard_msg_id,),
+        )
+        row = await cursor.fetchone()
+        return None if row is None else (int(row[0]), row[1])
+
     async def get_starboard_follow_deletes(self, guild_id: int) -> bool:
         """Whether deleting a message in the server deletes its reposts."""
         cursor = await self.conn.execute(

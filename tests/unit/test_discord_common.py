@@ -343,6 +343,29 @@ async def test_undo_cooldown_gives_back_the_use_the_cooldown_counted() -> None:
         await heavy.prepare(ctx)
 
 
+@pytest.mark.parametrize(('low', 'high'), [(1, 1000), (0, 5)])
+def test_a_number_out_of_range_gets_the_range_it_must_be_in(
+    low: int, high: int
+) -> None:
+    error = commands.RangeError(high + 1, minimum=low, maximum=high)
+
+    assert discord_common.input_error_text(error) == (
+        f'Give a number from {low} to {high}.'
+    )
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        commands.RangeError('x' * 70, minimum=1, maximum=60),
+        commands.RangeError(0, minimum=None, maximum=60),
+    ],
+    ids=['too much text', 'no lower bound'],
+)
+def test_other_ranges_keep_discord_py_s_text(error: commands.RangeError) -> None:
+    assert discord_common.input_error_text(error) == str(error)
+
+
 def test_undo_cooldown_outside_a_command_does_nothing() -> None:
     ctx = make_context()
     assert ctx.command is None
