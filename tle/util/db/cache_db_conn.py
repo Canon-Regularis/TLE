@@ -5,7 +5,9 @@ from contextlib import AbstractAsyncContextManager
 from typing import Any
 
 from tle.kcpc.core.db import Database
+from tle.kcpc.core.migrations import open_database
 from tle.util import codeforces_api as cf
+from tle.util.db import cache_migrations
 
 _PROBLEM2_UPSERT = """
     INSERT INTO problem2 (
@@ -43,97 +45,19 @@ class CacheDbConn:
         return self.database.transaction()
 
     async def connect(self) -> None:
-        self._db = await Database.open(
+        """Open the database, bringing its schema up to date first (see
+        ``cache_migrations``). The file isn't backed up: it can be deleted and
+        refilled.
+        """
+        self._db = await open_database(
             self.db_file,
+            cache_migrations.MIGRATIONS,
+            backup=False,
             name='TLE cache database',
             synchronous='NORMAL',
             foreign_keys=False,
             row_factory=None,
         )
-        try:
-            await self.create_tables()
-        except BaseException:
-            await self._db.close()
-            raise
-
-    async def create_tables(self) -> None:
-        async with self.transaction() as db:
-            # Table for contests from the contest.list endpoint.
-            await db.execute(
-                'CREATE TABLE IF NOT EXISTS contest ('
-                'id             INTEGER NOT NULL,'
-                'name           TEXT,'
-                'start_time     INTEGER,'
-                'duration       INTEGER,'
-                'type           TEXT,'
-                'phase          TEXT,'
-                'prepared_by    TEXT,'
-                'PRIMARY KEY (id)'
-                ')'
-            )
-
-            # Table for problems from the problemset.problems endpoint.
-            await db.execute(
-                'CREATE TABLE IF NOT EXISTS problem ('
-                'contest_id       INTEGER,'
-                'problemset_name  TEXT,'
-                '[index]          TEXT,'
-                'name             TEXT NOT NULL,'
-                'type             TEXT,'
-                'points           REAL,'
-                'rating           INTEGER,'
-                'tags             TEXT,'
-                'PRIMARY KEY (name)'
-                ')'
-            )
-
-            # Table for rating changes fetched from contest.ratingChanges
-            # endpoint for every contest.
-            await db.execute(
-                'CREATE TABLE IF NOT EXISTS rating_change ('
-                'contest_id           INTEGER NOT NULL,'
-                'handle               TEXT NOT NULL,'
-                'rank                 INTEGER,'
-                'rating_update_time   INTEGER,'
-                'old_rating           INTEGER,'
-                'new_rating           INTEGER,'
-                'UNIQUE (contest_id, handle)'
-                ')'
-            )
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS ix_rating_change_contest_id
-                ON rating_change (contest_id)
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS ix_rating_change_handle
-                ON rating_change (handle)
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS ix_rating_change_handle_time_rating
-                ON rating_change (handle, rating_update_time, new_rating)
-            """)
-
-            # Table for problems fetched from contest.standings endpoint for
-            # every contest. This is separate from table problem as it contains
-            # the same problem twice if it appeared in both Div 1 and Div 2 of
-            # some round.
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS problem2 (
-                    contest_id       INTEGER,
-                    problemset_name  TEXT,
-                    [index]          TEXT,
-                    name             TEXT NOT NULL,
-                    type             TEXT,
-                    points           REAL,
-                    rating           INTEGER,
-                    tags             TEXT,
-                    PRIMARY KEY (contest_id, [index])
-                )
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS ix_problem2_contest_id
-                ON problem2 (contest_id)
-            """)
 
     async def cache_contests(self, contests: list[Any]) -> int:
         query = """

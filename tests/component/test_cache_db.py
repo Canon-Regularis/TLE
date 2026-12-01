@@ -41,20 +41,6 @@ class TestTableCreation:
         table_names = {row[0] for row in rows}
         assert set(TABLES).issubset(table_names)
 
-    async def test_a_failure_while_creating_the_tables_leaves_none(self, cache_db):
-        for table in TABLES:
-            await cache_db.database.execute(f'DROP TABLE {table}')
-
-        statements = await fails_cleanly_at_every_statement(
-            cache_db.database, cache_db.create_tables
-        )
-
-        assert statements == 8
-        rows = await cache_db.database.fetchall(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-        assert {row[0] for row in rows} == set(TABLES)
-
 
 class TestContestCache:
     async def test_cache_and_fetch(self, cache_db):

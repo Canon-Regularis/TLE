@@ -8,9 +8,10 @@ from typing import Any
 
 from discord.ext import commands
 
-from tle import constants
 from tle.kcpc.core.db import Database, ExecResult
+from tle.kcpc.core.migrations import open_database
 from tle.util import codeforces_api as cf
+from tle.util.db import user_migrations
 
 _DEFAULT_VC_RATING = 1500
 
@@ -141,260 +142,17 @@ class UserDbConn:
         return self.database.transaction()
 
     async def connect(self) -> None:
-        self._db = await Database.open(
+        """Open the database, bringing its schema up to date first (see
+        ``user_migrations``); an upgrade backs the file up next to itself.
+        """
+        self._db = await open_database(
             self.db_file,
+            user_migrations.MIGRATIONS,
             name='TLE user database',
             synchronous='NORMAL',
             foreign_keys=False,
             row_factory=namedtuple_factory,
         )
-        try:
-            await self.create_tables()
-        except BaseException:
-            await self._db.close()
-            raise
-
-    async def create_tables(self) -> None:
-        async with self.transaction():
-            await self._create_tables()
-
-    async def _create_tables(self) -> None:
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS user_handle (
-                user_id     TEXT,
-                guild_id    TEXT,
-                handle      TEXT,
-                active      INTEGER,
-                PRIMARY KEY (user_id, guild_id)
-            )
-        """)
-        await self.database.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS
-            ix_user_handle_guild_handle ON user_handle (guild_id, handle)
-        """)
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS cf_user_cache (
-                handle              TEXT PRIMARY KEY,
-                first_name          TEXT,
-                last_name           TEXT,
-                country             TEXT,
-                city                TEXT,
-                organization        TEXT,
-                contribution        INTEGER,
-                rating              INTEGER,
-                maxRating           INTEGER,
-                last_online_time    INTEGER,
-                registration_time   INTEGER,
-                friend_of_count     INTEGER,
-                title_photo         TEXT
-            )
-        """)
-        # TODO: Make duel tables guild-aware.
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS duelist(
-                "user_id"  INTEGER PRIMARY KEY NOT NULL,
-                "rating"   INTEGER NOT NULL
-            )
-        """)
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS duel(
-                "id"           INTEGER PRIMARY KEY AUTOINCREMENT,
-                "challenger"   INTEGER NOT NULL,
-                "challengee"   INTEGER NOT NULL,
-                "issue_time"   REAL NOT NULL,
-                "start_time"   REAL,
-                "finish_time"  REAL,
-                "problem_name" TEXT,
-                "contest_id"   INTEGER,
-                "p_index"      INTEGER,
-                "status"       INTEGER,
-                "winner"       INTEGER,
-                "type"         INTEGER
-            )
-        """)
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS "challenge" (
-                "id" INTEGER PRIMARY KEY AUTOINCREMENT,
-                "user_id" TEXT NOT NULL,
-                "issue_time" REAL NOT NULL,
-                "finish_time" REAL,
-                "problem_name" TEXT NOT NULL,
-                "contest_id" INTEGER NOT NULL,
-                "p_index" INTEGER NOT NULL,
-                "rating_delta" INTEGER NOT NULL,
-                "status" INTEGER NOT NULL
-            )
-        """)
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS "user_challenge" (
-                "user_id" TEXT,
-                "active_challenge_id" INTEGER,
-                "issue_time" REAL,
-                "score" INTEGER NOT NULL,
-                "num_completed" INTEGER NOT NULL,
-                "num_skipped" INTEGER NOT NULL,
-                PRIMARY KEY ("user_id")
-            )
-        """)
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS "reminder" (
-                guild_id TEXT PRIMARY KEY,
-                channel_id TEXT,
-                role_id TEXT,
-                before TEXT
-            )
-        """)
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS rankup (
-                guild_id TEXT PRIMARY KEY,
-                channel_id TEXT
-            )
-        """)
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS auto_role_update (
-                guild_id TEXT PRIMARY KEY
-            )
-        """)
-
-        # Rated VCs stuff:
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS "rated_vcs" (
-                "id" INTEGER PRIMARY KEY AUTOINCREMENT,
-                "contest_id" INTEGER NOT NULL,
-                "start_time" REAL,
-                "finish_time" REAL,
-                "status" INTEGER,
-                "guild_id" TEXT
-            )
-        """)
-
-        # TODO: Do we need to explicitly specify the fk constraint
-        #       or just depend on the middleware?
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS "rated_vc_users" (
-                "vc_id" INTEGER,
-                "user_id" TEXT NOT NULL,
-                "rating" INTEGER,
-
-                CONSTRAINT fk_vc
-                FOREIGN KEY (vc_id)
-                REFERENCES rated_vcs (id),
-
-                PRIMARY KEY (vc_id, user_id)
-            )
-        """)
-
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS rated_vc_settings (
-                guild_id TEXT PRIMARY KEY,
-                channel_id TEXT
-            )
-        """)
-
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS starboard_config_v1 (
-                guild_id TEXT,
-                emoji TEXT,
-                channel_id TEXT,
-                PRIMARY KEY (guild_id, emoji)
-            )
-        """)
-
-        # 1b) emoji holds threshold + color
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS starboard_emoji_v1 (
-                guild_id TEXT,
-                emoji TEXT,
-                threshold INTEGER,
-                color INTEGER,
-                PRIMARY KEY (guild_id, emoji)
-            )
-        """)
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS starboard_message_v1 (
-                original_msg_id TEXT,
-                starboard_msg_id TEXT,
-                guild_id TEXT,
-                emoji TEXT,
-                PRIMARY KEY (original_msg_id, emoji)
-            )
-         """)
-        # The channel of each repost, so that it can be deleted with its
-        # original; reposts made before it was recorded have none.
-        if 'starboard_channel_id' not in {
-            row[1]
-            for row in await self.database.fetchall(
-                'PRAGMA table_info(starboard_message_v1)'
-            )
-        }:
-            await self.database.execute(
-                'ALTER TABLE starboard_message_v1 ADD COLUMN starboard_channel_id TEXT'
-            )
-        # Whether deleting a message deletes its reposts; no row means it does.
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS starboard_settings_v1 (
-                guild_id TEXT PRIMARY KEY,
-                follow_deletes INTEGER NOT NULL
-            )
-        """)
-
-        # Command access settings: one JSON document per server.
-        await self.database.execute("""
-            CREATE TABLE IF NOT EXISTS access_settings (
-                guild_id TEXT PRIMARY KEY,
-                settings TEXT NOT NULL
-            )
-        """)
-
-        # === one-time migration from old tables ===
-        old_exists = bool(
-            await self.database.fetchone(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='starboard'"
-            )
-        )
-
-        row = await self.database.fetchone(
-            'SELECT COUNT(*) AS cnt FROM starboard_config_v1'
-        )
-        migrated = row.cnt > 0
-
-        if old_exists and not migrated:
-            for guild_id, channel_id in await self.database.fetchall(
-                'SELECT guild_id, channel_id FROM starboard'
-            ):
-                await self.database.execute(
-                    """
-                    INSERT OR IGNORE INTO starboard_config_v1 (
-                        guild_id, emoji, channel_id
-                    ) VALUES (?, ?, ?)
-                    """,
-                    (guild_id, constants._DEFAULT_STAR, channel_id),
-                )
-                await self.database.execute(
-                    """
-                    INSERT OR IGNORE INTO starboard_emoji_v1 (
-                        guild_id, emoji, threshold, color
-                    ) VALUES (?, ?, ?, ?)
-                    """,
-                    (guild_id, constants._DEFAULT_STAR, 5, constants._DEFAULT_COLOR),
-                )
-
-            # lift old messages
-            for orig, star, guild_id in await self.database.fetchall("""
-                SELECT
-                    original_msg_id,
-                    starboard_msg_id,
-                    guild_id
-                FROM starboard_message
-                """):
-                await self.database.execute(
-                    """
-                    INSERT OR IGNORE INTO starboard_message_v1 (
-                        original_msg_id, starboard_msg_id, guild_id, emoji
-                    ) VALUES (?, ?, ?, ?)
-                    """,
-                    (orig, star, guild_id, constants._DEFAULT_STAR),
-                )
 
     async def new_challenge(
         self, user_id: int, issue_time: float, prob: Any, delta: int

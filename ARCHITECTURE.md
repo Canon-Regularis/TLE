@@ -131,8 +131,8 @@ and ranklists, and the timers of `;remind`. New rating changes send
 
 | File in `data/db` | Holds | Schema | Safe to delete |
 | --- | --- | --- | --- |
-| `user.db` | Codeforces handles, duels, gitgud, starboards, access settings | `create_tables` | no |
-| `cache.db` | Codeforces data | `create_tables` | yes, then refill it |
+| `user.db` | Codeforces handles, duels, gitgud, starboards, access settings | numbered migrations, with a backup before each upgrade | no |
+| `cache.db` | Codeforces data | numbered migrations | yes, then refill it |
 | `kcpc.db` | KCPC's settings, contests, workshops, AtCoder links, the record of posts | numbered migrations, with a backup before each upgrade | no |
 
 ### Background work
@@ -219,9 +219,12 @@ an adapter in `platforms`, and a source in `features/contests/sources.py`. Then 
 to `PLATFORMS`, `_PLATFORM_NAMES` and `_SYNC_INTERVALS`. Problems or results from a new
 site also need a migration, as the tables allow only `codeforces` and `atcoder`.
 
-**Migration of `kcpc.db`.** Add a module to `core/migrations`, with one `db.execute`
-for each statement, and list it in `ALL_MIGRATIONS`. Never edit a released one.
-Update `test_migrations.py`.
+**Migration of a database.** For `kcpc.db`, add a module to `core/migrations` and list
+it in `ALL_MIGRATIONS`; for `user.db` or `cache.db`, add a `Migration` to
+`tle/util/db/user_migrations.py` or `cache_migrations.py`. One `db.execute` for each
+statement. Never edit a released one. Update `test_migrations.py` or
+`test_db_migrations.py`. A database newer than the code stops the bot, naming the file
+and both versions.
 
 **Algorithm topic.** Add an `AlgoTopic` inside its level's group in `algo/catalog.py`.
 Not first or last: `test_algo_cog.py` pins the first two and the last.
