@@ -353,16 +353,16 @@ class ResultRepo:
 
         A contest stored before is left as it is. Returns how many were added.
         """
+        if not contests:
+            return 0
         at = to_epoch(now)
-        added = 0
-        async with self._db.transaction():
-            for contest in contests:
-                result = await self._db.execute(
-                    _INSERT_RESULT,
-                    _result_params(contest, ResultStatus.DONE, outcome=outcome, at=at),
-                )
-                added += result.rowcount
-        return added
+        return await self._db.executemany(
+            _INSERT_RESULT,
+            [
+                _result_params(contest, ResultStatus.DONE, outcome=outcome, at=at)
+                for contest in contests
+            ],
+        )
 
     async def start_codeforces(
         self,
@@ -458,38 +458,52 @@ class ResultRepo:
         else:
             raise ValueError('A contest still watched needs its next check')
         async with self._db.transaction():
-            for change in changes:
-                await self._db.execute(
+            # Each statement touches only its handle's entries, and a
+            # rebaseline reads this contest's baseline, which recording a
+            # change leaves as it is: so all the changes, then all the
+            # rebaselines, do what doing them handle by handle did.
+            if changes:
+                await self._db.executemany(
                     _RECORD_CHANGE,
-                    (
-                        change.rating,
-                        change.matches,
-                        at,
-                        record.platform,
-                        record.external_id,
-                        change.handle,
-                    ),
+                    [
+                        (
+                            change.rating,
+                            change.matches,
+                            at,
+                            record.platform,
+                            record.external_id,
+                            change.handle,
+                        )
+                        for change in changes
+                    ],
                 )
-                await self._db.execute(
+                await self._db.executemany(
                     _REBASELINE,
-                    (
-                        change.rating,
-                        change.matches,
-                        change.highest,
-                        at,
-                        record.platform,
-                        change.handle,
-                        record.external_id,
-                        record.platform,
-                        record.external_id,
-                        change.handle,
-                        record.platform,
-                        ResultStatus.WATCHING.value,
-                    ),
+                    [
+                        (
+                            change.rating,
+                            change.matches,
+                            change.highest,
+                            at,
+                            record.platform,
+                            change.handle,
+                            record.external_id,
+                            record.platform,
+                            record.external_id,
+                            change.handle,
+                            record.platform,
+                            ResultStatus.WATCHING.value,
+                        )
+                        for change in changes
+                    ],
                 )
-            for handle in dropped:
-                await self._db.execute(
-                    _DROP_ENTRY, (record.platform, record.external_id, handle)
+            if dropped:
+                await self._db.executemany(
+                    _DROP_ENTRY,
+                    [
+                        (record.platform, record.external_id, handle)
+                        for handle in dropped
+                    ],
                 )
             await self._db.execute(
                 _CHECKED,
@@ -543,10 +557,11 @@ class ResultRepo:
     async def _insert_entries(
         self, contest: ResultContest, entries: Sequence[ResultEntry]
     ) -> int:
-        added = 0
-        for entry in entries:
-            result = await self._db.execute(
-                _INSERT_ENTRY,
+        if not entries:
+            return 0
+        return await self._db.executemany(
+            _INSERT_ENTRY,
+            [
                 (
                     contest.platform,
                     contest.external_id,
@@ -559,10 +574,10 @@ class ResultRepo:
                     entry.old_highest,
                     to_epoch(entry.noted_at),
                     _epoch(entry.changed_at),
-                ),
-            )
-            added += result.rowcount
-        return added
+                )
+                for entry in entries
+            ],
+        )
 
     async def _existing(self, platform: str, external_id: str) -> ResultRecord:
         record = await self.get(platform, external_id)

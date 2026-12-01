@@ -319,6 +319,7 @@ def test_the_rules_are_checked_on_real_modules() -> None:
         f'{ALGO}.cog',
         'tle.kcpc.core.migrations.m0006_algo',
         'tle.kcpc.core.migrations.m0007_contest_results',
+        'tle.kcpc.core.migrations.m0008_contest_result_lookups',
         f'{NOTIFY}.cog',
         'tle.kcpc.services',
         'tle.kcpc.bootstrap',
