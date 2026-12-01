@@ -937,7 +937,8 @@ log file, `logs/tle.log` in the container.
 - `db/user.db`: TLE's server data, such as members' Codeforces handles (those
   linked with `/link codeforces` too), duels, reminder settings, starboards
   and each server's access settings (its bot channels, staff channel and
-  limits).
+  limits). Before each upgrade of its database the bot copies it to
+  `user.db.v<N>.bak`, next to it.
 - `db/kcpc.db`: each server's KCPC settings, the workshops and contests the
   bot has read (and the contests and times the bot owner has set), members'
   AtCoder links and the links waiting to be verified, the ratings last read for

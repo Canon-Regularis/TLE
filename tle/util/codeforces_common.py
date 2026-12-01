@@ -48,7 +48,14 @@ async def initialize(bot: Any, nodb: bool) -> None:
         await user_db.connect()
 
     cache_db = db.CacheDbConn(str(constants.CACHE_DB_FILE_PATH))
-    await cache_db.connect()
+    try:
+        await cache_db.connect()
+    except BaseException:
+        # Not yet the bot's, so its close() wouldn't reach it, and the
+        # connection's thread would keep the process alive.
+        if not nodb:
+            await user_db.close()
+        raise
     cf_cache = CacheSystem(cache_db)
     await cf_cache.run()
 

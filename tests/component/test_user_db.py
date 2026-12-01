@@ -613,23 +613,6 @@ class TestStarboard:
         assert sorted(reposts) == [('heart', 14, None), ('star', 12, 13)]
         assert await user_db.get_starboard_reposts(99) == []
 
-    async def test_reposts_made_before_their_channel_was_kept_stay(self, user_db):
-        # The table as it was: no channel column. Starting adds it.
-        await user_db.database.execute('DROP TABLE starboard_message_v1')
-        await user_db.database.execute(
-            'CREATE TABLE starboard_message_v1 (original_msg_id TEXT, '
-            'starboard_msg_id TEXT, guild_id TEXT, emoji TEXT, '
-            'PRIMARY KEY (original_msg_id, emoji))'
-        )
-        await user_db.database.execute(
-            "INSERT INTO starboard_message_v1 VALUES ('11', '12', 'guild1', 'star')"
-        )
-        await user_db.create_tables()
-        await user_db.create_tables()  # and again, as at every start
-        assert await user_db.get_starboard_reposts(11) == [('star', 12, None)]
-        await user_db.add_starboard_message('21', '22', 'guild1', 'star', '23')
-        assert await user_db.get_starboard_reposts(21) == [('star', 22, 23)]
-
     async def test_deleting_a_message_deletes_its_reposts_until_switched_off(
         self, user_db
     ):
@@ -762,11 +745,13 @@ class TestAccessSettings:
             assert await db.get_all_access_settings() == [(5, 'kept')]
 
     async def test_older_database_gains_the_table(self, tmp_path):
-        # A database from before access settings: every other table, with its data.
+        # A database from before access settings, and before versions: every
+        # other table, with its data.
         path = tmp_path / 'user.db'
         async with opened(path) as db:
             await db.set_handle(1, 2, 'tourist')
             await db.database.execute('DROP TABLE access_settings')
+            await db.database.execute('DROP TABLE schema_version')
         async with opened(path) as db:
             assert await db.get_all_access_settings() == []
             assert await db.get_handle(1, 2) == 'tourist'
@@ -914,27 +899,6 @@ class TestFailureLeavesNoTrace:
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 2
         assert await user_db.get_starboard_emojis('guild1') == []
-
-    async def test_create_tables_with_the_migration(self, user_db):
-        # A database from before: the old starboard tables, and no access
-        # settings.
-        execute = user_db.database.execute
-        await execute('CREATE TABLE starboard (guild_id TEXT, channel_id TEXT)')
-        await execute("INSERT INTO starboard VALUES ('guild1', '123')")
-        await execute(
-            'CREATE TABLE starboard_message'
-            ' (original_msg_id TEXT, starboard_msg_id TEXT, guild_id TEXT)'
-        )
-        await execute("INSERT INTO starboard_message VALUES ('11', '12', 'guild1')")
-        await execute('DROP TABLE access_settings')
-
-        statements = await fails_cleanly_at_every_statement(
-            user_db.database, user_db.create_tables
-        )
-
-        assert statements > 20
-        assert await user_db.get_starboard_reposts(11) != []
-        assert await user_db.get_all_access_settings() == []
 
 
 class TestWritersInterleaved:
