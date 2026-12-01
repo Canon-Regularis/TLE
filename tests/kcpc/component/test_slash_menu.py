@@ -183,6 +183,7 @@ REMOVED = frozenset(
         'meta git',
         'meta kill',
         'meta guilds',
+        'meta backup',
     }
 )
 # What /help and /access look like whatever else is switched off.

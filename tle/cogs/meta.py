@@ -16,6 +16,11 @@ from tle.util.codeforces_common import pretty_time_format
 GIT_FAILED_TEXT = "Couldn't read the bot's git history."
 GUILDS_SENT_TEXT = 'I sent you the list in a direct message.'
 NO_DM_TEXT = "I couldn't DM you."
+NO_BACKUPS_TEXT = (
+    'Backups are not running: the bot started with --nodb, or they failed to '
+    'start (see the log).'
+)
+NO_DATABASE_FILES_TEXT = 'There is no database file to back up.'
 # How long the reply that a direct message failed stays, in seconds.
 NO_DM_DELETE_AFTER = 20.0
 # How long each git command may take, in seconds.
@@ -144,6 +149,38 @@ class Meta(commands.Cog):
         """Show how long the bot has been running since it last started."""
         running = pretty_time_format(time.time() - self.start_time)
         await ctx.send(f'The bot has been running for {running}.')
+
+    @meta.command(brief='Back up the databases now')
+    async def backup(self, ctx: commands.Context) -> None:
+        """Copy user.db and kcpc.db now, and check each copy. The answer names
+        each copy and its size, or says why it failed. The bot also copies them
+        every day, into a `backups` folder next to each (`data/db/backups` by
+        default). It keeps the 7 newest copies of each, and the last copy of
+        each of the 7 latest days, so copies made now never push out a week of
+        daily ones.
+        """
+        # Here, not at the top: TLE's cogs import KCPC only inside functions.
+        from tle.kcpc.core.backups import describe_size
+
+        backups = getattr(self.bot, 'backups', None)
+        if backups is None:
+            await ctx.send(NO_BACKUPS_TEXT)
+            return
+        results = await backups.back_up_now()
+        lines = []
+        for result in results:
+            if result.copy is not None:
+                lines.append(
+                    f'{markdown.code(result.name)}: copied to '
+                    f'{markdown.code(result.copy.path.name)} '
+                    f'({describe_size(result.copy.size)})'
+                )
+            else:
+                lines.append(
+                    f'{markdown.code(result.name)}: not copied: '
+                    f'{markdown.code(str(result.error))}'
+                )
+        await ctx.send('\n'.join(lines) or NO_DATABASE_FILES_TEXT)
 
     @meta.command(brief="Send you a direct message listing the bot's servers")
     async def guilds(self, ctx: commands.Context) -> None:

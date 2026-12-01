@@ -108,13 +108,15 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'role': Rule(Who.EVERYONE, Where.BOT),
         'handle refer': Rule(Who.TRUSTED, Where.BOT_ONLY),
         'handle grandfather': Rule(Who.ADMIN, Where.STAFF),
-        # Meta. Stopping the bot and listing its servers concern every server.
+        # Meta. Stopping the bot, listing its servers and backing up the
+        # databases concern every server.
         'meta': Rule(Who.EVERYONE, Where.BOT),
         'meta kill': Rule(Who.OWNER, Where.ANYWHERE),
         'meta ping': Rule(Who.EVERYONE, Where.BOT),
         'meta git': Rule(Who.DEVELOPER, Where.STAFF),
         'meta uptime': Rule(Who.EVERYONE, Where.BOT),
         'meta guilds': Rule(Who.OWNER, Where.ANYWHERE),
+        'meta backup': Rule(Who.OWNER, Where.ANYWHERE),
         # Starboard
         'starboard': Rule(Who.ADMIN, Where.STAFF),
         'starboard add': Rule(Who.ADMIN, Where.STAFF),
