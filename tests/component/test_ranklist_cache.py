@@ -1,8 +1,8 @@
 """Tests for the ranklist cache (tle.util.cache.ranklist) and the ranklists it
-makes (tle.util.ranklist): one request for a contest's standings, Codeforces'
-official ranks once the rating changes are out, the finished contests it
-keeps, the monitor of running contests, and the standings of rated virtual
-contests.
+makes (tle.util.ranklist): one request for a contest's standings, predicted
+rating changes, Codeforces' official ranks once the rating changes are out,
+the finished contests it keeps, the monitor of running contests, and the
+standings of rated virtual contests.
 
 Codeforces' standings and rating changes are faked, and record each request.
 Its public standings leave rated contestants out, as the live ones do: they
@@ -33,6 +33,7 @@ from tle.util.codeforces_api import (
 )
 from tle.util.ranklist import Ranklist, virtual
 from tle.util.ranklist.ranklist import UNLISTED, HandleNotPresentError
+from tle.util.ranklist.rating_calculator import NEW_ACCOUNT_RATING
 
 MINUTE = 60
 HOUR = 60 * MINUTE
@@ -250,8 +251,8 @@ def codeforces(monkeypatch: pytest.MonkeyPatch) -> FakeCodeforces:
 
 @pytest.fixture(autouse=True)
 def ratings(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
-    """Codeforces' current ratings by handle, which predictions start from;
-    1500 for anyone left out.
+    """Codeforces' current ratings by handle, which predictions start from.
+    Codeforces leaves out new accounts.
     """
     found: dict[str, int] = {}
 
@@ -355,6 +356,81 @@ async def test_a_running_contest_s_predicted_ranklist_takes_one_request(
     assert not ranklist.official
     assert ranklist.delta_by_handle is not None
     assert set(ranklist.delta_by_handle) == {'tourist', 'jiangly'}
+
+
+# Predictions
+
+
+async def test_a_ranklist_predicts_what_a_rated_virtual_contest_would(
+    cache: RanklistCache, codeforces: FakeCodeforces, ratings: dict[str, int]
+) -> None:
+    # One field, two of them new accounts: Codeforces' rated list leaves them
+    # out, and their rating changes show an old rating of 0.
+    old_ratings = {
+        'veteran': 2000,
+        'newcomer': 0,
+        'regular': 1600,
+        'beginner': 0,
+        'expert': 1700,
+    }
+    rows = [
+        make_row(handle, 1000 - 100 * rank, rank=rank)
+        for rank, handle in enumerate(old_ratings, start=1)
+    ]
+    changes = [
+        make_change(handle, rank, old=old)
+        for rank, (handle, old) in enumerate(old_ratings.items(), start=1)
+    ]
+    codeforces.add(RUNNING, rows)
+    ratings.update({handle: old for handle, old in old_ratings.items() if old})
+
+    ranklist = await cache.generate_ranklist(RUNNING, predict_changes=True)
+
+    for row in rows:
+        handle = Ranklist.get_ranklist_lookup_key(row)
+        rating = old_ratings[handle] or NEW_ACCOUNT_RATING
+        expected = virtual.predict_delta(handle, row, rating, rows, changes)
+        assert ranklist.get_delta(handle) == expected, handle
+
+
+async def test_a_ranklist_with_nobody_listed_yet_predicts_no_change(
+    cache: RanklistCache, codeforces: FakeCodeforces
+) -> None:
+    # Just after the start, Codeforces lists nobody.
+    codeforces.add(RUNNING, [])
+
+    ranklist = await cache.generate_ranklist(RUNNING, predict_changes=True)
+
+    assert ranklist.standings == []
+    assert ranklist.delta_by_handle == {}
+    assert ranklist.deltas_status == 'Predicted'
+
+
+@pytest.mark.parametrize('rated_only', [False, True], ids=['all', '+official'])
+async def test_an_educational_round_with_nobody_it_rates_predicts_no_change(
+    cache: RanklistCache,
+    codeforces: FakeCodeforces,
+    ratings: dict[str, int],
+    rated_only: bool,
+) -> None:
+    # An Educational round rates only those below 2100.
+    codeforces.add(
+        EDUCATIONAL,
+        [make_row('strong', 3, 50, rank=1), make_row('div1star', 2, 20, rank=2)],
+    )
+    ratings.update(strong=2100, div1star=2400)
+
+    ranklist = await cache.generate_ranklist(
+        EDUCATIONAL, fetch_changes=True, rated_only=rated_only
+    )
+
+    assert ranklist.deltas_status == 'Predicted'
+    if rated_only:
+        assert ranklist.standings == []
+    else:
+        assert handles(ranklist) == ['strong', 'div1star']
+        assert ranklist.get_delta('strong') is None
+        assert ranklist.get_delta('div1star') is None
 
 
 # Official ranks

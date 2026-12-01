@@ -184,6 +184,9 @@ class Ranklist:
         self.official = True
 
     def predict(self, current_rating: dict[str, int]) -> None:
+        """Predict the rating changes of the rows whose handle has a rating in
+        ``current_rating``. With none, nobody gets a change.
+        """
         if not self.is_rated:
             raise ContestNotRatedError(self.contest)
         assert self.standing_by_id is not None
@@ -192,10 +195,11 @@ class Ranklist:
             for id_, row in self.standing_by_id.items()
             if id_ in current_rating
         ]
-        if standings:
-            self.delta_by_handle = CodeforcesRatingCalculator(
-                standings
-            ).calculate_rating_changes()
+        self.delta_by_handle = (
+            CodeforcesRatingCalculator(standings).calculate_rating_changes()
+            if standings
+            else {}
+        )
         self.deltas_status = 'Predicted'
 
     def get_delta(self, handle: str) -> int | None:

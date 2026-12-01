@@ -16,6 +16,7 @@ from tle.util import (
 )
 from tle.util.cache._common import CacheError, _is_blacklisted, getUsersEffectiveRating
 from tle.util.ranklist import Ranklist, virtual
+from tle.util.ranklist.rating_calculator import NEW_ACCOUNT_RATING
 
 if TYPE_CHECKING:
     from tle.util.cache.cache_system import CacheSystem
@@ -287,9 +288,10 @@ class RanklistCache:
             ranklist = Ranklist(contest, problems, standings, now, is_rated=False)
         else:
             current_rating = await getUsersEffectiveRating(activeOnly=False)
+            # Codeforces' rated list leaves out new accounts.
             current_rating = {
                 row.party.members[0].handle: current_rating.get(
-                    row.party.members[0].handle, 1500
+                    row.party.members[0].handle, NEW_ACCOUNT_RATING
                 )
                 for row in official
             }
