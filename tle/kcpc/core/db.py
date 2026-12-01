@@ -1,4 +1,7 @@
-"""The KCPC database: one shared aiosqlite connection with serialized access.
+"""A database: one shared aiosqlite connection with serialized access.
+
+KCPC's database uses it, and so do TLE's user and cache databases, each with
+options of its own (see ``Database.open``).
 
 Every statement goes through one ``asyncio.Lock``. A transaction belongs to the
 task that opened it, compared by task identity rather than a ContextVar, so a
@@ -13,9 +16,10 @@ connection mid-transaction for the next one.
 """
 
 import asyncio
+import functools
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Coroutine, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,8 +30,12 @@ import aiosqlite
 logger = logging.getLogger(__name__)
 
 Row = aiosqlite.Row
+# Makes a row of a cursor's result, as sqlite3's ``Connection.row_factory``.
+RowFactory = Callable[[sqlite3.Cursor, tuple[Any, ...]], Any]
 
 MEMORY_PATH = ':memory:'
+KCPC_NAME = 'KCPC database'
+SYNCHRONOUS_MODES = frozenset({'OFF', 'NORMAL', 'FULL', 'EXTRA'})
 
 
 @dataclass(frozen=True)
@@ -45,9 +53,12 @@ class ExecResult:
 class Database:
     """A serialized async SQLite connection. Create one with ``Database.open``."""
 
-    def __init__(self, conn: aiosqlite.Connection, path: str) -> None:
+    def __init__(
+        self, conn: aiosqlite.Connection, path: str, name: str = KCPC_NAME
+    ) -> None:
         self._conn = conn
         self._path = path
+        self._name = name  # in log lines
         self._lock = asyncio.Lock()
         self._owner: asyncio.Task[Any] | None = None
         # The latest commit or rollback. It can outlive its task if that task is
@@ -56,11 +67,25 @@ class Database:
         self._closed = False
 
     @classmethod
-    async def open(cls, path: str | Path) -> 'Database':
+    async def open(
+        cls,
+        path: str | Path,
+        *,
+        name: str = KCPC_NAME,
+        synchronous: str = 'FULL',
+        foreign_keys: bool = True,
+        row_factory: RowFactory | None = aiosqlite.Row,
+    ) -> 'Database':
         """Connect to ``path`` and configure the connection.
+
+        The defaults are KCPC's. ``name`` names the database in log lines;
+        ``synchronous`` is SQLite's setting of that name; rows are made by
+        ``row_factory``, or are tuples if it is None.
 
         This does not run migrations; see ``migrations.open_database``.
         """
+        if synchronous not in SYNCHRONOUS_MODES:
+            raise ValueError(f'Unknown synchronous mode {synchronous!r}')
         location = str(path)
         is_memory = location == MEMORY_PATH
         if not is_memory:
@@ -69,12 +94,19 @@ class Database:
         # implicitly. Transactions are begun explicitly by transaction().
         conn = await aiosqlite.connect(location, isolation_level=None)
         try:
-            conn.row_factory = aiosqlite.Row
-            await _configure(conn, is_memory=is_memory)
+            # aiosqlite types it as a class; sqlite3 takes any callable.
+            conn.row_factory = row_factory  # type: ignore[assignment]
+            await _configure(
+                conn,
+                name=name,
+                is_memory=is_memory,
+                synchronous=synchronous,
+                foreign_keys=foreign_keys,
+            )
         except BaseException:
             await conn.close()
             raise
-        return cls(conn, location)
+        return cls(conn, location, name)
 
     @property
     def path(self) -> str:
@@ -214,7 +246,7 @@ class Database:
         # Owners always finish their transactions, so this only happens if a
         # rollback failed or SQL such as BEGIN was run outside transaction().
         if self._conn.in_transaction:
-            logger.warning('Rolling back a KCPC database transaction left open')
+            logger.warning('Rolling back a %s transaction left open', self._name)
             await self._finish(self._rollback())
 
     async def _run(self, sql: str, params: Sequence[Any] = ()) -> ExecResult:
@@ -234,7 +266,9 @@ class Database:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             if not task.done():
-                task.add_done_callback(_log_abandoned_failure)
+                task.add_done_callback(
+                    functools.partial(_log_abandoned_failure, self._name)
+                )
             raise
 
     async def _commit(self) -> None:
@@ -255,23 +289,30 @@ class Database:
         try:
             await self._conn.rollback()
         except Exception:
-            logger.exception('Rolling back a KCPC database transaction failed')
+            logger.exception('Rolling back a %s transaction failed', self._name)
 
 
-async def _configure(conn: aiosqlite.Connection, *, is_memory: bool) -> None:
+async def _configure(
+    conn: aiosqlite.Connection,
+    *,
+    name: str,
+    is_memory: bool,
+    synchronous: str,
+    foreign_keys: bool,
+) -> None:
     """Set the connection's pragmas, outside any transaction."""
     # First, so that switching to WAL waits for other connections, not fails.
     await _pragma(conn, 'busy_timeout = 5000')
     if not is_memory:
         mode = await _pragma(conn, 'journal_mode = WAL')
         if str(mode).lower() != 'wal':
-            logger.warning('Could not enable WAL for the KCPC database (mode %s)', mode)
-    # FULL, not NORMAL: in WAL mode NORMAL syncs the log only at checkpoints, so
-    # a commit can be undone by a power loss or an OS crash. A delivery's claim
-    # must be on disk before its post is sent, or an unclean reboot could post
-    # it again. FULL costs one sync of the log per commit.
-    await _pragma(conn, 'synchronous = FULL')
-    await _pragma(conn, 'foreign_keys = ON')
+            logger.warning('Could not enable WAL for the %s (mode %s)', name, mode)
+    # KCPC's is FULL, not NORMAL: in WAL mode NORMAL syncs the log only at
+    # checkpoints, so a commit can be undone by a power loss or an OS crash. A
+    # delivery's claim must be on disk before its post is sent, or an unclean
+    # reboot could post it again. FULL costs one sync of the log per commit.
+    await _pragma(conn, f'synchronous = {synchronous}')
+    await _pragma(conn, f'foreign_keys = {"ON" if foreign_keys else "OFF"}')
 
 
 async def _pragma(conn: aiosqlite.Connection, pragma: str) -> Any:
@@ -281,10 +322,9 @@ async def _pragma(conn: aiosqlite.Connection, pragma: str) -> Any:
     return None if row is None else row[0]
 
 
-def _log_abandoned_failure(task: asyncio.Future[None]) -> None:
+def _log_abandoned_failure(name: str, task: asyncio.Future[None]) -> None:
     """Report a commit that failed after the task waiting for it was cancelled."""
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.error(
-            'A KCPC database commit failed after its task was cancelled',
-            exc_info=error,
+            'A %s commit failed after its task was cancelled', name, exc_info=error
         )

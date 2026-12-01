@@ -486,6 +486,57 @@ async def test_memory_database_configuration(database: Database) -> None:
     assert await database.fetchval('PRAGMA foreign_keys') == 1
 
 
+# Options, for TLE's own databases
+
+
+async def test_a_database_can_have_tle_s_settings(tmp_path: Path) -> None:
+    db = await Database.open(
+        tmp_path / 'user.db', synchronous='NORMAL', foreign_keys=False
+    )
+    try:
+        assert await db.fetchval('PRAGMA journal_mode') == 'wal'
+        assert await db.fetchval('PRAGMA synchronous') == 1  # NORMAL
+        assert await db.fetchval('PRAGMA foreign_keys') == 0
+        assert await db.fetchval('PRAGMA busy_timeout') == 5000
+    finally:
+        await db.close()
+
+
+async def test_rows_come_from_the_row_factory_given() -> None:
+    def pair(cursor: sqlite3.Cursor, row: tuple[object, ...]) -> tuple[str, object]:
+        return cursor.description[0][0], row[0]
+
+    tuples = await Database.open(':memory:', row_factory=None)
+    pairs = await Database.open(':memory:', row_factory=pair)
+    try:
+        assert await tuples.fetchone('SELECT 1 AS one') == (1,)
+        assert await tuples.fetchall('SELECT 1 AS one') == [(1,)]
+        assert await pairs.fetchone('SELECT 1 AS one') == ('one', 1)
+        assert await pairs.fetchall('SELECT 1 AS one') == [('one', 1)]
+    finally:
+        await tuples.close()
+        await pairs.close()
+
+
+async def test_log_lines_name_the_database(caplog: pytest.LogCaptureFixture) -> None:
+    db = await Database.open(':memory:', name='TLE user database')
+    try:
+        await db.fetchall('BEGIN')  # SQL that bypasses transaction()
+        await db.fetchval('SELECT 1')
+    finally:
+        await db.close()
+    assert db_warnings(caplog) == [
+        'Rolling back a TLE user database transaction left open'
+    ]
+
+
+async def test_an_unknown_synchronous_mode_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / 'user.db'
+    with pytest.raises(ValueError, match='synchronous'):
+        await Database.open(path, synchronous='NORMAL; DROP TABLE item')
+    assert not path.exists()  # refused before connecting
+
+
 async def test_backup_to_produces_a_readable_copy(
     file_database: Database, database: Database, tmp_path: Path
 ) -> None:
