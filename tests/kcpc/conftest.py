@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -27,8 +28,8 @@ async def opened_databases(
     opened: list[Database] = []
     open_connection = Database.open
 
-    async def open_and_remember(path: str | Path) -> Database:
-        db = await open_connection(path)
+    async def open_and_remember(path: str | Path, **options: Any) -> Database:
+        db = await open_connection(path, **options)
         opened.append(db)
         return db
 

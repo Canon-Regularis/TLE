@@ -1,21 +1,59 @@
 """Component tests for tle.util.db.cache_db_conn — async in-memory aiosqlite."""
 
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
 
 import pytest
 
+from tests.dbfaults import (
+    assert_no_open_transaction,
+    fails_cleanly_at_every_statement,
+)
 from tle.util.codeforces_api import Problem, RatingChange
+from tle.util.db.cache_db_conn import CacheDbConn
+
+TABLES = ('contest', 'problem', 'rating_change', 'problem2')
+
+
+@asynccontextmanager
+async def opened(path: Path) -> AsyncIterator[CacheDbConn]:
+    db = CacheDbConn(str(path))
+    await db.connect()
+    try:
+        yield db
+    finally:
+        await db.close()
+
+
+def committed_rows(path: Path, query: str) -> list[tuple]:
+    """What another connection reads: only what is committed."""
+    with closing(sqlite3.connect(path)) as other:
+        return other.execute(query).fetchall()
 
 
 class TestTableCreation:
     async def test_tables_exist(self, cache_db):
-        cursor = await cache_db.conn.execute(
+        rows = await cache_db.database.fetchall(
             "SELECT name FROM sqlite_master WHERE type='table'"
         )
-        rows = await cursor.fetchall()
         table_names = {row[0] for row in rows}
-        expected = {'contest', 'problem', 'rating_change', 'problem2'}
-        assert expected.issubset(table_names)
+        assert set(TABLES).issubset(table_names)
+
+    async def test_a_failure_while_creating_the_tables_leaves_none(self, cache_db):
+        for table in TABLES:
+            await cache_db.database.execute(f'DROP TABLE {table}')
+
+        statements = await fails_cleanly_at_every_statement(
+            cache_db.database, cache_db.create_tables
+        )
+
+        assert statements == 8
+        rows = await cache_db.database.fetchall(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+        assert {row[0] for row in rows} == set(TABLES)
 
 
 class TestContestCache:
@@ -79,6 +117,19 @@ class TestProblemCache:
         await cache_db.cache_problems([prob])
         fetched = await cache_db.fetch_problems()
         assert fetched[0].tags == []
+
+    async def test_a_problem_cached_again_is_updated(self, cache_db):
+        await cache_db.cache_problems([self._make_problem(rating=1500)])
+        await cache_db.cache_problems(
+            [self._make_problem(contestId=2, index='B', rating=1700, tags=[])]
+        )
+        (fetched,) = await cache_db.fetch_problems()
+        assert (fetched.contestId, fetched.index, fetched.rating, fetched.tags) == (
+            2,
+            'B',
+            1700,
+            [],
+        )
 
 
 class TestRatingChanges:
@@ -150,6 +201,75 @@ class TestRatingChanges:
         assert await cache_db.has_rating_changes_saved(1) is False
         assert await cache_db.has_rating_changes_saved(2) is True
 
+    async def test_a_change_saved_again_is_updated(self, cache_db):
+        await cache_db.save_rating_changes([self._make_change(newRating=3050)])
+        await cache_db.save_rating_changes(
+            [self._make_change(rank=2, ratingUpdateTimeSeconds=2000, newRating=3010)]
+        )
+        (fetched,) = await cache_db.get_rating_changes_for_handle('tourist')
+        assert (fetched.rank, fetched.ratingUpdateTimeSeconds, fetched.newRating) == (
+            2,
+            2000,
+            3010,
+        )
+
+    async def test_a_batch_that_fails_stores_none_of_it(self, cache_db):
+        changes = [self._make_change(handle='alice'), self._make_change(handle=None)]
+        with pytest.raises(sqlite3.IntegrityError):
+            await cache_db.save_rating_changes(changes)
+        assert await cache_db.has_rating_changes_saved(1) is False
+        assert_no_open_transaction(cache_db.database)
+
+    async def test_replacing_changes_replaces_only_those_contests(self, cache_db):
+        await cache_db.save_rating_changes(
+            [
+                self._make_change(contestId=1, handle='alice', newRating=1600),
+                self._make_change(contestId=1, handle='carol', newRating=1450),
+                self._make_change(contestId=2, handle='bob', newRating=1400),
+            ]
+        )
+
+        rc = await cache_db.replace_rating_changes(
+            [1, 3],
+            [
+                self._make_change(contestId=1, handle='alice', newRating=1650),
+                self._make_change(contestId=3, handle='dave', newRating=1350),
+            ],
+        )
+
+        assert rc == 2
+        rows = await cache_db.database.fetchall(
+            'SELECT contest_id, handle, new_rating FROM rating_change'
+            ' ORDER BY contest_id, handle'
+        )
+        # carol, whom Codeforces no longer gives, is gone; contest 2 is kept.
+        assert rows == [(1, 'alice', 1650), (2, 'bob', 1400), (3, 'dave', 1350)]
+
+    async def test_a_failure_while_replacing_changes_keeps_the_old(self, cache_db):
+        await cache_db.save_rating_changes(
+            [
+                self._make_change(contestId=1, handle='alice'),
+                self._make_change(contestId=2, handle='bob'),
+            ]
+        )
+
+        async def replace():
+            await cache_db.replace_rating_changes(
+                [1, 2],
+                [
+                    self._make_change(contestId=1, handle='alice', newRating=1),
+                    self._make_change(contestId=2, handle='bob', newRating=2),
+                ],
+            )
+
+        statements = await fails_cleanly_at_every_statement(cache_db.database, replace)
+
+        assert statements == 2  # the deletes, then the saves
+        rows = await cache_db.database.fetchall(
+            'SELECT handle, new_rating FROM rating_change ORDER BY handle'
+        )
+        assert rows == [('alice', 1), ('bob', 2)]
+
 
 class TestProblemset:
     def _make_problem(self, **kwargs):
@@ -201,15 +321,18 @@ class TestProblemset:
         assert fetched[0].contestId == 2
 
     @pytest.mark.parametrize('contest_id', [1, None], ids=['one contest', 'all'])
-    async def test_clear_is_committed(self, cache_db, contest_id):
-        # Left uncommitted, any later commit on the shared connection would
-        # commit it, or a rollback undo it.
-        await cache_db.cache_problemset([self._make_problem()])
-        await cache_db.clear_problemset(contest_id=contest_id)
-        await cache_db.conn.rollback()
-        assert await cache_db.fetch_problems2() == []
+    async def test_clear_is_committed(self, tmp_path, contest_id):
+        path = tmp_path / 'cache.db'
+        async with opened(path) as cache_db:
+            await cache_db.cache_problemset([self._make_problem()])
+            await cache_db.clear_problemset(contest_id=contest_id)
+            assert committed_rows(path, 'SELECT name FROM problem2') == []
 
-    async def test_replace(self, cache_db):
+    async def test_replace(self, tmp_path):
+        async with opened(tmp_path / 'cache.db') as cache_db:
+            await self.replace_and_check(cache_db, tmp_path / 'cache.db')
+
+    async def replace_and_check(self, cache_db, path):
         await cache_db.cache_problemset(
             [
                 self._make_problem(contestId=1, index='A', name='P1'),
@@ -224,9 +347,10 @@ class TestProblemset:
                 self._make_problem(contestId=1, index='C', name='P3'),
             ],
         )
-        # Committed: a rollback changes nothing.
-        await cache_db.conn.rollback()
         assert rc == 2
+        assert sorted(
+            committed_rows(path, 'SELECT [index] FROM problem2 WHERE contest_id = 1')
+        ) == [('A',), ('C',)]
         fetched = sorted(await cache_db.fetch_problemset(1), key=lambda p: p.index)
         assert [(p.index, p.name, p.rating) for p in fetched] == [
             ('A', 'P1', 1600),
@@ -246,9 +370,8 @@ class TestProblemset:
         assert len(await cache_db.fetch_problemset(2)) == 1
 
     async def test_replace_never_loses_problems_on_an_error(self, cache_db):
-        # A problem without a name breaks the replacement halfway; then
-        # another writer's commit on the shared connection commits whatever
-        # the replacement had done.
+        # A problem without a name breaks the replacement halfway, and
+        # nothing of it stays, even after another writer's commit.
         await cache_db.cache_problemset(
             [
                 self._make_problem(contestId=1, index='A', name='P1'),
@@ -267,7 +390,32 @@ class TestProblemset:
             [(1, 'Round #1', 1000, 7200, 'CF', 'FINISHED', None)]
         )
         names = {p.name for p in await cache_db.fetch_problemset(1)}
-        assert {'P1', 'P2'} <= names
+        assert names == {'P1', 'P2'}
+        assert_no_open_transaction(cache_db.database)
+
+    async def test_a_failure_at_any_step_of_a_replace_leaves_no_trace(self, cache_db):
+        await cache_db.cache_problemset(
+            [
+                self._make_problem(contestId=1, index='A', name='P1'),
+                self._make_problem(contestId=1, index='B', name='P2'),
+            ]
+        )
+
+        async def replace():
+            await cache_db.replace_problemset(
+                1, [self._make_problem(contestId=1, index='C', name='P3')]
+            )
+
+        statements = await fails_cleanly_at_every_statement(cache_db.database, replace)
+
+        assert statements == 2
+        assert [p.name for p in await cache_db.fetch_problemset(1)] == ['P3']
+
+    async def test_a_problem_cached_again_is_updated(self, cache_db):
+        await cache_db.cache_problemset([self._make_problem(name='Old', rating=800)])
+        await cache_db.cache_problemset([self._make_problem(name='New', rating=900)])
+        (fetched,) = await cache_db.fetch_problems2()
+        assert (fetched.name, fetched.rating) == ('New', 900)
 
     async def test_empty_check(self, cache_db):
         assert await cache_db.problemset_empty() is True

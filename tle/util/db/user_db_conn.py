@@ -1,13 +1,15 @@
 # mypy: disable-error-code="no-any-return"
+import sqlite3
 from collections import namedtuple
-from collections.abc import Callable, Sequence
+from collections.abc import Collection, Mapping
+from contextlib import AbstractAsyncContextManager
 from enum import IntEnum
 from typing import Any
 
-import aiosqlite
 from discord.ext import commands
 
 from tle import constants
+from tle.kcpc.core.db import Database, ExecResult
 from tle.util import codeforces_api as cf
 
 _DEFAULT_VC_RATING = 1500
@@ -60,7 +62,35 @@ class DummyUserDbConn:
 
 
 class UniqueConstraintFailed(UserDbError):
-    pass
+    """A handle that another member of the server has linked."""
+
+    def __init__(self, handle: str) -> None:
+        super().__init__(f'The handle {handle!r} is linked to another member.')
+        self.handle = handle
+
+
+class DuelistBusyError(UserDbError):
+    """A member already in a pending or ongoing duel."""
+
+    def __init__(self, user_id: int) -> None:
+        super().__init__(f'Member {user_id} is already in a duel.')
+        self.user_id = user_id
+
+
+class RatedVcBusyError(UserDbError):
+    """Members already in an ongoing rated virtual contest."""
+
+    def __init__(self, user_ids: list[str]) -> None:
+        super().__init__(f'Already in a rated virtual contest: {", ".join(user_ids)}')
+        self.user_ids = user_ids
+
+
+def _expect_one(result: ExecResult) -> None:
+    """A statement that the transaction's own check guarantees changes one row;
+    otherwise the transaction is rolled back.
+    """
+    if result.rowcount != 1:
+        raise RuntimeError(f'Expected to change 1 row, changed {result.rowcount}')
 
 
 def namedtuple_factory(cursor: Any, row: tuple[Any, ...]) -> Any:
@@ -84,46 +114,52 @@ def _guild_id_from_text(value: object) -> int | None:
     return guild_id if str(guild_id) == value else None
 
 
-# Allowlists for table/column names used in _insert_one/_insert_many
-_VALID_TABLES = frozenset(
-    {
-        'starboard_emoji_v1',
-        'starboard_config_v1',
-        'starboard_message_v1',
-    }
-)
-_VALID_COLUMNS = frozenset(
-    {
-        'guild_id',
-        'emoji',
-        'threshold',
-        'color',
-        'channel_id',
-        'original_msg_id',
-        'starboard_msg_id',
-    }
-)
-
-
 class UserDbConn:
+    """The bot's data about members and servers, in one SQLite file.
+
+    Each method is atomic: a change of several statements, with the check it
+    depends on, runs in one transaction. ``transaction()`` groups several
+    calls into one.
+    """
+
     def __init__(self, dbfile: str) -> None:
         self.db_file = dbfile
-        self._conn: aiosqlite.Connection | None = None
+        self._db: Database | None = None
 
     @property
-    def conn(self) -> aiosqlite.Connection:
-        assert self._conn is not None, 'Database not connected. Call connect() first.'
-        return self._conn
+    def database(self) -> Database:
+        assert self._db is not None, 'Database not connected. Call connect() first.'
+        return self._db
+
+    def transaction(self) -> AbstractAsyncContextManager[Database]:
+        """One transaction for the calls in the block: all of them or none.
+
+        Every other task waits meanwhile, so keep Discord and Codeforces out
+        of it, and never await a task that uses the database (see
+        ``Database.transaction``).
+        """
+        return self.database.transaction()
 
     async def connect(self) -> None:
-        self._conn = await aiosqlite.connect(self.db_file)
-        await self._conn.execute('PRAGMA journal_mode=WAL')
-        await self._conn.execute('PRAGMA synchronous=NORMAL')
-        self._conn.row_factory = namedtuple_factory
-        await self.create_tables()
+        self._db = await Database.open(
+            self.db_file,
+            name='TLE user database',
+            synchronous='NORMAL',
+            foreign_keys=False,
+            row_factory=namedtuple_factory,
+        )
+        try:
+            await self.create_tables()
+        except BaseException:
+            await self._db.close()
+            raise
 
     async def create_tables(self) -> None:
-        await self.conn.execute("""
+        async with self.transaction():
+            await self._create_tables()
+
+    async def _create_tables(self) -> None:
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS user_handle (
                 user_id     TEXT,
                 guild_id    TEXT,
@@ -132,11 +168,11 @@ class UserDbConn:
                 PRIMARY KEY (user_id, guild_id)
             )
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS
             ix_user_handle_guild_handle ON user_handle (guild_id, handle)
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS cf_user_cache (
                 handle              TEXT PRIMARY KEY,
                 first_name          TEXT,
@@ -154,13 +190,13 @@ class UserDbConn:
             )
         """)
         # TODO: Make duel tables guild-aware.
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS duelist(
                 "user_id"  INTEGER PRIMARY KEY NOT NULL,
                 "rating"   INTEGER NOT NULL
             )
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS duel(
                 "id"           INTEGER PRIMARY KEY AUTOINCREMENT,
                 "challenger"   INTEGER NOT NULL,
@@ -176,7 +212,7 @@ class UserDbConn:
                 "type"         INTEGER
             )
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS "challenge" (
                 "id" INTEGER PRIMARY KEY AUTOINCREMENT,
                 "user_id" TEXT NOT NULL,
@@ -189,7 +225,7 @@ class UserDbConn:
                 "status" INTEGER NOT NULL
             )
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS "user_challenge" (
                 "user_id" TEXT,
                 "active_challenge_id" INTEGER,
@@ -200,7 +236,7 @@ class UserDbConn:
                 PRIMARY KEY ("user_id")
             )
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS "reminder" (
                 guild_id TEXT PRIMARY KEY,
                 channel_id TEXT,
@@ -208,20 +244,20 @@ class UserDbConn:
                 before TEXT
             )
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS rankup (
                 guild_id TEXT PRIMARY KEY,
                 channel_id TEXT
             )
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS auto_role_update (
                 guild_id TEXT PRIMARY KEY
             )
         """)
 
         # Rated VCs stuff:
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS "rated_vcs" (
                 "id" INTEGER PRIMARY KEY AUTOINCREMENT,
                 "contest_id" INTEGER NOT NULL,
@@ -234,7 +270,7 @@ class UserDbConn:
 
         # TODO: Do we need to explicitly specify the fk constraint
         #       or just depend on the middleware?
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS "rated_vc_users" (
                 "vc_id" INTEGER,
                 "user_id" TEXT NOT NULL,
@@ -248,14 +284,14 @@ class UserDbConn:
             )
         """)
 
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS rated_vc_settings (
                 guild_id TEXT PRIMARY KEY,
                 channel_id TEXT
             )
         """)
 
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS starboard_config_v1 (
                 guild_id TEXT,
                 emoji TEXT,
@@ -265,7 +301,7 @@ class UserDbConn:
         """)
 
         # 1b) emoji holds threshold + color
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS starboard_emoji_v1 (
                 guild_id TEXT,
                 emoji TEXT,
@@ -274,7 +310,7 @@ class UserDbConn:
                 PRIMARY KEY (guild_id, emoji)
             )
         """)
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS starboard_message_v1 (
                 original_msg_id TEXT,
                 starboard_msg_id TEXT,
@@ -285,13 +321,17 @@ class UserDbConn:
          """)
         # The channel of each repost, so that it can be deleted with its
         # original; reposts made before it was recorded have none.
-        cursor = await self.conn.execute('PRAGMA table_info(starboard_message_v1)')
-        if 'starboard_channel_id' not in {row[1] for row in await cursor.fetchall()}:
-            await self.conn.execute(
+        if 'starboard_channel_id' not in {
+            row[1]
+            for row in await self.database.fetchall(
+                'PRAGMA table_info(starboard_message_v1)'
+            )
+        }:
+            await self.database.execute(
                 'ALTER TABLE starboard_message_v1 ADD COLUMN starboard_channel_id TEXT'
             )
         # Whether deleting a message deletes its reposts; no row means it does.
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS starboard_settings_v1 (
                 guild_id TEXT PRIMARY KEY,
                 follow_deletes INTEGER NOT NULL
@@ -299,7 +339,7 @@ class UserDbConn:
         """)
 
         # Command access settings: one JSON document per server.
-        await self.conn.execute("""
+        await self.database.execute("""
             CREATE TABLE IF NOT EXISTS access_settings (
                 guild_id TEXT PRIMARY KEY,
                 settings TEXT NOT NULL
@@ -307,23 +347,22 @@ class UserDbConn:
         """)
 
         # === one-time migration from old tables ===
-        cursor = await self.conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='starboard'"
+        old_exists = bool(
+            await self.database.fetchone(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='starboard'"
+            )
         )
-        old_exists = bool(await cursor.fetchone())
 
-        cursor = await self.conn.execute(
+        row = await self.database.fetchone(
             'SELECT COUNT(*) AS cnt FROM starboard_config_v1'
         )
-        row = await cursor.fetchone()
         migrated = row.cnt > 0
 
         if old_exists and not migrated:
-            cursor = await self.conn.execute(
+            for guild_id, channel_id in await self.database.fetchall(
                 'SELECT guild_id, channel_id FROM starboard'
-            )
-            for guild_id, channel_id in await cursor.fetchall():
-                await self.conn.execute(
+            ):
+                await self.database.execute(
                     """
                     INSERT OR IGNORE INTO starboard_config_v1 (
                         guild_id, emoji, channel_id
@@ -331,7 +370,7 @@ class UserDbConn:
                     """,
                     (guild_id, constants._DEFAULT_STAR, channel_id),
                 )
-                await self.conn.execute(
+                await self.database.execute(
                     """
                     INSERT OR IGNORE INTO starboard_emoji_v1 (
                         guild_id, emoji, threshold, color
@@ -341,15 +380,14 @@ class UserDbConn:
                 )
 
             # lift old messages
-            cursor = await self.conn.execute("""
+            for orig, star, guild_id in await self.database.fetchall("""
                 SELECT
                     original_msg_id,
                     starboard_msg_id,
                     guild_id
                 FROM starboard_message
-                """)
-            for orig, star, guild_id in await cursor.fetchall():
-                await self.conn.execute(
+                """):
+                await self.database.execute(
                     """
                     INSERT OR IGNORE INTO starboard_message_v1 (
                         original_msg_id, starboard_msg_id, guild_id, emoji
@@ -357,65 +395,6 @@ class UserDbConn:
                     """,
                     (orig, star, guild_id, constants._DEFAULT_STAR),
                 )
-            await self.conn.commit()
-
-    # Helper functions.
-
-    async def _insert_one(
-        self, table: str, columns: Sequence[str], values: tuple[Any, ...]
-    ) -> int:
-        if table not in _VALID_TABLES:
-            raise ValueError(f'Invalid table name: {table!r}')
-        for col in columns:
-            if col not in _VALID_COLUMNS:
-                raise ValueError(f'Invalid column name: {col!r}')
-        n = len(values)
-        query = """
-            INSERT OR REPLACE INTO {} ({}) VALUES ({})
-        """.format(table, ', '.join(columns), ', '.join(['?'] * n))
-        cursor = await self.conn.execute(query, values)
-        rc = cursor.rowcount
-        await self.conn.commit()
-        return rc
-
-    async def _insert_many(
-        self, table: str, columns: Sequence[str], values: list[tuple[Any, ...]]
-    ) -> int:
-        if table not in _VALID_TABLES:
-            raise ValueError(f'Invalid table name: {table!r}')
-        for col in columns:
-            if col not in _VALID_COLUMNS:
-                raise ValueError(f'Invalid column name: {col!r}')
-        n = len(columns)
-        query = """
-            INSERT OR REPLACE INTO {} ({}) VALUES ({})
-        """.format(table, ', '.join(columns), ', '.join(['?'] * n))
-        cursor = await self.conn.executemany(query, values)
-        rc = cursor.rowcount
-        await self.conn.commit()
-        return rc
-
-    async def _fetchone(
-        self,
-        query: str,
-        params: tuple[Any, ...] | None = None,
-        row_factory: Callable[..., Any] | None = None,
-    ) -> Any:
-        cursor = await self.conn.execute(query, params or ())
-        if row_factory:
-            cursor.row_factory = row_factory
-        return await cursor.fetchone()
-
-    async def _fetchall(
-        self,
-        query: str,
-        params: tuple[Any, ...] | None = None,
-        row_factory: Callable[..., Any] | None = None,
-    ) -> list[Any]:
-        cursor = await self.conn.execute(query, params or ())
-        if row_factory:
-            cursor.row_factory = row_factory
-        return await cursor.fetchall()
 
     async def new_challenge(
         self, user_id: int, issue_time: float, prob: Any, delta: int
@@ -439,22 +418,28 @@ class UserDbConn:
             UPDATE user_challenge SET active_challenge_id = ?, issue_time = ?
             WHERE user_id = ? AND active_challenge_id IS NULL
         """
-        cursor = await self.conn.execute(
-            query1, (user_id, issue_time, prob.name, prob.contestId, prob.index, delta)
-        )
-        last_id, rc = cursor.lastrowid, cursor.rowcount
-        if rc != 1:
-            await self.conn.rollback()
-            return 0
-        await self.conn.execute(query2, (user_id,))
-        cursor = await self.conn.execute(query3, (last_id, issue_time, user_id))
-        if cursor.rowcount != 1:
-            await self.conn.rollback()
-            return 0
-        await self.conn.commit()
-        return 1
+        async with self.transaction() as db:
+            active = await db.fetchone(
+                'SELECT active_challenge_id FROM user_challenge WHERE user_id = ?',
+                (user_id,),
+            )
+            if active is not None and active.active_challenge_id is not None:
+                return 0
+            result = await db.execute(
+                query1,
+                (user_id, issue_time, prob.name, prob.contestId, prob.index, delta),
+            )
+            await db.execute(query2, (user_id,))
+            _expect_one(
+                await db.execute(query3, (result.lastrowid, issue_time, user_id))
+            )
+            return 1
 
     async def check_challenge(self, user_id: int) -> Any:
+        async with self.transaction():  # both reads see the same data
+            return await self._check_challenge(user_id)
+
+    async def _check_challenge(self, user_id: int) -> Any:
         query1 = """
             SELECT
                 active_challenge_id,
@@ -462,8 +447,7 @@ class UserDbConn:
             FROM user_challenge
             WHERE user_id = ?
         """
-        cursor = await self.conn.execute(query1, (user_id,))
-        res = await cursor.fetchone()
+        res = await self.database.fetchone(query1, (user_id,))
         if res is None:
             return None
         c_id, issue_time = res
@@ -476,8 +460,7 @@ class UserDbConn:
             FROM challenge
             WHERE id = ?
         """
-        cursor = await self.conn.execute(query2, (c_id,))
-        res = await cursor.fetchone()
+        res = await self.database.fetchone(query2, (c_id,))
         if res is None:
             return None
         return c_id, issue_time, res[0], res[1], res[2], res[3]
@@ -489,24 +472,24 @@ class UserDbConn:
                 score
             FROM user_challenge
         """
-        cursor = await self.conn.execute(query)
-        return await cursor.fetchall()
+        return await self.database.fetchall(query)
 
     async def howgud(self, user_id: int) -> list[Any]:
         query = """
             SELECT rating_delta FROM challenge
             WHERE user_id = ? AND finish_time IS NOT NULL
         """
-        cursor = await self.conn.execute(query, (user_id,))
-        return await cursor.fetchall()
+        return await self.database.fetchall(query, (user_id,))
 
     async def get_noguds(self, user_id: int) -> set[str]:
         query = """
             SELECT problem_name FROM challenge
             WHERE user_id = ? AND status = ?
         """
-        cursor = await self.conn.execute(query, (user_id, Gitgud.NOGUD))
-        return {name for (name,) in await cursor.fetchall()}
+        return {
+            name
+            for (name,) in await self.database.fetchall(query, (user_id, Gitgud.NOGUD))
+        }
 
     async def gitlog(self, user_id: int) -> list[Any]:
         query = """
@@ -522,8 +505,7 @@ class UserDbConn:
             WHERE user_id = ? AND status != ?
             ORDER BY issue_time DESC
         """
-        cursor = await self.conn.execute(query, (user_id, Gitgud.FORCED_NOGUD))
-        return await cursor.fetchall()
+        return await self.database.fetchall(query, (user_id, Gitgud.FORCED_NOGUD))
 
     async def complete_challenge(
         self, user_id: int, challenge_id: int, finish_time: float, delta: int
@@ -538,18 +520,29 @@ class UserDbConn:
                 active_challenge_id = NULL, issue_time = NULL
             WHERE user_id = ? AND active_challenge_id = ?
         """
-        cursor = await self.conn.execute(
-            query1, (finish_time, Gitgud.GOTGUD, challenge_id, Gitgud.GITGUD)
+        async with self.transaction() as db:
+            if not await self._is_active_challenge(user_id, challenge_id):
+                return 0
+            _expect_one(
+                await db.execute(
+                    query1, (finish_time, Gitgud.GOTGUD, challenge_id, Gitgud.GITGUD)
+                )
+            )
+            _expect_one(await db.execute(query2, (delta, user_id, challenge_id)))
+            return 1
+
+    async def _is_active_challenge(self, user_id: int, challenge_id: int) -> bool:
+        """Whether ``challenge_id`` is the member's challenge, still open."""
+        query = """
+            SELECT 1 AS x
+            FROM user_challenge AS u JOIN challenge AS c
+                ON c.id = u.active_challenge_id
+            WHERE u.user_id = ? AND u.active_challenge_id = ? AND c.status = ?
+        """
+        row = await self.database.fetchone(
+            query, (user_id, challenge_id, Gitgud.GITGUD)
         )
-        if cursor.rowcount != 1:
-            await self.conn.rollback()
-            return 0
-        cursor = await self.conn.execute(query2, (delta, user_id, challenge_id))
-        if cursor.rowcount != 1:
-            await self.conn.rollback()
-            return 0
-        await self.conn.commit()
-        return 1
+        return row is not None
 
     async def skip_challenge(self, user_id: int, challenge_id: int, status: int) -> int:
         query1 = """
@@ -561,29 +554,37 @@ class UserDbConn:
             SET status = ?
             WHERE id = ? AND status = ?
         """
-        cursor = await self.conn.execute(query1, (user_id, challenge_id))
-        if cursor.rowcount != 1:
-            await self.conn.rollback()
-            return 0
-        cursor = await self.conn.execute(query2, (status, challenge_id, Gitgud.GITGUD))
-        if cursor.rowcount != 1:
-            await self.conn.rollback()
-            return 0
-        await self.conn.commit()
-        return 1
+        async with self.transaction() as db:
+            if not await self._is_active_challenge(user_id, challenge_id):
+                return 0
+            _expect_one(await db.execute(query1, (user_id, challenge_id)))
+            _expect_one(await db.execute(query2, (status, challenge_id, Gitgud.GITGUD)))
+            return 1
 
     async def cache_cf_user(self, user: Any) -> int:
         query = """
-            INSERT OR REPLACE INTO cf_user_cache
+            INSERT INTO cf_user_cache
             (
                 handle, first_name, last_name, country, city, organization,
-                contribution,rating, maxRating, last_online_time,
+                contribution, rating, maxRating, last_online_time,
                 registration_time, friend_of_count, title_photo)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (handle) DO UPDATE SET
+                first_name = excluded.first_name,
+                last_name = excluded.last_name,
+                country = excluded.country,
+                city = excluded.city,
+                organization = excluded.organization,
+                contribution = excluded.contribution,
+                rating = excluded.rating,
+                maxRating = excluded.maxRating,
+                last_online_time = excluded.last_online_time,
+                registration_time = excluded.registration_time,
+                friend_of_count = excluded.friend_of_count,
+                title_photo = excluded.title_photo
         """
-        cursor = await self.conn.execute(query, user)
-        await self.conn.commit()
-        return cursor.rowcount
+        result = await self.database.execute(query, user)
+        return result.rowcount
 
     async def fetch_cf_user(self, handle: str) -> Any:
         query = """
@@ -594,44 +595,43 @@ class UserDbConn:
             FROM cf_user_cache
             WHERE UPPER(handle) = UPPER(?)
         """
-        cursor = await self.conn.execute(query, (handle,))
-        user = await cursor.fetchone()
+        user = await self.database.fetchone(query, (handle,))
         return cf.fix_urls(cf.User._make(user)) if user else None
 
     async def set_handle(self, user_id: int, guild_id: int, handle: str) -> int:
-        query = """
-            SELECT user_id FROM user_handle
-            WHERE guild_id = ? AND handle = ?
-        """
-        cursor = await self.conn.execute(query, (guild_id, handle))
-        existing = await cursor.fetchone()
-        if existing and int(existing[0]) != user_id:
-            raise UniqueConstraintFailed
+        """Link ``handle`` to the member, in place of any handle they had.
 
-        query = """
-            INSERT OR REPLACE INTO user_handle (user_id, guild_id, handle, active)
-            VALUES (?, ?, ?, 1)
+        A handle that another member of the server has linked raises
+        ``UniqueConstraintFailed``, and changes nothing.
         """
-        cursor = await self.conn.execute(query, (user_id, guild_id, handle))
-        await self.conn.commit()
-        return cursor.rowcount
+        query = """
+            INSERT INTO user_handle (user_id, guild_id, handle, active)
+            VALUES (?, ?, ?, 1)
+            ON CONFLICT (user_id, guild_id)
+            DO UPDATE SET handle = excluded.handle, active = 1
+        """
+        try:
+            result = await self.database.execute(query, (user_id, guild_id, handle))
+        except sqlite3.IntegrityError as error:
+            # The other unique key: the server's handles.
+            if 'user_handle.guild_id, user_handle.handle' not in str(error):
+                raise
+            raise UniqueConstraintFailed(handle) from error
+        return result.rowcount
 
     async def set_inactive(self, guild_id_user_id_pairs: list[tuple[str, str]]) -> int:
         query = """
             UPDATE user_handle SET active = 0
             WHERE guild_id = ? AND user_id = ?
         """
-        cursor = await self.conn.executemany(query, guild_id_user_id_pairs)
-        await self.conn.commit()
-        return cursor.rowcount
+        return await self.database.executemany(query, guild_id_user_id_pairs)
 
     async def get_handle(self, user_id: int, guild_id: int) -> str | None:
         query = """
             SELECT handle FROM user_handle
             WHERE user_id = ? AND guild_id = ?
         """
-        cursor = await self.conn.execute(query, (user_id, guild_id))
-        res = await cursor.fetchone()
+        res = await self.database.fetchone(query, (user_id, guild_id))
         return res[0] if res else None
 
     async def get_user_id(self, handle: str, guild_id: int) -> int | None:
@@ -639,8 +639,7 @@ class UserDbConn:
             SELECT user_id FROM user_handle
             WHERE UPPER(handle) = UPPER(?) AND guild_id = ?
         """
-        cursor = await self.conn.execute(query, (handle, guild_id))
-        res = await cursor.fetchone()
+        res = await self.database.fetchone(query, (handle, guild_id))
         return int(res[0]) if res else None
 
     async def remove_handle(self, handle: str, guild_id: int) -> int:
@@ -648,9 +647,8 @@ class UserDbConn:
             DELETE FROM user_handle
             WHERE UPPER(handle) = UPPER(?) AND guild_id = ?
         """
-        cursor = await self.conn.execute(query, (handle, guild_id))
-        await self.conn.commit()
-        return cursor.rowcount
+        result = await self.database.execute(query, (handle, guild_id))
+        return result.rowcount
 
     async def get_handles_for_guild(self, guild_id: int) -> list[tuple[int, str]]:
         query = """
@@ -660,8 +658,7 @@ class UserDbConn:
             FROM user_handle
             WHERE guild_id = ? AND active = 1
         """
-        cursor = await self.conn.execute(query, (guild_id,))
-        res = await cursor.fetchall()
+        res = await self.database.fetchall(query, (guild_id,))
         return [(int(user_id), handle) for user_id, handle in res]
 
     async def get_cf_users_for_guild(self, guild_id: int) -> list[Any]:
@@ -676,8 +673,7 @@ class UserDbConn:
             ON u.handle = c.handle
             WHERE u.guild_id = ? AND u.active = 1
         """
-        cursor = await self.conn.execute(query, (guild_id,))
-        res = await cursor.fetchall()
+        res = await self.database.fetchall(query, (guild_id,))
         return [(int(t[0]), cf.User._make(t[1:])) for t in res]
 
     async def get_reminder_settings(self, guild_id: int) -> Any:
@@ -686,47 +682,52 @@ class UserDbConn:
             FROM reminder
             WHERE guild_id = ?
         """
-        cursor = await self.conn.execute(query, (guild_id,))
-        return await cursor.fetchone()
+        return await self.database.fetchone(query, (guild_id,))
 
     async def set_reminder_settings(
         self, guild_id: int, channel_id: int, role_id: int, before: str
     ) -> None:
         query = """
-            INSERT OR REPLACE INTO reminder (guild_id, channel_id, role_id, before)
+            INSERT INTO reminder (guild_id, channel_id, role_id, before)
             VALUES (?, ?, ?, ?)
+            ON CONFLICT (guild_id) DO UPDATE SET
+                channel_id = excluded.channel_id,
+                role_id = excluded.role_id,
+                before = excluded.before
         """
-        await self.conn.execute(query, (guild_id, channel_id, role_id, before))
-        await self.conn.commit()
+        await self.database.execute(query, (guild_id, channel_id, role_id, before))
 
     async def clear_reminder_settings(self, guild_id: int) -> None:
         query = """
             DELETE FROM reminder WHERE guild_id = ?
         """
-        await self.conn.execute(query, (guild_id,))
-        await self.conn.commit()
+        await self.database.execute(query, (guild_id,))
 
     async def get_starboard_entry(
         self, guild_id: str, emoji: str
     ) -> tuple[int, int, int] | None:
-        cursor = await self.conn.execute(
+        async with self.transaction():  # both reads see the same data
+            return await self._get_starboard_entry(guild_id, emoji)
+
+    async def _get_starboard_entry(
+        self, guild_id: str, emoji: str
+    ) -> tuple[int, int, int] | None:
+        cfg = await self.database.fetchone(
             """
             SELECT channel_id
             FROM starboard_config_v1 WHERE guild_id=? AND emoji=?
             """,
             (guild_id, emoji),
         )
-        cfg = await cursor.fetchone()
         if not cfg:
             return None
-        cursor = await self.conn.execute(
+        emo = await self.database.fetchone(
             """
             SELECT threshold, color
             FROM starboard_emoji_v1 WHERE guild_id=? AND emoji=?
             """,
             (guild_id, emoji),
         )
-        emo = await cursor.fetchone()
         if not emo:
             # A channel was set for an emoji that was never added, or was
             # deleted: nothing to repost with.
@@ -736,28 +737,34 @@ class UserDbConn:
     async def add_starboard_emoji(
         self, guild_id: str, emoji: str, threshold: int, color: int
     ) -> int:
-        return await self._insert_one(
-            'starboard_emoji_v1',
-            ('guild_id', 'emoji', 'threshold', 'color'),
-            (guild_id, emoji, threshold, color),
-        )
+        query = """
+            INSERT INTO starboard_emoji_v1 (guild_id, emoji, threshold, color)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (guild_id, emoji) DO UPDATE SET
+                threshold = excluded.threshold, color = excluded.color
+        """
+        result = await self.database.execute(query, (guild_id, emoji, threshold, color))
+        return result.rowcount
 
-    async def remove_starboard_emoji(self, guild_id: str, emoji: str) -> int:
-        cursor = await self.conn.execute(
-            """
-            DELETE FROM starboard_emoji_v1
-            WHERE guild_id = ? AND emoji = ?
-            """,
-            (guild_id, emoji),
-        )
-        rc = cursor.rowcount
-        await self.conn.commit()
-        return rc
+    async def delete_starboard_emoji(self, guild_id: str, emoji: str) -> bool:
+        """Delete the emoji and its channel, together; whether there was
+        either.
+        """
+        async with self.transaction() as db:
+            removed = await db.execute(
+                'DELETE FROM starboard_emoji_v1 WHERE guild_id = ? AND emoji = ?',
+                (guild_id, emoji),
+            )
+            cleared = await db.execute(
+                'DELETE FROM starboard_config_v1 WHERE guild_id = ? AND emoji = ?',
+                (guild_id, emoji),
+            )
+            return bool(removed.rowcount or cleared.rowcount)
 
     async def update_starboard_threshold(
         self, guild_id: str, emoji: str, threshold: int
     ) -> int:
-        cursor = await self.conn.execute(
+        result = await self.database.execute(
             """
             UPDATE starboard_emoji_v1
             SET threshold=?
@@ -765,14 +772,12 @@ class UserDbConn:
             """,
             (threshold, guild_id, emoji),
         )
-        rc = cursor.rowcount
-        await self.conn.commit()
-        return rc
+        return result.rowcount
 
     async def update_starboard_color(
         self, guild_id: str, emoji: str, color: int
     ) -> int:
-        cursor = await self.conn.execute(
+        result = await self.database.execute(
             """
             UPDATE starboard_emoji_v1
             SET color=?
@@ -780,30 +785,29 @@ class UserDbConn:
             """,
             (color, guild_id, emoji),
         )
-        rc = cursor.rowcount
-        await self.conn.commit()
-        return rc
+        return result.rowcount
 
     async def set_starboard_channel(
         self, guild_id: str, emoji: str, channel_id: str
     ) -> int:
-        return await self._insert_one(
-            'starboard_config_v1',
-            ('guild_id', 'emoji', 'channel_id'),
-            (guild_id, emoji, channel_id),
-        )
+        query = """
+            INSERT INTO starboard_config_v1 (guild_id, emoji, channel_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT (guild_id, emoji) DO UPDATE SET
+                channel_id = excluded.channel_id
+        """
+        result = await self.database.execute(query, (guild_id, emoji, channel_id))
+        return result.rowcount
 
     async def clear_starboard_channel(self, guild_id: str, emoji: str) -> int:
-        cursor = await self.conn.execute(
+        result = await self.database.execute(
             """
             DELETE FROM starboard_config_v1
             WHERE guild_id = ? AND emoji = ?
             """,
             (guild_id, emoji),
         )
-        rc = cursor.rowcount
-        await self.conn.commit()
-        return rc
+        return result.rowcount
 
     async def add_starboard_message(
         self,
@@ -813,7 +817,7 @@ class UserDbConn:
         emoji: str,
         starboard_channel_id: str | None = None,
     ) -> None:
-        await self.conn.execute(
+        await self.database.execute(
             """
             INSERT INTO
                 starboard_message_v1
@@ -823,7 +827,6 @@ class UserDbConn:
             """,
             (original_msg_id, starboard_msg_id, guild_id, emoji, starboard_channel_id),
         )
-        await self.conn.commit()
 
     async def get_starboard_reposts(
         self, original_msg_id: int
@@ -831,7 +834,7 @@ class UserDbConn:
         """The reposts of a message: (emoji, repost id, its channel's id, or
         None if it wasn't recorded).
         """
-        cursor = await self.conn.execute(
+        rows = await self.database.fetchall(
             """
             SELECT emoji, starboard_msg_id, starboard_channel_id
             FROM starboard_message_v1
@@ -841,12 +844,12 @@ class UserDbConn:
         )
         return [
             (emoji, int(repost), None if channel is None else int(channel))
-            for emoji, repost, channel in await cursor.fetchall()
+            for emoji, repost, channel in rows
         ]
 
     async def get_starboard_emojis(self, guild_id: int) -> list[str]:
         """The server's starboard emojis: those added, and those with a channel."""
-        cursor = await self.conn.execute(
+        rows = await self.database.fetchall(
             """
             SELECT emoji FROM starboard_emoji_v1 WHERE guild_id = ?
             UNION
@@ -855,33 +858,31 @@ class UserDbConn:
             """,
             (guild_id, guild_id),
         )
-        return [emoji for (emoji,) in await cursor.fetchall()]
+        return [emoji for (emoji,) in rows]
 
     async def get_starboard_original(
         self, starboard_msg_id: int
     ) -> tuple[int, str] | None:
         """The original message and emoji of a repost; None if it isn't one."""
-        cursor = await self.conn.execute(
+        row = await self.database.fetchone(
             """
             SELECT original_msg_id, emoji FROM starboard_message_v1
             WHERE starboard_msg_id = ?
             """,
             (starboard_msg_id,),
         )
-        row = await cursor.fetchone()
         return None if row is None else (int(row[0]), row[1])
 
     async def get_starboard_follow_deletes(self, guild_id: int) -> bool:
         """Whether deleting a message in the server deletes its reposts."""
-        cursor = await self.conn.execute(
+        row = await self.database.fetchone(
             'SELECT follow_deletes FROM starboard_settings_v1 WHERE guild_id = ?',
             (guild_id,),
         )
-        row = await cursor.fetchone()
         return True if row is None else bool(row[0])
 
     async def set_starboard_follow_deletes(self, guild_id: int, on: bool) -> None:
-        await self.conn.execute(
+        await self.database.execute(
             """
             INSERT INTO starboard_settings_v1 (guild_id, follow_deletes)
             VALUES (?, ?)
@@ -890,12 +891,11 @@ class UserDbConn:
             """,
             (guild_id, int(on)),
         )
-        await self.conn.commit()
 
     async def check_exists_starboard_message(
         self, original_msg_id: str, emoji: str
     ) -> bool:
-        cursor = await self.conn.execute(
+        row = await self.database.fetchone(
             """
             SELECT 1 AS x
             FROM starboard_message_v1
@@ -903,7 +903,6 @@ class UserDbConn:
             """,
             (original_msg_id, emoji),
         )
-        row = await cursor.fetchone()
         return bool(row)
 
     async def remove_starboard_message(
@@ -914,26 +913,25 @@ class UserDbConn:
         starboard_msg_id: str | None = None,
     ) -> int:
         if original_msg_id is not None and emoji is not None:
-            cursor = await self.conn.execute(
+            result = await self.database.execute(
                 """
                 DELETE FROM starboard_message_v1
                 WHERE original_msg_id = ? AND emoji = ?
                 """,
                 (original_msg_id, emoji),
             )
-            rc = cursor.rowcount
+            rc = result.rowcount
         elif starboard_msg_id is not None:
-            cursor = await self.conn.execute(
+            result = await self.database.execute(
                 """
                 DELETE FROM starboard_message_v1
                 WHERE starboard_msg_id = ?
                 """,
                 (starboard_msg_id,),
             )
-            rc = cursor.rowcount
+            rc = result.rowcount
         else:
             rc = 0
-        await self.conn.commit()
         return rc
 
     async def check_duel_challenge(self, userid: int) -> Any:
@@ -943,42 +941,37 @@ class UserDbConn:
                 (challengee = ? OR challenger = ?)
                 AND (status == ? OR status == ?)
         """
-        cursor = await self.conn.execute(
+        return await self.database.fetchone(
             query, (userid, userid, Duel.ONGOING, Duel.PENDING)
         )
-        return await cursor.fetchone()
 
     async def check_duel_accept(self, challengee: int) -> Any:
         query = """
             SELECT id, challenger, problem_name FROM duel
             WHERE challengee = ? AND status == ?
         """
-        cursor = await self.conn.execute(query, (challengee, Duel.PENDING))
-        return await cursor.fetchone()
+        return await self.database.fetchone(query, (challengee, Duel.PENDING))
 
     async def check_duel_decline(self, challengee: int) -> Any:
         query = """
             SELECT id, challenger FROM duel
             WHERE challengee = ? AND status == ?
         """
-        cursor = await self.conn.execute(query, (challengee, Duel.PENDING))
-        return await cursor.fetchone()
+        return await self.database.fetchone(query, (challengee, Duel.PENDING))
 
     async def check_duel_withdraw(self, challenger: int) -> Any:
         query = """
             SELECT id, challengee FROM duel
             WHERE challenger = ? AND status == ?
         """
-        cursor = await self.conn.execute(query, (challenger, Duel.PENDING))
-        return await cursor.fetchone()
+        return await self.database.fetchone(query, (challenger, Duel.PENDING))
 
     async def check_duel_draw(self, userid: int) -> Any:
         query = """
             SELECT id, challenger, challengee, start_time, type FROM duel
             WHERE (challenger = ? OR challengee = ?) AND status == ?
         """
-        cursor = await self.conn.execute(query, (userid, userid, Duel.ONGOING))
-        return await cursor.fetchone()
+        return await self.database.fetchone(query, (userid, userid, Duel.ONGOING))
 
     async def check_duel_complete(self, userid: int) -> Any:
         query = """
@@ -987,8 +980,7 @@ class UserDbConn:
                 contest_id, p_index, type FROM duel
             WHERE (challenger = ? OR challengee = ?) AND status == ?
         """
-        cursor = await self.conn.execute(query, (userid, userid, Duel.ONGOING))
-        return await cursor.fetchone()
+        return await self.database.fetchone(query, (userid, userid, Duel.ONGOING))
 
     async def create_duel(
         self,
@@ -997,69 +989,64 @@ class UserDbConn:
         issue_time: float,
         prob: Any,
         dtype: int,
-    ) -> int | None:
+    ) -> int:
+        """Store a pending duel; its id.
+
+        A member already in a pending or ongoing duel, the challenger first,
+        raises ``DuelistBusyError``, and nothing is stored.
+        """
         query = """
             INSERT INTO duel (
                 challenger, challengee, issue_time, problem_name, contest_id,
                 p_index, status, type
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """
-        cursor = await self.conn.execute(
-            query,
-            (
-                challenger,
-                challengee,
-                issue_time,
-                prob.name,
-                prob.contestId,
-                prob.index,
-                Duel.PENDING,
-                dtype,
-            ),
-        )
-        duelid = cursor.lastrowid
-        await self.conn.commit()
-        return duelid
+        async with self.transaction() as db:
+            for user_id in (challenger, challengee):
+                if await self.check_duel_challenge(user_id):
+                    raise DuelistBusyError(user_id)
+            result = await db.execute(
+                query,
+                (
+                    challenger,
+                    challengee,
+                    issue_time,
+                    prob.name,
+                    prob.contestId,
+                    prob.index,
+                    Duel.PENDING,
+                    dtype,
+                ),
+            )
+            assert result.lastrowid is not None
+            return result.lastrowid
 
     async def cancel_duel(self, duelid: int, status: int) -> int:
         query = """
             UPDATE duel SET status = ? WHERE id = ? AND status = ?
         """
-        cursor = await self.conn.execute(query, (status, duelid, Duel.PENDING))
-        rc = cursor.rowcount
-        if rc != 1:
-            await self.conn.rollback()
-            return 0
-        await self.conn.commit()
-        return rc
+        result = await self.database.execute(query, (status, duelid, Duel.PENDING))
+        return result.rowcount
 
     async def invalidate_duel(self, duelid: int) -> int:
         query = """
             UPDATE duel SET status = ?
             WHERE id = ? AND status = ?
         """
-        cursor = await self.conn.execute(query, (Duel.INVALID, duelid, Duel.ONGOING))
-        rc = cursor.rowcount
-        if rc != 1:
-            await self.conn.rollback()
-            return 0
-        await self.conn.commit()
-        return rc
+        result = await self.database.execute(
+            query, (Duel.INVALID, duelid, Duel.ONGOING)
+        )
+        return result.rowcount
 
     async def start_duel(self, duelid: int, start_time: float) -> int:
         query = """
             UPDATE duel SET start_time = ?, status = ?
             WHERE id = ? AND status = ?
         """
-        cursor = await self.conn.execute(
+        result = await self.database.execute(
             query, (start_time, Duel.ONGOING, duelid, Duel.PENDING)
         )
-        rc = cursor.rowcount
-        if rc != 1:
-            await self.conn.rollback()
-            return 0
-        await self.conn.commit()
-        return rc
+        return result.rowcount
 
     async def complete_duel(
         self,
@@ -1071,31 +1058,35 @@ class UserDbConn:
         delta: int = 0,
         dtype: int = DuelType.OFFICIAL,
     ) -> int:
+        """End an ongoing duel and, if official, change both ratings by
+        ``delta``, all in one transaction; 0 if the duel isn't ongoing.
+        """
         query = """
             UPDATE duel SET status = ?, finish_time = ?, winner = ?
             WHERE id = ? AND status = ?
         """
-        cursor = await self.conn.execute(
-            query, (Duel.COMPLETE, finish_time, winner, duelid, Duel.ONGOING)
-        )
-        if cursor.rowcount != 1:
-            await self.conn.rollback()
-            return 0
-
-        if dtype == DuelType.OFFICIAL:
-            await self.update_duel_rating(winner_id, +delta)
-            await self.update_duel_rating(loser_id, -delta)
-
-        await self.conn.commit()
-        return 1
+        async with self.transaction() as db:
+            result = await db.execute(
+                query, (Duel.COMPLETE, finish_time, winner, duelid, Duel.ONGOING)
+            )
+            if result.rowcount != 1:
+                return 0  # nothing was changed
+            if dtype == DuelType.OFFICIAL:
+                await self.update_duel_rating(winner_id, +delta)
+                await self.update_duel_rating(loser_id, -delta)
+            return 1
 
     async def update_duel_rating(self, userid: int, delta: int) -> int:
+        """A step of a transaction, such as ``complete_duel``'s: it never
+        commits, and outside a transaction it refuses.
+        """
+        if not self.database.in_transaction():
+            raise RuntimeError('update_duel_rating is a step of a transaction')
         query = """
             UPDATE duelist SET rating = rating + ? WHERE user_id = ?
         """
-        cursor = await self.conn.execute(query, (delta, userid))
-        await self.conn.commit()
-        return cursor.rowcount
+        result = await self.database.execute(query, (delta, userid))
+        return result.rowcount
 
     async def get_duel_wins(self, userid: int) -> list[Any]:
         query = """
@@ -1106,10 +1097,9 @@ class UserDbConn:
                 OR (challengee = ? AND winner == ?)
             ) AND status = ?
         """
-        cursor = await self.conn.execute(
+        return await self.database.fetchall(
             query, (userid, Winner.CHALLENGER, userid, Winner.CHALLENGEE, Duel.COMPLETE)
         )
-        return await cursor.fetchall()
 
     async def get_duels(self, userid: int) -> list[Any]:
         query = """
@@ -1120,8 +1110,7 @@ class UserDbConn:
             WHERE (challengee = ? OR challenger = ?) AND status == ?
             ORDER BY start_time DESC
         """
-        cursor = await self.conn.execute(query, (userid, userid, Duel.COMPLETE))
-        return await cursor.fetchall()
+        return await self.database.fetchall(query, (userid, userid, Duel.COMPLETE))
 
     async def get_duel_problem_names(self, userid: int) -> list[Any]:
         query = """
@@ -1131,10 +1120,9 @@ class UserDbConn:
                 (challengee = ? OR challenger = ?)
                 AND (status == ? OR status == ?)
         """
-        cursor = await self.conn.execute(
+        return await self.database.fetchall(
             query, (userid, userid, Duel.COMPLETE, Duel.INVALID)
         )
-        return await cursor.fetchall()
 
     async def get_pair_duels(self, userid1: int, userid2: int) -> list[Any]:
         query = """
@@ -1147,10 +1135,9 @@ class UserDbConn:
             ) AND status == ?
             ORDER BY start_time DESC
         """
-        cursor = await self.conn.execute(
+        return await self.database.fetchall(
             query, (userid1, userid2, userid2, userid1, Duel.COMPLETE)
         )
-        return await cursor.fetchall()
 
     async def get_recent_duels(self) -> list[Any]:
         query = """
@@ -1162,8 +1149,7 @@ class UserDbConn:
             ORDER BY start_time DESC
             LIMIT 7
         """
-        cursor = await self.conn.execute(query, (Duel.COMPLETE,))
-        return await cursor.fetchall()
+        return await self.database.fetchall(query, (Duel.COMPLETE,))
 
     async def get_ongoing_duels(self) -> list[Any]:
         query = """
@@ -1171,8 +1157,7 @@ class UserDbConn:
             FROM duel
             WHERE status == ? ORDER BY start_time DESC
         """
-        cursor = await self.conn.execute(query, (Duel.ONGOING,))
-        return await cursor.fetchall()
+        return await self.database.fetchall(query, (Duel.ONGOING,))
 
     async def get_num_duel_completed(self, userid: int) -> int:
         query = """
@@ -1180,8 +1165,7 @@ class UserDbConn:
             FROM duel
             WHERE (challengee = ? OR challenger = ?) AND status == ?
         """
-        cursor = await self.conn.execute(query, (userid, userid, Duel.COMPLETE))
-        return (await cursor.fetchone())[0]
+        return (await self.database.fetchone(query, (userid, userid, Duel.COMPLETE)))[0]
 
     async def get_num_duel_draws(self, userid: int) -> int:
         query = """
@@ -1189,8 +1173,7 @@ class UserDbConn:
             FROM duel
             WHERE (challengee = ? OR challenger = ?) AND winner == ?
         """
-        cursor = await self.conn.execute(query, (userid, userid, Winner.DRAW))
-        return (await cursor.fetchone())[0]
+        return (await self.database.fetchone(query, (userid, userid, Winner.DRAW)))[0]
 
     async def get_num_duel_losses(self, userid: int) -> int:
         query = """
@@ -1201,11 +1184,12 @@ class UserDbConn:
                 OR (challenger = ? AND winner == ?)
             ) AND status = ?
         """
-        cursor = await self.conn.execute(
-            query,
-            (userid, Winner.CHALLENGER, userid, Winner.CHALLENGEE, Duel.COMPLETE),
-        )
-        return (await cursor.fetchone())[0]
+        return (
+            await self.database.fetchone(
+                query,
+                (userid, Winner.CHALLENGER, userid, Winner.CHALLENGEE, Duel.COMPLETE),
+            )
+        )[0]
 
     async def get_num_duel_declined(self, userid: int) -> int:
         query = """
@@ -1213,8 +1197,7 @@ class UserDbConn:
             FROM duel
             WHERE challengee = ? AND status == ?
         """
-        cursor = await self.conn.execute(query, (userid, Duel.DECLINED))
-        return (await cursor.fetchone())[0]
+        return (await self.database.fetchone(query, (userid, Duel.DECLINED)))[0]
 
     async def get_num_duel_rdeclined(self, userid: int) -> int:
         query = """
@@ -1222,8 +1205,7 @@ class UserDbConn:
             FROM duel
             WHERE challenger = ? AND status == ?
         """
-        cursor = await self.conn.execute(query, (userid, Duel.DECLINED))
-        return (await cursor.fetchone())[0]
+        return (await self.database.fetchone(query, (userid, Duel.DECLINED)))[0]
 
     async def get_duel_rating(self, userid: int) -> int:
         query = """
@@ -1231,8 +1213,7 @@ class UserDbConn:
             FROM duelist
             WHERE user_id = ?
         """
-        cursor = await self.conn.execute(query, (userid,))
-        return (await cursor.fetchone())[0]
+        return (await self.database.fetchone(query, (userid,)))[0]
 
     async def is_duelist(self, userid: int) -> Any:
         query = """
@@ -1240,17 +1221,15 @@ class UserDbConn:
             FROM duelist
             WHERE user_id = ?
         """
-        cursor = await self.conn.execute(query, (userid,))
-        return await cursor.fetchone()
+        return await self.database.fetchone(query, (userid,))
 
     async def register_duelist(self, userid: int) -> int:
         query = """
             INSERT OR IGNORE INTO duelist (user_id, rating)
             VALUES (?, 1500)
         """
-        cursor = await self.conn.execute(query, (userid,))
-        await self.conn.commit()
-        return cursor.rowcount
+        result = await self.database.execute(query, (userid,))
+        return result.rowcount
 
     async def get_duelists(self) -> list[Any]:
         query = """
@@ -1258,8 +1237,7 @@ class UserDbConn:
             FROM duelist
             ORDER BY rating DESC
         """
-        cursor = await self.conn.execute(query)
-        return await cursor.fetchall()
+        return await self.database.fetchall(query)
 
     async def get_complete_official_duels(self) -> list[Any]:
         query = """
@@ -1269,51 +1247,42 @@ class UserDbConn:
                 status=? AND type=?
             ORDER BY finish_time ASC
         """
-        cursor = await self.conn.execute(query, (Duel.COMPLETE, DuelType.OFFICIAL))
-        return await cursor.fetchall()
+        return await self.database.fetchall(query, (Duel.COMPLETE, DuelType.OFFICIAL))
 
     async def get_rankup_channel(self, guild_id: int) -> int | None:
         query = 'SELECT channel_id FROM rankup WHERE guild_id = ?'
-        cursor = await self.conn.execute(query, (guild_id,))
-        channel_id = await cursor.fetchone()
+        channel_id = await self.database.fetchone(query, (guild_id,))
         return int(channel_id[0]) if channel_id else None
 
     async def set_rankup_channel(self, guild_id: int, channel_id: int) -> None:
-        query = 'INSERT OR REPLACE INTO rankup (guild_id, channel_id) VALUES (?, ?)'
-        await self.conn.execute(query, (guild_id, channel_id))
-        await self.conn.commit()
+        query = """
+            INSERT INTO rankup (guild_id, channel_id) VALUES (?, ?)
+            ON CONFLICT (guild_id) DO UPDATE SET channel_id = excluded.channel_id
+        """
+        await self.database.execute(query, (guild_id, channel_id))
 
     async def clear_rankup_channel(self, guild_id: int) -> int:
         query = 'DELETE FROM rankup WHERE guild_id = ?'
-        cursor = await self.conn.execute(query, (guild_id,))
-        await self.conn.commit()
-        return cursor.rowcount
+        result = await self.database.execute(query, (guild_id,))
+        return result.rowcount
 
     async def enable_auto_role_update(self, guild_id: int) -> int:
-        query = 'INSERT OR REPLACE INTO auto_role_update (guild_id) VALUES (?)'
-        cursor = await self.conn.execute(query, (guild_id,))
-        await self.conn.commit()
-        return cursor.rowcount
+        # The update keeps the row as it is, and counts it, as REPLACE did.
+        query = """
+            INSERT INTO auto_role_update (guild_id) VALUES (?)
+            ON CONFLICT (guild_id) DO UPDATE SET guild_id = excluded.guild_id
+        """
+        result = await self.database.execute(query, (guild_id,))
+        return result.rowcount
 
     async def disable_auto_role_update(self, guild_id: int) -> int:
         query = 'DELETE FROM auto_role_update WHERE guild_id = ?'
-        cursor = await self.conn.execute(query, (guild_id,))
-        await self.conn.commit()
-        return cursor.rowcount
+        result = await self.database.execute(query, (guild_id,))
+        return result.rowcount
 
     async def has_auto_role_update_enabled(self, guild_id: int) -> bool:
         query = 'SELECT 1 AS x FROM auto_role_update WHERE guild_id = ?'
-        cursor = await self.conn.execute(query, (guild_id,))
-        return await cursor.fetchone() is not None
-
-    async def reset_status(self, id: int) -> None:
-        inactive_query = """
-            UPDATE user_handle
-            SET active = 0
-            WHERE guild_id = ?
-        """
-        await self.conn.execute(inactive_query, (id,))
-        await self.conn.commit()
+        return await self.database.fetchone(query, (guild_id,)) is not None
 
     async def update_status(self, guild_id: str, active_ids: list[str]) -> int:
         placeholders = ', '.join(['?'] * len(active_ids))
@@ -1325,9 +1294,23 @@ class UserDbConn:
             WHERE user_id IN ({})
             AND guild_id = ?
         """.format(placeholders)
-        cursor = await self.conn.execute(active_query, (*active_ids, guild_id))
-        await self.conn.commit()
-        return cursor.rowcount
+        result = await self.database.execute(active_query, (*active_ids, guild_id))
+        return result.rowcount
+
+    async def mark_active_members(
+        self, guild_id: int, member_ids: Collection[int]
+    ) -> int:
+        """Mark the handles of the server's members ``member_ids`` active and
+        all others inactive, in one transaction; how many are active.
+        """
+        async with self.transaction() as db:
+            await db.execute(
+                'UPDATE user_handle SET active = 0 WHERE guild_id = ?', (guild_id,)
+            )
+            return await db.executemany(
+                'UPDATE user_handle SET active = 1 WHERE user_id = ? AND guild_id = ?',
+                [(member_id, guild_id) for member_id in member_ids],
+            )
 
     # Rated VC stuff
 
@@ -1337,58 +1320,119 @@ class UserDbConn:
         start_time: float,
         finish_time: float,
         guild_id: str,
-        user_ids: list[str],
-    ) -> int | None:
-        """Creates a rated vc and returns its id."""
+        user_ids: Collection[int | str],
+    ) -> int:
+        """Store an ongoing rated vc of the members ``user_ids``; its id.
+
+        Members already in an ongoing one raise ``RatedVcBusyError``, and
+        nothing is stored. ``user_ids`` must name each member once.
+        """
+        ids = [str(user_id) for user_id in user_ids]
+        if not ids:
+            raise ValueError('A rated vc needs members')
+        if len(set(ids)) != len(ids):
+            raise ValueError(f'A member is named twice: {ids}')
+        busy_query = f"""
+            SELECT DISTINCT u.user_id
+            FROM rated_vc_users AS u JOIN rated_vcs AS v ON v.id = u.vc_id
+            WHERE v.status = ? AND u.user_id IN ({', '.join('?' * len(ids))})
+        """
         query = """
             INSERT INTO rated_vcs (
                 contest_id, start_time, finish_time, status, guild_id
-            ) VALUES ( ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?)
         """
-        cursor = await self.conn.execute(
-            query, (contest_id, start_time, finish_time, RatedVC.ONGOING, guild_id)
-        )
-        vc_id = cursor.lastrowid
-        for user_id in user_ids:
-            query = 'INSERT INTO rated_vc_users (vc_id, user_id) VALUES (? , ?)'
-            await self.conn.execute(query, (vc_id, user_id))
-        await self.conn.commit()
-        return vc_id
+        async with self.transaction() as db:
+            busy = {
+                row.user_id
+                for row in await db.fetchall(busy_query, (RatedVC.ONGOING, *ids))
+            }
+            if busy:
+                raise RatedVcBusyError([user_id for user_id in ids if user_id in busy])
+            result = await db.execute(
+                query, (contest_id, start_time, finish_time, RatedVC.ONGOING, guild_id)
+            )
+            vc_id = result.lastrowid
+            assert vc_id is not None
+            await db.executemany(
+                'INSERT INTO rated_vc_users (vc_id, user_id) VALUES (?, ?)',
+                [(vc_id, user_id) for user_id in ids],
+            )
+            return vc_id
 
     async def get_rated_vc(self, vc_id: int) -> Any:
         query = 'SELECT * FROM rated_vcs WHERE id = ? '
-        return await self._fetchone(
-            query, params=(vc_id,), row_factory=namedtuple_factory
-        )
+        return await self.database.fetchone(query, (vc_id,))
 
     async def get_ongoing_rated_vc_ids(self) -> list[int]:
         query = 'SELECT id FROM rated_vcs WHERE status = ? '
-        vcs = await self._fetchall(
-            query, params=(RatedVC.ONGOING,), row_factory=namedtuple_factory
-        )
-        vc_ids = [vc.id for vc in vcs]
-        return vc_ids
+        vcs = await self.database.fetchall(query, (RatedVC.ONGOING,))
+        return [vc.id for vc in vcs]
 
     async def get_rated_vc_user_ids(self, vc_id: int) -> list[str]:
         query = 'SELECT user_id FROM rated_vc_users WHERE vc_id = ? '
-        users = await self._fetchall(
-            query, params=(vc_id,), row_factory=namedtuple_factory
-        )
-        user_ids = [user.user_id for user in users]
-        return user_ids
+        users = await self.database.fetchall(query, (vc_id,))
+        return [user.user_id for user in users]
 
     async def finish_rated_vc(self, vc_id: int) -> None:
         query = 'UPDATE rated_vcs SET status = ? WHERE id = ? '
-        await self.conn.execute(query, (RatedVC.FINISHED, vc_id))
-        await self.conn.commit()
+        await self.database.execute(query, (RatedVC.FINISHED, vc_id))
 
     async def update_vc_rating(self, vc_id: int, user_id: str, rating: int) -> None:
         query = """
-            INSERT OR REPLACE INTO rated_vc_users (vc_id, user_id, rating)
+            INSERT INTO rated_vc_users (vc_id, user_id, rating)
             VALUES (?, ?, ?)
+            ON CONFLICT (vc_id, user_id) DO UPDATE SET rating = excluded.rating
         """
-        await self.conn.execute(query, (vc_id, user_id, rating))
-        await self.conn.commit()
+        await self.database.execute(query, (vc_id, user_id, rating))
+
+    async def record_rated_vc_results(
+        self, vc_id: int, deltas: Mapping[str, int | None]
+    ) -> dict[str, tuple[int, int]]:
+        """Finish rated vc ``vc_id``, in one transaction: each member in
+        ``deltas`` gets their new rating, those whose delta is None, who didn't
+        take part, are removed from it, and it is marked finished.
+
+        The members are those it has now: one taken out since ``deltas`` was
+        reckoned stays out, and one already rated for it, by a finish tried
+        before, keeps their rating. A vc that isn't ongoing is left as it is.
+        Returns the (old, new) rating of each member rated now.
+        """
+        rate_query = """
+            UPDATE rated_vc_users SET rating = ?
+            WHERE vc_id = ? AND user_id = ? AND rating IS NULL
+        """
+        changes: dict[str, tuple[int, int]] = {}
+        async with self.transaction() as db:
+            vc = await db.fetchone(
+                'SELECT status FROM rated_vcs WHERE id = ?', (vc_id,)
+            )
+            if vc is None or vc.status != RatedVC.ONGOING:
+                return changes
+            rating_by_member = {
+                row.user_id: row.rating
+                for row in await db.fetchall(
+                    'SELECT user_id, rating FROM rated_vc_users WHERE vc_id = ?',
+                    (vc_id,),
+                )
+            }
+            for user_id, delta in deltas.items():
+                if user_id not in rating_by_member:
+                    continue  # taken out since
+                if rating_by_member[user_id] is not None:
+                    continue  # rated by a finish tried before
+                if delta is None:
+                    await db.execute(
+                        'DELETE FROM rated_vc_users WHERE vc_id = ? AND user_id = ?',
+                        (vc_id, user_id),
+                    )
+                    continue
+                old = await self.get_vc_rating(user_id)
+                assert old is not None
+                _expect_one(await db.execute(rate_query, (old + delta, vc_id, user_id)))
+                changes[user_id] = (old, old + delta)
+            await self.finish_rated_vc(vc_id)
+        return changes
 
     async def get_vc_rating(
         self, user_id: str, default_if_not_exist: bool = True
@@ -1400,9 +1444,7 @@ class UserDbConn:
             FROM rated_vc_users
             WHERE user_id = ? AND rating IS NOT NULL
         """
-        row = await self._fetchone(
-            query, params=(user_id,), row_factory=namedtuple_factory
-        )
+        row = await self.database.fetchone(query, (user_id,))
         rating = row.rating
         if rating is None:
             if default_if_not_exist:
@@ -1419,35 +1461,32 @@ class UserDbConn:
             FROM rated_vc_users
             WHERE user_id = ? AND rating IS NOT NULL
         """
-        ratings = await self._fetchall(
-            query, params=(user_id,), row_factory=namedtuple_factory
-        )
-        return ratings
+        return await self.database.fetchall(query, (user_id,))
 
     async def set_rated_vc_channel(self, guild_id: int, channel_id: int) -> None:
         query = """
-            INSERT OR REPLACE INTO rated_vc_settings (guild_id, channel_id)
-            VALUES (?, ?)
+            INSERT INTO rated_vc_settings (guild_id, channel_id) VALUES (?, ?)
+            ON CONFLICT (guild_id) DO UPDATE SET channel_id = excluded.channel_id
         """
-        await self.conn.execute(query, (guild_id, channel_id))
-        await self.conn.commit()
+        await self.database.execute(query, (guild_id, channel_id))
 
     async def get_rated_vc_channel(self, guild_id: int) -> int | None:
         query = 'SELECT channel_id FROM rated_vc_settings WHERE guild_id = ?'
-        cursor = await self.conn.execute(query, (guild_id,))
-        channel_id = await cursor.fetchone()
+        channel_id = await self.database.fetchone(query, (guild_id,))
         return int(channel_id[0]) if channel_id else None
 
-    async def remove_last_ratedvc_participation(self, user_id: str) -> int:
-        query = 'SELECT MAX(vc_id) AS vc_id FROM rated_vc_users WHERE user_id = ? '
-        row = await self._fetchone(
-            query, params=(user_id,), row_factory=namedtuple_factory
-        )
-        vc_id = row.vc_id
-        query = 'DELETE FROM rated_vc_users WHERE user_id = ? AND vc_id = ? '
-        cursor = await self.conn.execute(query, (user_id, vc_id))
-        await self.conn.commit()
-        return cursor.rowcount
+    async def leave_ongoing_rated_vc(self, user_id: str) -> int:
+        """Remove the member from the ongoing rated vc they are in; 0 if they
+        are in none.
+        """
+        query = """
+            DELETE FROM rated_vc_users
+            WHERE user_id = ? AND vc_id IN (
+                SELECT id FROM rated_vcs WHERE status = ?
+            )
+        """
+        result = await self.database.execute(query, (user_id, RatedVC.ONGOING))
+        return result.rowcount
 
     # Access settings
 
@@ -1458,9 +1497,8 @@ class UserDbConn:
         instead of being skipped, since skipping it could drop a server's limits.
         """
         query = 'SELECT guild_id, settings FROM access_settings'
-        cursor = await self.conn.execute(query)
         rows: list[tuple[int, str]] = []
-        for guild_id, settings in await cursor.fetchall():
+        for guild_id, settings in await self.database.fetchall(query):
             parsed = _guild_id_from_text(guild_id)
             if parsed is None or not isinstance(settings, str):
                 raise ValueError(
@@ -1477,12 +1515,11 @@ class UserDbConn:
         if not isinstance(settings, str):
             raise TypeError(f'settings must be a str, not {type(settings).__name__}')
         query = """
-            INSERT OR REPLACE INTO access_settings (guild_id, settings)
-            VALUES (?, ?)
+            INSERT INTO access_settings (guild_id, settings) VALUES (?, ?)
+            ON CONFLICT (guild_id) DO UPDATE SET settings = excluded.settings
         """
-        await self.conn.execute(query, (str(guild_id), settings))
-        await self.conn.commit()
+        await self.database.execute(query, (str(guild_id), settings))
 
     async def close(self) -> None:
-        if self.conn:
-            await self.conn.close()
+        if self._db is not None:
+            await self._db.close()

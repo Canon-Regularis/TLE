@@ -13,12 +13,14 @@ and codeforces_common first, so that the file also runs on its own.
 
 import asyncio
 import logging
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
 import tle.util.codeforces_common  # noqa: F401
+from tests.dbfaults import pause_at
 from tle.util import codeforces_api as cf
 from tle.util.codeforces_api import Contest, Problem, RatingChange
 from tle.util.events import (
@@ -623,6 +625,39 @@ class TestRatingChangesCacheFetchedAgain:
         assert await stored(cache_system, DIV2) == [('alice', 1650), ('dave', 1350)]
         assert cache.get_current_rating('dave') == 1350
         assert warned(caplog) == []
+
+    async def test_a_failure_while_replacing_keeps_the_old_changes(
+        self, cache_system, cache, codeforces, monkeypatch
+    ):
+        # The old changes are deleted first, in the same transaction.
+        failure = sqlite3.OperationalError('disk I/O error')
+        monkeypatch.setattr(
+            cache_system.conn, 'save_rating_changes', AsyncMock(side_effect=failure)
+        )
+
+        with pytest.raises(sqlite3.OperationalError):
+            await cache.fetch_contest(DIV2.id)
+
+        assert await stored(cache_system, DIV2) == [('alice', 1600), ('carol', 1450)]
+
+    async def test_a_reader_never_sees_a_contest_without_its_changes(
+        self, cache_system, cache, codeforces
+    ):
+        database = cache_system.conn.database
+        has_changes = cache_system.conn.has_rating_changes_saved
+
+        async with pause_at(database, 'DELETE FROM rating_change', after=True) as pause:
+            fetching = asyncio.create_task(cache.fetch_contest(DIV2.id))
+            await pause.reached.wait()
+            reading = asyncio.create_task(has_changes(DIV2.id))
+            await asyncio.sleep(0.02)
+            # The old changes are deleted, but not committed: the reader waits.
+            assert not reading.done()
+            pause.release.set()
+            await fetching
+
+        assert await reading is True
+        assert await stored(cache_system, DIV2) == [('alice', 1650), ('bob', 1380)]
 
     async def test_missing_contests_are_fetched_and_counted_by_their_changes(
         self, cache_system, codeforces

@@ -2585,20 +2585,21 @@ async def break_the_table(bot: AccessBot, user_db: Any, settings: GuildAccess) -
     as a hand-edited database might hold; then load them, as at start-up.
     """
     await user_db.set_access_settings(GUILD_ID, encode(settings))
-    await user_db.conn.execute(
+    await user_db.database.execute(
         "INSERT INTO access_settings (guild_id, settings) VALUES ('not-a-guild', '{}')"
     )
-    await user_db.conn.commit()
     await bot.access.load()
     assert bot.access.settings_unreadable(GUILD_ID)
 
 
 async def stored_rows(user_db: Any) -> list[tuple[str, str]]:
     """Every row of the access_settings table, as stored."""
-    cursor = await user_db.conn.execute(
-        'SELECT guild_id, settings FROM access_settings ORDER BY guild_id'
-    )
-    return [(row[0], row[1]) for row in await cursor.fetchall()]
+    return [
+        (row[0], row[1])
+        for row in await user_db.database.fetchall(
+            'SELECT guild_id, settings FROM access_settings ORDER BY guild_id'
+        )
+    ]
 
 
 @both_paths

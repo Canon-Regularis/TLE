@@ -9,6 +9,7 @@ import asyncio
 import datetime as dt
 import html
 import logging
+import sqlite3
 from types import ModuleType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -249,6 +250,45 @@ class TestLinkHandle:
         assert await user_db.fetch_cf_user(HANDLE) is None
         member.add_roles.assert_not_awaited()
         member.remove_roles.assert_not_awaited()
+
+    async def test_two_members_linking_one_handle_at_once(
+        self, user_db: UserDbConn, guild: MagicMock, member: MagicMock
+    ) -> None:
+        other = make_member(guild, member_id=OTHER_MEMBER_ID)
+
+        results = await asyncio.gather(
+            handle_linking.link_handle(user_db, guild, member, codeforces_user()),
+            handle_linking.link_handle(user_db, guild, other, codeforces_user()),
+            return_exceptions=True,
+        )
+
+        # One is linked; the other is told why not, and keeps their roles.
+        linked, refused = results
+        assert linked is None
+        assert isinstance(refused, HandleTakenError)
+        assert str(refused) == (
+            f'The handle `{HANDLE}` is already associated with another user.'
+        )
+        assert await handle_of(user_db) == HANDLE
+        assert await handle_of(user_db, OTHER_MEMBER_ID) is None
+        member.add_roles.assert_awaited_once()
+        other.add_roles.assert_not_awaited()
+
+    async def test_a_failure_while_caching_the_account_links_nothing(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        member: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        failure = sqlite3.OperationalError('disk I/O error')
+        monkeypatch.setattr(user_db, 'cache_cf_user', AsyncMock(side_effect=failure))
+
+        with pytest.raises(sqlite3.OperationalError):
+            await handle_linking.link_handle(user_db, guild, member, codeforces_user())
+
+        assert await handle_of(user_db) is None
+        member.add_roles.assert_not_awaited()
 
     async def test_an_unrated_user_loses_every_rank_role(
         self, user_db: UserDbConn, guild: MagicMock, roles: dict[str, MagicMock]

@@ -150,6 +150,7 @@ and ranklists, and the timers of `;remind`. New rating changes send
 | Decision | Reason | Consequence |
 | --- | --- | --- |
 | `aiosqlite` | Blocking database calls stopped the event loop | All database methods are async |
+| Every database is a `kcpc/core/db.py` `Database`: one lock, `transaction()` | Commands shared one connection, and one command's commit or rollback took in part of another's change (#18) | Each method of `user.db` and `cache.db` is atomic. A cog groups calls with `user_db.transaction()`, with no Discord or Codeforces call inside |
 | KCPC can fail alone | A club feature must not take TLE down | TLE's cogs import KCPC only inside functions |
 | One KCPC module reaches `user.db` | TLE attaches it to the bot, where import rules can't see it | `bot/codeforces_links.py` is the only bridge to Codeforces handles |
 | Posts go out at most once: claim, commit, send, confirm | Members must not get the same ping twice (#1) | A crash can lose a post. Every automatic post uses `services.publisher`, outside transactions |

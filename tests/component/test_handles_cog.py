@@ -26,6 +26,7 @@ import pytest
 from discord.ext import commands
 from discord.ext.commands.view import StringView
 
+from tests.dbfaults import fails_cleanly_at_every_statement
 from tle import constants
 from tle.util import codeforces_api as cf, codeforces_common as cf_common, oauth
 from tle.util.cache import ContestNotFound
@@ -454,6 +455,22 @@ async def test_updatestatus_says_how_many_members_it_marked(
     await type(cog)._updatestatus.callback(cog, ctx)
 
     assert replies(ctx) == ['Marked 1 member with a linked handle as active.']
+
+
+async def test_updatestatus_that_fails_leaves_every_handle_as_it_was(
+    cog: Any, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    # Readers never see every handle inactive, as they did between the reset
+    # and the updates.
+    await link(user_db)
+    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'someone_who_left')
+    ctx.guild.members = [ctx.author]
+
+    async def update() -> None:
+        await type(cog)._updatestatus.callback(cog, ctx)
+
+    assert await fails_cleanly_at_every_statement(user_db.database, update) == 2
+    assert await user_db.get_handles_for_guild(GUILD_ID) == [(MEMBER_ID, HANDLE)]
 
 
 # Members who join

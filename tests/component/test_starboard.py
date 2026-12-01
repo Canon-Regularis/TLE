@@ -152,11 +152,13 @@ async def refusal(cog: Starboard, name: str, ctx: MagicMock, *args: object) -> s
 
 async def stored(user_db: UserDbConn) -> dict[str, tuple[int, int]]:
     """The server's starboard emojis, each with its threshold and colour."""
-    cursor = await user_db.conn.execute(
-        'SELECT emoji, threshold, color FROM starboard_emoji_v1 WHERE guild_id = ?',
-        (GUILD_ID,),
-    )
-    return {row[0]: (row[1], row[2]) for row in await cursor.fetchall()}
+    return {
+        row[0]: (row[1], row[2])
+        for row in await user_db.database.fetchall(
+            'SELECT emoji, threshold, color FROM starboard_emoji_v1 WHERE guild_id = ?',
+            (GUILD_ID,),
+        )
+    }
 
 
 def fields(embed: discord.Embed) -> dict[str, str | None]:

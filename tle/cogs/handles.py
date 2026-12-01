@@ -331,12 +331,9 @@ class Handles(commands.Cog):
             /_updatestatus
             ;_updatestatus
         """
-        gid = ctx.guild.id
-        active_ids = [m.id for m in ctx.guild.members]
-        await self.bot.user_db.reset_status(gid)
-        rc = 0
-        for chunk in paginator.chunkify(active_ids, 100):
-            rc += await self.bot.user_db.update_status(gid, chunk)
+        rc = await self.bot.user_db.mark_active_members(
+            ctx.guild.id, [m.id for m in ctx.guild.members]
+        )
         members = 'member' if rc == 1 else 'members'
         await ctx.send(f'Marked {rc} {members} with a linked handle as active.')
 

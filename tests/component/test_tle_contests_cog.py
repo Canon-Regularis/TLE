@@ -11,6 +11,7 @@ one tick at a time, on the test's clock, with Codeforces' submissions and the
 ranklist cache's standings faked.
 """
 
+import asyncio
 import itertools
 import json
 import logging
@@ -1124,6 +1125,133 @@ async def test_ratedvc_asks_its_members_to_start_on_their_own_within_10_minutes(
     assert (vc.start_time, vc.finish_time) == (clock.now, clock.now + 130 * 60)
 
 
+def findable_member(guild: MagicMock, member_id: int, name: str) -> MagicMock:
+    """A member of the server, whom ``guild.get_member`` finds."""
+    member = make_member()
+    member.id = member_id
+    member.mention = f'<@{member_id}>'
+    member.display_name = name.capitalize()
+    found = getattr(guild, 'members_found', {})
+    found[member_id] = member
+    guild.members_found = found
+    guild.get_member.side_effect = found.get
+    return member
+
+
+async def ready_for_ratedvc(
+    bot: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    handles: Mapping[int, str],
+) -> None:
+    """A rated contest that none of the members with ``handles`` has seen,
+    and the rated virtual contest channel.
+    """
+    bot.cf_cache.contest_cache.get_contest.return_value = make_contest('FINISHED')
+    changes = [make_change(f'rated{rank}', rank, 0) for rank in range(1, 51)]
+    monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=changes))
+    monkeypatch.setattr(cf_common, 'user_db', user_db)
+    monkeypatch.setattr(
+        cf_common, 'get_visited_contests', AsyncMock(return_value=set())
+    )
+    for member_id, handle in handles.items():
+        await user_db.set_handle(member_id, GUILD_ID, handle)
+    await user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
+
+
+async def test_ratedvc_counts_a_member_named_twice_once(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await ready_for_ratedvc(bot, user_db, monkeypatch, {MEMBER_ID: 'alice'})
+    alice = findable_member(guild, MEMBER_ID, 'alice')
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
+
+    await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID, alice, alice)
+
+    [vc_id] = await user_db.get_ongoing_rated_vc_ids()
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    starting, _ = ctx.send.await_args_list
+    assert starting.kwargs['embed'].description.count('[alice]') == 1
+
+
+async def test_two_ratedvc_at_once_with_a_member_in_common_start_one(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await ready_for_ratedvc(
+        bot,
+        user_db,
+        monkeypatch,
+        {MEMBER_ID: 'alice', OTHER_ID: 'bob', THIRD_ID: 'carol'},
+    )
+    alice, bob, carol = (
+        findable_member(guild, member_id, name)
+        for member_id, name in (
+            (MEMBER_ID, 'alice'),
+            (OTHER_ID, 'bob'),
+            (THIRD_ID, 'carol'),
+        )
+    )
+    # Both pass the first check before either is stored: Codeforces is asked
+    # in between.
+    both_checked = asyncio.Event()
+    calls = 0
+
+    async def visited(handles: list[str]) -> set[int]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            both_checked.set()
+        await both_checked.wait()
+        return set()
+
+    monkeypatch.setattr(cf_common, 'get_visited_contests', visited)
+    contexts = [
+        make_ctx(guild, make_channel(BOT_CHANNEL_ID), author)
+        for author in (alice, carol)
+    ]
+
+    results = await asyncio.gather(
+        type(cog).ratedvc.callback(cog, contexts[0], CONTEST_ID, alice, bob),
+        type(cog).ratedvc.callback(cog, contexts[1], CONTEST_ID, bob, carol),
+        return_exceptions=True,
+    )
+
+    # Either may be first; the other is refused, naming Bob.
+    assert sorted(map(str, results)) == sorted(
+        ['None', f'Already in a rated virtual contest: <@{OTHER_ID}>.']
+    )
+    [vc_id] = await user_db.get_ongoing_rated_vc_ids()
+    assert str(OTHER_ID) in await user_db.get_rated_vc_user_ids(vc_id)
+
+
+async def test_unregistervc_takes_a_member_out_of_their_ongoing_contest_only(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock
+) -> None:
+    alice = make_member()
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
+    old = await user_db.create_rated_vc(CONTEST_ID, 0.0, 1.0, GUILD_ID, [MEMBER_ID])
+    await user_db.record_rated_vc_results(old, {str(MEMBER_ID): 100})
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog)._unregistervc.callback(cog, ctx, alice)
+    assert str(refused.value) == f"<@{MEMBER_ID}> isn't in a rated virtual contest."
+
+    new = await user_db.create_rated_vc(CONTEST_ID, 2.0, 3.0, GUILD_ID, [MEMBER_ID])
+    await type(cog)._unregistervc.callback(cog, ctx, alice)
+
+    assert await user_db.get_rated_vc_user_ids(new) == []
+    # The finished contest's rating stays.
+    assert await vc_rating(user_db, MEMBER_ID) == 1600
+
+
 @pytest.fixture
 async def rated(user_db: UserDbConn) -> None:
     """Alice, whose handle is tourist, finished a rated virtual contest with
@@ -1181,6 +1309,7 @@ async def test_vcrating_plots_each_member_once_whatever_they_are_called(
             CONTEST_ID, 0.0, finish, GUILD_ID, [OTHER_ID]
         )
         await user_db.update_vc_rating(vc_id, OTHER_ID, rating)
+        await user_db.finish_rated_vc(vc_id)
     alice, namesake = make_member(), make_member()
     namesake.id = OTHER_ID
     plt = MagicMock()
@@ -1648,18 +1777,21 @@ async def test_a_finish_tried_again_after_a_failure_changes_each_rating_once(
     vc_standings.deltas.update(alice=40, bob=-30)
     clock.now = VC_FINISH + 60
     # The database fails as the second rating is saved.
-    save = user_db.update_vc_rating
+    execute = user_db.database.execute
     saves = itertools.count(1)
 
-    async def failing_once(vc_id: int, user_id: str, rating: int) -> None:
-        if next(saves) == 2:
+    async def failing_once(sql: str, params: Sequence[Any] = ()) -> Any:
+        if 'SET rating' in sql and next(saves) == 2:
             raise sqlite3.OperationalError('disk I/O error')
-        await save(vc_id, user_id, rating)
+        return await execute(sql, params)
 
-    monkeypatch.setattr(user_db, 'update_vc_rating', failing_once)
+    monkeypatch.setattr(user_db.database, 'execute', failing_once)
 
     await tick(cog)
     assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]
+    # Nothing of the failed finish stays.
+    assert await vc_rating(user_db, MEMBER_ID) is None
+    assert await vc_rating(user_db, OTHER_ID) is None
     await tick(cog)
 
     assert await user_db.get_ongoing_rated_vc_ids() == []
