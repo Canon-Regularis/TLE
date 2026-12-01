@@ -66,11 +66,10 @@ class RatingChangesCache:
         Intended for manual trigger.
         """
         contests = self.cache_master.contest_cache.contests_by_phase['FINISHED']
-        contests = [
-            contest
-            for contest in contests
-            if not await self.has_rating_changes_saved(contest.id)
-        ]
+        saved = await self.cache_master.conn.contests_with_rating_changes(
+            contest.id for contest in contests
+        )
+        contests = [contest for contest in contests if contest.id not in saved]
         return await self._fetch_and_replace(contests)
 
     async def _fetch_and_replace(self, contests: list[cf.Contest]) -> int:

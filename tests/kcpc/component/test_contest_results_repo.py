@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from tests.dbfaults import fails_cleanly_at_every_statement
 from tle.kcpc.core.clock import UTC
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.timeutil import zone
@@ -565,3 +566,55 @@ async def test_writes_join_the_callers_transaction(
     assert await repo.is_empty()
     assert await repo.started_at() is None
     assert await repo.entries(CODEFORCES, '2051') == []
+
+
+class TestManyRowsInFewStatements:
+    """Writing many rows takes as many statements as writing one, and still
+    fails as a whole."""
+
+    async def test_contests_done_at_once(self, repo: ResultRepo) -> None:
+        contests = [
+            ResultContest(CODEFORCES, str(n), f'Round {n}', None, NOW)
+            for n in range(50)
+        ]
+
+        async def change() -> None:
+            await repo.add_done(contests, ResultOutcome.MISSED, now=NOW)
+
+        assert await fails_cleanly_at_every_statement(repo._db, change) == 1
+        assert await repo.add_done([], ResultOutcome.MISSED, now=NOW) == 0
+
+    @pytest.mark.parametrize('handles', [1, 30])
+    async def test_a_codeforces_contests_entries(
+        self, repo: ResultRepo, handles: int
+    ) -> None:
+        entries = [change(f'coder{n}', n + 1, 1500, 1510) for n in range(handles)]
+
+        async def start() -> None:
+            await repo.start_codeforces(ROUND, entries, now=NOW)
+
+        # The contest, its entries, then reading it back.
+        assert await fails_cleanly_at_every_statement(repo._db, start) == 3
+        assert len(await repo.entries(CODEFORCES, '2051')) == handles
+
+    @pytest.mark.parametrize('handles', [1, 5])
+    async def test_a_read_of_many_profiles(
+        self, repo: ResultRepo, handles: int
+    ) -> None:
+        names = [f'coder{n}' for n in range(handles + 2)]
+        abc = await watched(repo, ABC, *(reading(name, 1200, 5) for name in names))
+        await watched(repo, ARC, *(reading(name, 1200, 5) for name in names))
+        changes = [reading(name, 1300, 6) for name in names[:handles]]
+
+        async def check() -> None:
+            await repo.record_check(
+                abc, changes, names[-1:], now=NOW + HOUR, next_check=NOW + 2 * HOUR
+            )
+
+        # The changes, the other contests' baselines, the dropped handle, the
+        # contest's row, then reading it back.
+        assert await fails_cleanly_at_every_statement(repo._db, check) == 5
+        arc = {entry.handle: entry for entry in await repo.entries(ATCODER, 'arc231')}
+        assert [arc[name].old_matches for name in names] == [6] * handles + [5, 5]
+        abc_entries = await repo.entries(ATCODER, 'abc478')
+        assert sorted(entry.handle for entry in abc_entries) == names[:-1]

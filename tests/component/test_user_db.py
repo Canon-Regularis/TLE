@@ -12,6 +12,9 @@ from tests.dbfaults import (
     fails_cleanly_at_every_statement,
     pause_at,
 )
+from tle.kcpc.core.db import Database
+from tle.kcpc.core.migrations import migrate
+from tle.util.db import user_migrations
 from tle.util.db.user_db_conn import (
     DatabaseDisabledError,
     Duel,
@@ -24,6 +27,7 @@ from tle.util.db.user_db_conn import (
     UniqueConstraintFailed,
     UserDbConn,
     Winner,
+    namedtuple_factory,
 )
 
 
@@ -837,7 +841,8 @@ class TestFailureLeavesNoTrace:
         async def change():
             await open_duel(user_db, make_problem, 1, 2)
 
-        assert await fails_cleanly_at_every_statement(user_db.database, change) == 3
+        # The database checks the members, as it stores the duel.
+        assert await fails_cleanly_at_every_statement(user_db.database, change) == 1
         assert await user_db.check_duel_challenge(2)
 
     async def test_complete_duel(self, user_db, make_problem):
@@ -873,7 +878,7 @@ class TestFailureLeavesNoTrace:
         async def change():
             await user_db.record_rated_vc_results(vc_id, {'u1': 50, 'u2': None})
 
-        assert await fails_cleanly_at_every_statement(user_db.database, change) == 6
+        assert await fails_cleanly_at_every_statement(user_db.database, change) == 5
         assert await rows(user_db, 'SELECT user_id, rating FROM rated_vc_users') == [
             ('u1', 1550)
         ]
@@ -958,12 +963,10 @@ class TestWritersInterleaved:
     async def test_two_challenges_to_one_member_make_one_duel(
         self, user_db, make_problem
     ):
-        # The first is held right after its check, before it stores its duel:
-        # the second may not check meanwhile.
+        # The first is held right after it stores its duel, before it
+        # commits: the second may not store one meanwhile.
         alice, bob, carol = 1, 2, 3
-        async with pause_at(
-            user_db.database, 'SELECT id FROM duel', after=True
-        ) as pause:
+        async with pause_at(user_db.database, 'INSERT INTO duel', after=True) as pause:
             first = asyncio.create_task(open_duel(user_db, make_problem, alice, carol))
             await pause.reached.wait()
             second = asyncio.create_task(open_duel(user_db, make_problem, bob, carol))
@@ -1207,3 +1210,297 @@ class TestDummyUserDb:
     def test_a_transaction_needs_the_database(self):
         with pytest.raises(DatabaseDisabledError):
             DummyUserDbConn().transaction()
+
+
+async def insert_duel(user_db, challenger, challengee, status):
+    """A duel written as a raw row, as anything but create_duel would."""
+    result = await user_db.database.execute(
+        'INSERT INTO duel (challenger, challengee, issue_time, problem_name,'
+        ' contest_id, p_index, status, type) VALUES (?, ?, 0, ?, 1, ?, ?, ?)',
+        (challenger, challengee, 'A', 'A', status, DuelType.OFFICIAL),
+    )
+    return result.lastrowid
+
+
+async def insert_vc(user_db, status, *user_ids):
+    """A rated vc and its members, written as raw rows."""
+    result = await user_db.database.execute(
+        'INSERT INTO rated_vcs (contest_id, start_time, finish_time, status,'
+        ' guild_id) VALUES (1, 0, 1, ?, ?)',
+        (status, 'guild1'),
+    )
+    for user_id in user_ids:
+        await user_db.database.execute(
+            'INSERT INTO rated_vc_users (vc_id, user_id) VALUES (?, ?)',
+            (result.lastrowid, user_id),
+        )
+    return result.lastrowid
+
+
+class TestTheDatabaseAllowsOneActiveDuel:
+    @pytest.mark.parametrize('active', [Duel.PENDING, Duel.ONGOING])
+    @pytest.mark.parametrize(
+        ('challenger', 'challengee'),
+        [(1, 3), (3, 2), (2, 3), (3, 1), (2, 1)],
+        ids=[
+            'its challenger challenges',
+            'its challengee is challenged',
+            'its challengee challenges',
+            'its challenger is challenged',
+            'the same two',
+        ],
+    )
+    async def test_a_second_active_duel_is_refused(
+        self, user_db, active, challenger, challengee
+    ):
+        await insert_duel(user_db, 1, 2, active)
+        with pytest.raises(sqlite3.IntegrityError, match=user_migrations.DUEL_BUSY):
+            await insert_duel(user_db, challenger, challengee, Duel.PENDING)
+        assert len(await rows(user_db, 'SELECT id FROM duel')) == 1
+
+    @pytest.mark.parametrize(
+        'ended', [Duel.DECLINED, Duel.WITHDRAWN, Duel.EXPIRED, Duel.COMPLETE]
+    )
+    async def test_a_duel_that_ended_doesnt_count(self, user_db, ended):
+        await insert_duel(user_db, 1, 2, ended)
+        await insert_duel(user_db, 2, 1, Duel.PENDING)
+        # Nor is an ended one refused while its members are busy.
+        await insert_duel(user_db, 1, 2, Duel.INVALID)
+        assert len(await rows(user_db, 'SELECT id FROM duel')) == 3
+
+    async def test_a_duel_made_active_again_is_refused_while_a_member_is_busy(
+        self, user_db
+    ):
+        declined = await insert_duel(user_db, 1, 2, Duel.DECLINED)
+        pending = await insert_duel(user_db, 2, 3, Duel.PENDING)
+        revive = 'UPDATE duel SET status = ? WHERE id = ?'
+        with pytest.raises(sqlite3.IntegrityError, match=user_migrations.DUEL_BUSY):
+            await user_db.database.execute(revive, (Duel.PENDING, declined))
+        await user_db.cancel_duel(pending, Duel.WITHDRAWN)
+        await user_db.database.execute(revive, (Duel.PENDING, declined))
+        assert await user_db.check_duel_challenge(1)
+
+    async def test_a_busy_member_cant_be_put_in_an_active_duel(self, user_db):
+        await insert_duel(user_db, 1, 2, Duel.PENDING)
+        other = await insert_duel(user_db, 3, 4, Duel.ONGOING)
+        with pytest.raises(sqlite3.IntegrityError, match=user_migrations.DUEL_BUSY):
+            await user_db.database.execute(
+                'UPDATE duel SET challengee = 2 WHERE id = ?', (other,)
+            )
+        # Its own members are no clash with itself.
+        await user_db.database.execute(
+            'UPDATE duel SET challengee = 5 WHERE id = ?', (other,)
+        )
+        assert await rows(
+            user_db, 'SELECT challenger, challengee FROM duel WHERE id = ?', (other,)
+        ) == [(3, 5)]
+
+    async def test_a_refused_duel_names_the_busy_member_and_fails_cleanly(
+        self, user_db, make_problem
+    ):
+        await open_duel(user_db, make_problem, 3, 2)
+
+        async def change():
+            with pytest.raises(DuelistBusyError) as busy:
+                await open_duel(user_db, make_problem, 1, 2)
+            assert busy.value.user_id == 2
+
+        # The refused insert, then a check of each member until the busy one.
+        assert await fails_cleanly_at_every_statement(user_db.database, change) == 3
+
+
+class TestTheDatabaseAllowsOneOngoingRatedVc:
+    async def test_joining_another_ongoing_one_is_refused(self, user_db):
+        await insert_vc(user_db, RatedVC.ONGOING, 'u1')
+        other = await insert_vc(user_db, RatedVC.ONGOING)
+        with pytest.raises(sqlite3.IntegrityError, match=user_migrations.RATED_VC_BUSY):
+            await user_db.database.execute(
+                'INSERT INTO rated_vc_users (vc_id, user_id) VALUES (?, ?)',
+                (other, 'u1'),
+            )
+
+    async def test_a_finished_one_doesnt_count(self, user_db):
+        await insert_vc(user_db, RatedVC.FINISHED, 'u1')
+        await insert_vc(user_db, RatedVC.ONGOING, 'u1')
+        await insert_vc(user_db, RatedVC.FINISHED, 'u1')
+        assert len(await rows(user_db, 'SELECT user_id FROM rated_vc_users')) == 3
+
+    async def test_a_members_rating_in_their_own_is_still_written(self, user_db):
+        vc_id = await insert_vc(user_db, RatedVC.ONGOING, 'u1')
+        await user_db.update_vc_rating(vc_id, 'u1', 1600)  # an upsert
+        assert await rows(user_db, 'SELECT rating FROM rated_vc_users') == [(1600,)]
+
+    async def test_a_member_cant_be_moved_into_another_ongoing_one(self, user_db):
+        await insert_vc(user_db, RatedVC.ONGOING, 'u1')
+        other = await insert_vc(user_db, RatedVC.ONGOING, 'u2')
+        with pytest.raises(sqlite3.IntegrityError, match=user_migrations.RATED_VC_BUSY):
+            await user_db.database.execute(
+                "UPDATE rated_vc_users SET user_id = 'u1' WHERE vc_id = ?", (other,)
+            )
+
+    async def test_a_member_can_be_moved_into_an_ongoing_one_they_arent_in(
+        self, user_db
+    ):
+        first = await insert_vc(user_db, RatedVC.ONGOING, 'u1')
+        second = await insert_vc(user_db, RatedVC.ONGOING)
+        # Their own row, which is moved, is no clash with itself.
+        await user_db.database.execute(
+            'UPDATE rated_vc_users SET vc_id = ? WHERE vc_id = ?', (second, first)
+        )
+        assert await rows(user_db, 'SELECT vc_id, user_id FROM rated_vc_users') == [
+            (second, 'u1')
+        ]
+
+    async def test_a_finished_one_cant_be_reopened_while_a_member_is_busy(
+        self, user_db
+    ):
+        finished = await insert_vc(user_db, RatedVC.FINISHED, 'u1')
+        ongoing = await insert_vc(user_db, RatedVC.ONGOING, 'u1')
+        reopen = 'UPDATE rated_vcs SET status = ? WHERE id = ?'
+        with pytest.raises(sqlite3.IntegrityError, match=user_migrations.RATED_VC_BUSY):
+            await user_db.database.execute(reopen, (RatedVC.ONGOING, finished))
+        await user_db.finish_rated_vc(ongoing)
+        await user_db.database.execute(reopen, (RatedVC.ONGOING, finished))
+
+    async def test_a_refused_one_names_the_busy_members_and_fails_cleanly(
+        self, user_db
+    ):
+        first = await user_db.create_rated_vc(42, 1000.0, 2000.0, 'guild1', ['u2'])
+
+        async def change():
+            with pytest.raises(RatedVcBusyError) as busy:
+                await user_db.create_rated_vc(
+                    43, 1000.0, 2000.0, 'guild1', ['u1', 'u2']
+                )
+            assert busy.value.user_ids == ['u2']
+
+        # The busy ones are found before anything is written.
+        assert await fails_cleanly_at_every_statement(user_db.database, change) == 1
+        assert await user_db.get_ongoing_rated_vc_ids() == [first]
+
+
+class TestAFileThatBreaksTheRuleAlready:
+    """A file from before migration 3 may have a member in two active duels,
+    or two ongoing rated vcs: its rows are left as they are, and can still be
+    ended, but no new one joins them.
+    """
+
+    async def test_its_duels_and_vcs_still_work(self, tmp_path, make_problem):
+        path = tmp_path / 'user.db'
+        old = await Database.open(path, row_factory=namedtuple_factory)
+        try:
+            await migrate(old, user_migrations.MIGRATIONS[:2])
+            for challenger, challengee, status in (
+                (1, 2, Duel.PENDING),
+                (1, 3, Duel.PENDING),
+                (4, 1, Duel.ONGOING),
+            ):
+                await old.execute(
+                    'INSERT INTO duel (challenger, challengee, issue_time,'
+                    ' problem_name, contest_id, p_index, status, type)'
+                    " VALUES (?, ?, 0, 'A', 1, 'A', ?, 1)",
+                    (challenger, challengee, status),
+                )
+            for vc_id in (1, 2):
+                await old.execute(
+                    'INSERT INTO rated_vcs (id, contest_id, start_time,'
+                    " finish_time, status, guild_id) VALUES (?, 1, 0, 1, 0, 'g')",
+                    (vc_id,),
+                )
+                await old.execute(
+                    "INSERT INTO rated_vc_users (vc_id, user_id) VALUES (?, 'u1')",
+                    (vc_id,),
+                )
+        finally:
+            await old.close()
+
+        user_db = UserDbConn(str(path))
+        await user_db.connect()
+        try:
+            assert await user_db.start_duel(1, 100.0) == 1
+            assert await user_db.cancel_duel(2, Duel.WITHDRAWN) == 1
+            assert await user_db.invalidate_duel(3) == 1
+            with pytest.raises(DuelistBusyError):
+                await open_duel(user_db, make_problem, 5, 1)
+            assert await user_db.complete_duel(1, Winner.DRAW, 200.0) == 1
+            assert await open_duel(user_db, make_problem, 5, 1)
+
+            # A rating written into one of them, as an upsert.
+            await user_db.update_vc_rating(2, 'u1', 1600)
+            # From that rating: the latest vc's.
+            assert await user_db.record_rated_vc_results(1, {'u1': 10}) == {
+                'u1': (1600, 1610)
+            }
+            assert await user_db.leave_ongoing_rated_vc('u1') == 1
+            await user_db.finish_rated_vc(2)
+        finally:
+            await user_db.close()
+
+
+class TestBatches:
+    async def test_cf_users_are_cached_in_one_statement(self, user_db, make_user):
+        users = [make_user(handle=f'user{n}', rating=n) for n in range(50)]
+
+        async def change():
+            await user_db.cache_cf_users(users)
+
+        assert await fails_cleanly_at_every_statement(user_db.database, change) == 1
+        assert (await user_db.fetch_cf_user('USER7')).rating == 7
+
+    async def test_vc_results_take_as_many_statements_for_any_number_of_members(
+        self, user_db
+    ):
+        members = [f'u{n}' for n in range(10)]
+        old = await user_db.create_rated_vc(41, 0.0, 1.0, 'guild1', members[:4])
+        await user_db.record_rated_vc_results(old, {'u0': 100, 'u1': -50})
+        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 'guild1', members)
+        deltas = {user_id: 10 for user_id in members} | {'u9': None}
+
+        async def change():
+            await user_db.record_rated_vc_results(vc_id, deltas)
+
+        assert await fails_cleanly_at_every_statement(user_db.database, change) == 5
+        ratings = dict(
+            await rows(
+                user_db,
+                'SELECT user_id, rating FROM rated_vc_users WHERE vc_id = ?',
+                (vc_id,),
+            )
+        )
+        # Each from their latest rating: u0 and u1 had one.
+        assert ratings == {'u0': 1610, 'u1': 1460} | {
+            f'u{n}': 1510 for n in range(2, 9)
+        }
+
+    async def test_vc_ratings_of_a_server_are_its_rated_linked_members(self, user_db):
+        for user_id, handle in ((1, 'alice'), (2, 'bob'), (3, 'carol')):
+            await user_db.set_handle(user_id, 10, handle)
+        await user_db.set_handle(4, 20, 'dave')  # another server
+        first = await user_db.create_rated_vc(41, 0.0, 1.0, '10', ['1', '2', '4'])
+        await user_db.record_rated_vc_results(first, {'1': 30, '2': None, '4': 5})
+        second = await user_db.create_rated_vc(42, 0.0, 1.0, '10', ['1'])
+        await user_db.record_rated_vc_results(second, {'1': -10})
+
+        ratings = await user_db.get_vc_ratings_for_guild(10)
+
+        assert ratings == [(1, 'alice', 1520)]
+
+    async def test_ranked_duelists_have_completed_a_duel(self, user_db, make_problem):
+        await user_db.set_handle(1, 10, 'alice')
+        for user_id in (1, 2, 3):
+            await user_db.register_duelist(user_id)
+        duelid = await open_duel(user_db, make_problem, 1, 2)
+        await user_db.start_duel(duelid, 100.0)
+        await user_db.complete_duel(duelid, Winner.CHALLENGER, 200.0, 1, 2, 30)
+        await open_duel(user_db, make_problem, 3, 4)  # pending: not completed
+
+        ranked = await user_db.get_ranked_duelists(10)
+
+        assert ranked == [(1, 1530, 'alice'), (2, 1470, None)]
+
+    async def test_a_handle_is_removed_whatever_its_case(self, user_db):
+        await user_db.set_handle(1, 10, 'Tourist')
+        await user_db.set_handle(2, 20, 'tourist')
+        assert await user_db.remove_handle('TOURIST', 10) == 1
+        assert await user_db.get_handle(1, 10) is None
+        assert await user_db.get_handle(2, 20) == 'tourist'

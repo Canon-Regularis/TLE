@@ -25,6 +25,7 @@ from tle.kcpc.core.migrations import (
     m0005_problems,
     m0006_algo,
     m0007_contest_results,
+    m0008_contest_result_lookups,
 )
 from tle.kcpc.core.migrations.base import Migration
 
@@ -46,6 +47,7 @@ ALL_MIGRATIONS: tuple[Migration, ...] = (
     m0005_problems.MIGRATION,
     m0006_algo.MIGRATION,
     m0007_contest_results.MIGRATION,
+    m0008_contest_result_lookups.MIGRATION,
 )
 
 _CREATE_SCHEMA_VERSION = """

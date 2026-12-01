@@ -1369,20 +1369,11 @@ class Contests(commands.Cog):
         # Finding every member can take longer than the 3 seconds a slash
         # command has to answer, so typing defers the answer first.
         async with ctx.typing():
-            for member_id, handle in await self.bot.user_db.get_handles_for_guild(
-                ctx.guild.id
-            ):
+            # Only rated members: those who finished a rated vc.
+            rated = await self.bot.user_db.get_vc_ratings_for_guild(ctx.guild.id)
+            for member_id, handle, rating in rated:
                 member = await self.member_converter.convert(ctx, str(member_id))
-                rating = await self.bot.user_db.get_vc_rating(
-                    member_id, default_if_not_exist=False
-                )
                 users.append((member, handle, rating))
-        # Filter only rated users. (Those who entered at least one rated vc.)
-        users = [
-            (member, handle, rating)
-            for member, handle, rating in users
-            if rating is not None
-        ]
         users.sort(key=lambda user: -user[2])
 
         _PER_PAGE = 10

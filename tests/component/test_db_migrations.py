@@ -350,18 +350,20 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         # The old file adds the channel column and copies the old starboard.
         ('old', user_migrations.MIGRATIONS[:1], 30),
         ('unversioned', user_migrations.MIGRATIONS[:1], 24),
-        ('at version 1', user_migrations.MIGRATIONS, 6),
+        ('at version 1', user_migrations.MIGRATIONS[:2], 6),
+        # The version read, then the table, 13 statements and the version row.
+        ('at version 2', user_migrations.MIGRATIONS, 17),
     ],
-    ids=['1 on an old file', '1 on a file just before versions', '2'],
+    ids=['1 on an old file', '1 on a file just before versions', '2', '3'],
 )
 async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
     tmp_path: Path, make: str, migrations: Any, statements: int
 ) -> None:
     path = tmp_path / 'user.db'
-    if make == 'at version 1':
+    if make.startswith('at version'):
         load(USER_DB_BEFORE_V1_STARBOARDS, path)
         db = await bare(path)
-        await migrate(db, user_migrations.MIGRATIONS[:1])
+        await migrate(db, user_migrations.MIGRATIONS[: int(make[-1])])
     else:
         make_user_db(make, path)
         db = await bare(path)
@@ -376,24 +378,52 @@ async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
         await db.close()
 
 
-@pytest.mark.parametrize('kind', ['unversioned', 'new'])
+@pytest.mark.parametrize(
+    ('kind', 'migrations', 'statements'),
+    [
+        # The version read, then the table, 8 statements and the version row.
+        ('unversioned', cache_migrations.MIGRATIONS[:1], 11),
+        ('new', cache_migrations.MIGRATIONS[:1], 11),
+        # The version read, then the table, 3 statements and the version row.
+        ('at version 1', cache_migrations.MIGRATIONS, 7),
+    ],
+    ids=['1 on a file just before versions', '1 on a new file', '2'],
+)
 async def test_a_failed_cache_db_migration_leaves_the_file_as_it_was(
-    tmp_path: Path, kind: str
+    tmp_path: Path, kind: str, migrations: Any, statements: int
 ) -> None:
     path = tmp_path / 'cache.db'
-    if kind == 'unversioned':
+    if kind != 'new':
         load(CACHE_DB_BEFORE_VERSIONS, path)
     db = await bare(path, row_factory=None)
     try:
+        if kind == 'at version 1':
+            await migrate(db, cache_migrations.MIGRATIONS[:1])
 
         async def upgrade() -> None:
-            await migrate(db, cache_migrations.MIGRATIONS)
+            await migrate(db, migrations)
 
-        # The version read, then the table, 8 statements and the version row.
-        assert await fails_cleanly_at_every_statement(db, upgrade) == 11
-        assert await schema_version(db) == 1
+        assert await fails_cleanly_at_every_statement(db, upgrade) == statements
+        assert await schema_version(db) == len(migrations)
     finally:
         await db.close()
+
+
+async def test_a_cache_db_loses_the_duplicate_indexes(tmp_path: Path) -> None:
+    path = tmp_path / 'cache.db'
+    load(CACHE_DB_BEFORE_VERSIONS, path)
+
+    await open_and_close(CacheDbConn(str(path)))
+
+    with closing(sqlite3.connect(path)) as conn:
+        indexes = {
+            name
+            for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+                " AND name NOT LIKE 'sqlite_autoindex_%'"
+            )
+        }
+    assert indexes == {'ix_rating_change_handle_time_rating'}
 
 
 async def _break(db: Database) -> None:

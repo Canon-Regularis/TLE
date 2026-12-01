@@ -148,6 +148,18 @@ class TestRatingChanges:
         assert await cache_db.has_rating_changes_saved(1) is True
         assert await cache_db.has_rating_changes_saved(999) is False
 
+    async def test_contests_with_changes_are_found_in_chunks(self, cache_db):
+        # More contests than one query binds.
+        saved = set(range(1, 1300, 3))
+        await cache_db.save_rating_changes(
+            [self._make_change(contestId=contest_id) for contest_id in saved]
+        )
+
+        found = await cache_db.contests_with_rating_changes(range(1, 1301))
+
+        assert found == saved
+        assert await cache_db.contests_with_rating_changes([]) == set()
+
     async def test_fetch_by_handle(self, cache_db):
         contest = [(1, 'Round #1', 1000, 7200, 'CF', 'FINISHED', None)]
         await cache_db.cache_contests(contest)
@@ -287,6 +299,32 @@ class TestProblemset:
         await cache_db.cache_problemset(probs)
         fetched = await cache_db.fetch_problemset(1)
         assert len(fetched) == 2
+
+    async def test_problemsets_of_many_contests_are_read_in_chunks(self, cache_db):
+        # More contests than one query binds; contest 0 has no problems.
+        probs = [
+            self._make_problem(contestId=contest_id, index=index, name=f'{contest_id}')
+            for contest_id in range(1, 1201)
+            for index in ('A', 'B')
+        ]
+        await cache_db.cache_problemset(probs)
+
+        problemsets = await cache_db.fetch_problemsets([0, *range(1, 1201), 7])
+
+        assert sorted(problemsets) == list(range(1, 1201))
+        assert [p.index for p in problemsets[7]] == ['A', 'B']
+        assert problemsets[1200][0].tags == ['dp']
+        assert await cache_db.fetch_problemsets([]) == {}
+
+    async def test_problem_counts(self, cache_db):
+        probs = [
+            self._make_problem(contestId=1, index='A'),
+            self._make_problem(contestId=1, index='B'),
+            self._make_problem(contestId=2, index='A'),
+        ]
+        await cache_db.cache_problemset(probs)
+
+        assert await cache_db.fetch_problem_counts() == {1: 2, 2: 1}
 
     async def test_clear_all(self, cache_db):
         prob = self._make_problem()

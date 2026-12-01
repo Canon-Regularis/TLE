@@ -340,6 +340,18 @@ class ProblemsetCache:
             raise ProblemsetNotCached(contest_id)
         return problemset
 
+    async def get_problemsets(
+        self, contest_ids: Iterable[int]
+    ) -> dict[int, list[cf.Problem]]:
+        """The stored problems of each of ``contest_ids`` that has any; a
+        contest left out has none stored.
+        """
+        return await self.cache_master.conn.fetch_problemsets(contest_ids)
+
+    async def get_problem_counts(self) -> dict[int, int]:
+        """How many problems are stored for each contest that has any."""
+        return await self.cache_master.conn.fetch_problem_counts()
+
     async def _update_from_disk(self) -> None:
         self.problems = await self.cache_master.conn.fetch_problems2()
         self.problem_to_contests = defaultdict(list)

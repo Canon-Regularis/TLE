@@ -24,6 +24,15 @@ _PROBLEM2_UPSERT = """
 """
 
 
+# The most ids bound in one query: SQLite before 3.32 takes 999 parameters.
+_CHUNK = 500
+
+
+def _chunks(ids: list[int]) -> Iterator[list[int]]:
+    for start in range(0, len(ids), _CHUNK):
+        yield ids[start : start + _CHUNK]
+
+
 class CacheDbConn:
     """The cache of Codeforces data, in one SQLite file.
 
@@ -239,6 +248,25 @@ class CacheDbConn:
         query = 'SELECT contest_id FROM rating_change WHERE contest_id = ?'
         return await self.database.fetchone(query, (contest_id,)) is not None
 
+    async def contests_with_rating_changes(
+        self, contest_ids: Iterable[int]
+    ) -> set[int]:
+        """Those of ``contest_ids`` with rating changes saved, a few queries
+        for any number of contests.
+        """
+        found: set[int] = set()
+        for chunk in _chunks(list(contest_ids)):
+            # Each id is looked up in the index, rather than reading every
+            # contest id in the table.
+            values = ', '.join('(?)' for _ in chunk)
+            query = f"""
+                WITH ids (id) AS (VALUES {values})
+                SELECT id FROM ids
+                WHERE EXISTS (SELECT 1 FROM rating_change WHERE contest_id = ids.id)
+            """
+            found.update(row[0] for row in await self.database.fetchall(query, chunk))
+        return found
+
     async def get_rating_changes_for_handle(self, handle: str) -> list[cf.RatingChange]:
         query = """
             SELECT
@@ -305,6 +333,34 @@ class CacheDbConn:
         """
         res = await self.database.fetchall(query, (contest_id,))
         return list(map(self._unsquish_tags, res))
+
+    async def fetch_problemsets(
+        self, contest_ids: Iterable[int]
+    ) -> dict[int, list[cf.Problem]]:
+        """The problems of each of ``contest_ids`` that has any, a few queries
+        for any number of contests.
+        """
+        problemsets: dict[int, list[cf.Problem]] = {}
+        for chunk in _chunks(list(dict.fromkeys(contest_ids))):
+            query = f"""
+                SELECT
+                    contest_id, problemset_name, [index], name, type, points,
+                    rating, tags
+                FROM problem2
+                WHERE contest_id IN ({', '.join('?' * len(chunk))})
+            """
+            for row in await self.database.fetchall(query, chunk):
+                problem = self._unsquish_tags(row)
+                problemsets.setdefault(problem.contestId, []).append(problem)
+        return problemsets
+
+    async def fetch_problem_counts(self) -> dict[int, int]:
+        """How many problems are stored for each contest that has any."""
+        query = 'SELECT contest_id, COUNT(*) FROM problem2 GROUP BY contest_id'
+        return {
+            contest_id: count
+            for contest_id, count in await self.database.fetchall(query)
+        }
 
     async def problemset_empty(self) -> bool:
         return await self.database.fetchone('SELECT 1 FROM problem2') is None

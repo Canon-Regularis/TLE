@@ -558,6 +558,77 @@ async def test_ongoing_without_duels_in_this_server_says_so(
     assert str(refused.value) == 'There are no ongoing duels in this server.'
 
 
+def collect_pages(monkeypatch: pytest.MonkeyPatch) -> list[paginator.Page]:
+    """Every page that paginate is given, not only the first one sent."""
+    pages: list[paginator.Page] = []
+
+    async def paginate(
+        channel: Any, given: list[paginator.Page], **kwargs: Any
+    ) -> None:
+        pages.extend(given)
+
+    monkeypatch.setattr(paginator, 'paginate', paginate)
+    return pages
+
+
+async def test_history_looks_up_each_member_once_however_many_duels(
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for start in range(9):
+        opponent = (BOB, CAROL)[start % 2]
+        await add_duel(user_db, problem, ALICE, opponent, Duel.COMPLETE, start=start)
+    pages = collect_pages(monkeypatch)
+
+    async def show() -> None:
+        pages.clear()
+        await type(cog).history.callback(cog, make_ctx(members[ALICE]))
+
+    # The duels, then the handle and the account of each of the three members.
+    assert await fails_cleanly_at_every_statement(user_db.database, show) == 7
+    lines = [line for _, embed in pages for line in embed.description.splitlines()]
+    assert len(lines) == 9
+    assert all('won by [alice]' in line for line in lines)
+    assert sum('vs [bob]' in line for line in lines) == 5
+
+
+async def test_ranklist_lists_this_servers_duelists_who_finished_a_duel(
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await add_duel(user_db, problem, ALICE, BOB, Duel.COMPLETE, start=10)
+    await add_duel(user_db, problem, CAROL, XAVIER, Duel.COMPLETE, start=20)
+    await add_duel(user_db, problem, CAROL, ALICE, Duel.COMPLETE, start=30)
+    # Dave and Erin haven't finished one; Xavier isn't a member here.
+    await add_duel(user_db, problem, DAVE, ERIN, Duel.ONGOING, start=40)
+    for user_id, rating in ((ALICE, 1600), (BOB, 1400), (CAROL, 1700)):
+        await user_db.database.execute(
+            'UPDATE duelist SET rating = ? WHERE user_id = ?', (rating, user_id)
+        )
+    pages = collect_pages(monkeypatch)
+
+    async def show() -> None:
+        pages.clear()
+        await type(cog).ranklist.callback(cog, make_ctx(members[ERIN]))
+
+    # One query, whatever the number of duelists.
+    assert await fails_cleanly_at_every_statement(user_db.database, show) == 1
+    [(title, embed)] = pages
+    assert title == 'List of duelists'
+    rows = [line.split() for line in embed.description.splitlines()[3:-1]]
+    assert [(row[1], row[2], row[3]) for row in rows] == [
+        ('carol', 'carol', '1700'),
+        ('alice', 'alice', '1600'),
+        ('bob', 'bob', '1400'),
+    ]
+
+
 # Cooldowns, and slash commands that need more than 3 seconds
 
 

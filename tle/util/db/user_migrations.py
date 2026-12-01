@@ -257,7 +257,145 @@ async def _drop_the_old_starboard_tables(db: Database) -> None:
     await db.execute('DROP TABLE IF EXISTS starboard_message')
 
 
+# What the triggers of migration 3 abort with, which the code looks for. Part of
+# that migration, so never change them: files already have them.
+DUEL_BUSY = 'duel: a member is already in a pending or ongoing duel'
+RATED_VC_BUSY = (
+    'rated_vc_users: a member is already in an ongoing rated virtual contest'
+)
+
+
+async def _index_the_lookups(db: Database) -> None:
+    """Indexes for the lookups that scanned a table, and triggers that refuse a
+    second pending or ongoing duel, or ongoing rated vc, for one member.
+
+    The statuses are written as numbers, as they were then: a duel is pending
+    (0) or ongoing (4), a rated vc ongoing (0). No duel index starts with its
+    status: without statistics, SQLite would pick it for a member's duels, and
+    read most of the table.
+
+    The triggers check only what can put a member in a second one: a row that
+    becomes pending or ongoing, or one whose members change while it is. So a
+    file that already breaks the rule keeps working: its duels are still
+    accepted, ended and cancelled, and its rated vcs rated and finished.
+    """
+    for statement in (
+        'CREATE INDEX IF NOT EXISTS ix_duel_challenger_status'
+        ' ON duel (challenger, status)',
+        'CREATE INDEX IF NOT EXISTS ix_duel_challengee_status'
+        ' ON duel (challengee, status)',
+        # A member's challenges, newest first, without sorting them.
+        'CREATE INDEX IF NOT EXISTS ix_challenge_user_id_issue_time'
+        ' ON challenge (user_id, issue_time)',
+        # Handles are looked up whatever their case. Not unique: a file may
+        # hold a handle twice in different cases.
+        'CREATE INDEX IF NOT EXISTS ix_cf_user_cache_upper_handle'
+        ' ON cf_user_cache (UPPER(handle))',
+        'CREATE INDEX IF NOT EXISTS ix_user_handle_guild_upper_handle'
+        ' ON user_handle (guild_id, UPPER(handle))',
+        # A deleted message is looked up as a repost, in every server.
+        'CREATE INDEX IF NOT EXISTS ix_starboard_message_v1_starboard_msg_id'
+        ' ON starboard_message_v1 (starboard_msg_id)',
+        'CREATE INDEX IF NOT EXISTS ix_rated_vcs_status ON rated_vcs (status)',
+        'CREATE INDEX IF NOT EXISTS ix_rated_vc_users_user_id_vc_id'
+        ' ON rated_vc_users (user_id, vc_id)',
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_duel_one_active_insert
+        BEFORE INSERT ON duel
+        WHEN NEW.status IN (0, 4)
+        BEGIN
+            SELECT RAISE(ABORT, '{DUEL_BUSY}')
+            WHERE EXISTS (
+                SELECT 1 FROM duel
+                WHERE status IN (0, 4) AND (
+                    challenger IN (NEW.challenger, NEW.challengee)
+                    OR challengee IN (NEW.challenger, NEW.challengee)
+                )
+            );
+        END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_duel_one_active_update
+        BEFORE UPDATE OF status, challenger, challengee ON duel
+        WHEN NEW.status IN (0, 4) AND (
+            OLD.status IS NULL OR OLD.status NOT IN (0, 4)
+            OR NEW.challenger IS NOT OLD.challenger
+            OR NEW.challengee IS NOT OLD.challengee
+        )
+        BEGIN
+            SELECT RAISE(ABORT, '{DUEL_BUSY}')
+            WHERE EXISTS (
+                SELECT 1 FROM duel
+                WHERE id != OLD.id AND status IN (0, 4) AND (
+                    challenger IN (NEW.challenger, NEW.challengee)
+                    OR challengee IN (NEW.challenger, NEW.challengee)
+                )
+            );
+        END
+        """,
+        # Not for a member already in the vc: an upsert of their rating fires
+        # the insert trigger too.
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_rated_vc_users_one_ongoing_insert
+        BEFORE INSERT ON rated_vc_users
+        WHEN EXISTS (SELECT 1 FROM rated_vcs WHERE id = NEW.vc_id AND status = 0)
+            AND NOT EXISTS (
+                SELECT 1 FROM rated_vc_users
+                WHERE vc_id = NEW.vc_id AND user_id = NEW.user_id
+            )
+        BEGIN
+            SELECT RAISE(ABORT, '{RATED_VC_BUSY}')
+            WHERE EXISTS (
+                SELECT 1 FROM rated_vc_users AS u
+                JOIN rated_vcs AS v ON v.id = u.vc_id
+                WHERE u.user_id = NEW.user_id AND u.vc_id != NEW.vc_id
+                    AND v.status = 0
+            );
+        END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_rated_vc_users_one_ongoing_update
+        BEFORE UPDATE OF vc_id, user_id ON rated_vc_users
+        WHEN (NEW.vc_id IS NOT OLD.vc_id OR NEW.user_id IS NOT OLD.user_id)
+            AND EXISTS (
+                SELECT 1 FROM rated_vcs WHERE id = NEW.vc_id AND status = 0
+            )
+        BEGIN
+            SELECT RAISE(ABORT, '{RATED_VC_BUSY}')
+            WHERE EXISTS (
+                SELECT 1 FROM rated_vc_users AS u
+                JOIN rated_vcs AS v ON v.id = u.vc_id
+                WHERE u.user_id = NEW.user_id AND u.vc_id != NEW.vc_id
+                    AND u.rowid != OLD.rowid AND v.status = 0
+            );
+        END
+        """,
+        # A finished vc made ongoing again must not put a member in two.
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_rated_vcs_one_ongoing_reopen
+        BEFORE UPDATE OF status ON rated_vcs
+        WHEN NEW.status = 0 AND OLD.status IS NOT 0
+        BEGIN
+            SELECT RAISE(ABORT, '{RATED_VC_BUSY}')
+            WHERE EXISTS (
+                SELECT 1 FROM rated_vc_users AS mine
+                JOIN rated_vc_users AS other
+                    ON other.user_id = mine.user_id AND other.vc_id != mine.vc_id
+                JOIN rated_vcs AS v ON v.id = other.vc_id
+                WHERE mine.vc_id = NEW.id AND v.status = 0
+            );
+        END
+        """,
+    ):
+        await db.execute(statement)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
+    Migration(
+        3,
+        'index the lookups and allow one active duel or rated vc',
+        _index_the_lookups,
+    ),
 )

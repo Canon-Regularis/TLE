@@ -25,6 +25,7 @@ UP_TO_CONTESTS = ALL_MIGRATIONS[:3]
 UP_TO_ACCOUNTS = ALL_MIGRATIONS[:4]
 UP_TO_PROBLEMS = ALL_MIGRATIONS[:5]
 UP_TO_ALGO = ALL_MIGRATIONS[:6]
+UP_TO_RESULTS = ALL_MIGRATIONS[:7]
 
 
 async def _create_extra_table(db: Database) -> None:
@@ -67,7 +68,7 @@ async def test_fresh_file_database_is_migrated_to_the_latest_version(
     path = tmp_path / 'kcpc.db'
     db = await open_database(path)
     try:
-        assert await schema_version(db) == 7
+        assert await schema_version(db) == 8
         assert await table_names(db) == {
             'schema_version',
             'guild_settings',
@@ -430,7 +431,7 @@ async def test_a_version_6_database_upgrades_to_version_7(tmp_path: Path) -> Non
     await db.execute(INSERT_PICK, ('1', '2026-10', 'segment-tree'))
     await db.close()
 
-    db = await open_database(path)
+    db = await open_database(path, UP_TO_RESULTS)
     try:
         assert await schema_version(db) == 7
         rows = await db.fetchall('SELECT version, name FROM schema_version ORDER BY 1')
@@ -457,6 +458,41 @@ async def test_a_version_6_database_upgrades_to_version_7(tmp_path: Path) -> Non
         assert conn.execute('SELECT slug FROM algo_pick').fetchall() == [
             ('segment-tree',)
         ]
+
+
+async def test_a_version_7_database_upgrades_to_version_8(tmp_path: Path) -> None:
+    path = tmp_path / 'kcpc.db'
+    db = await open_database(path, UP_TO_RESULTS)
+    await db.execute(
+        'INSERT INTO contest_result (platform, external_id, name, end_time,'
+        " status, updated_at) VALUES ('atcoder', 'abc1', 'ABC 1', 0, 'watching', 0)"
+    )
+    await db.execute(
+        'INSERT INTO contest_result_entry (platform, external_id, handle, noted_at)'
+        " VALUES ('atcoder', 'abc1', 'Alice', 0)"
+    )
+    await db.close()
+
+    db = await open_database(path)
+    try:
+        assert await schema_version(db) == 8
+        columns = await db.fetchall(
+            "PRAGMA index_xinfo('ix_contest_result_entry_handle')"
+        )
+        # The handle is still compared whatever its case.
+        assert [(row['name'], row['coll']) for row in columns if row['key']] == [
+            ('platform', 'BINARY'),
+            ('handle', 'NOCASE'),
+        ]
+        assert (
+            await db.fetchval(
+                "SELECT external_id FROM contest_result_entry WHERE handle = 'ALICE'"
+            )
+            == 'abc1'
+        )
+    finally:
+        await db.close()
+    assert (tmp_path / 'kcpc.db.v7.bak').exists()
 
 
 async def test_no_backup_when_disabled(tmp_path: Path) -> None:

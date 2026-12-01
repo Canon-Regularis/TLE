@@ -29,7 +29,7 @@ from tle.util import (
     graph_common as gc,
     markdown,
 )
-from tle.util.cache import ContestNotFound, ProblemsetNotCached
+from tle.util.cache import ContestNotFound
 
 pd.plotting.register_matplotlib_converters()
 
@@ -495,14 +495,17 @@ class Graphs(commands.Cog):
             raise GraphCogError(f'User {markdown.code(handle)} is not rated')
 
         # The contests whose problems the bot has; the others are left out.
+        problemsets = await self.bot.cf_cache.problemset_cache.get_problemsets(
+            change.contestId for change in ratingchanges
+        )
         contests: list[tuple[cf.Contest, list[cf.Problem]]] = []
         for change in ratingchanges:
+            problemset = problemsets.get(change.contestId)
+            if problemset is None:
+                continue
             try:
                 contest = self.bot.cf_cache.contest_cache.get_contest(change.contestId)
-                problemset = await self.bot.cf_cache.problemset_cache.get_problemset(
-                    change.contestId
-                )
-            except (ContestNotFound, ProblemsetNotCached):
+            except ContestNotFound:
                 continue
             contests.append((contest, problemset))
         if not contests:
