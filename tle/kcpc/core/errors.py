@@ -29,6 +29,10 @@ class MigrationError(KcpcError):
     """The KCPC database schema could not be brought up to date."""
 
 
+class BackupError(KcpcError):
+    """A copy of a database could not be made, checked or restored."""
+
+
 class ExternalServiceError(KcpcUserError):
     """A request to an external site failed, after any retries.
 

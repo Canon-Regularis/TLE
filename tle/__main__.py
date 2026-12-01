@@ -19,6 +19,8 @@ from tle.access.help import Help
 from tle.access.service import AccessService, AccessTree
 from tle.access.slash import apply_visibility
 from tle.config import Settings
+from tle.kcpc.core.backups import Backups
+from tle.kcpc.core.clock import SystemClock
 from tle.kcpc.core.errors import ConfigError, MigrationError
 from tle.util import codeforces_common as cf_common, db, discord_common
 
@@ -118,6 +120,9 @@ class TLEBot(commands.Bot):
         self.nodb: bool = nodb
         self.settings: Settings = settings
         self.kcpc: KcpcServices | None = None
+        # The daily copies of the databases; None under --nodb, or if they
+        # failed to start.
+        self.backups: Backups | None = None
         self.oauth_server: Any = None
         self.oauth_state_store: Any = None
         self.access = AccessService(self, allowed_guilds=settings.allowed_guild_ids)
@@ -162,6 +167,7 @@ class TLEBot(commands.Bot):
         kcpc_enabled = any(ext.family == extensions.KCPC_FAMILY for ext in enabled)
         if kcpc_enabled and not await self._start_kcpc():
             enabled = [ext for ext in enabled if ext.family != extensions.KCPC_FAMILY]
+        self._start_backups()
         for extension in enabled:
             if extension.family == extensions.KCPC_FAMILY:
                 await self._load_kcpc_extension(extension)
@@ -266,6 +272,27 @@ class TLEBot(commands.Bot):
             return False
         return True
 
+    def _start_backups(self) -> None:
+        """Copy user.db every day, and kcpc.db if KCPC runs.
+
+        The first copies come once the bot is ready. If the backups can't
+        start, the bot carries on without them, and says so.
+        """
+        if self.nodb:
+            return
+        databases = [self.user_db.database]
+        if self.kcpc is not None:
+            databases.append(self.kcpc.db)
+        try:
+            backups = Backups(databases, SystemClock(), ready=self.wait_until_ready)
+            backups.start()
+        except Exception:
+            logging.exception(
+                'Backups failed to start; the databases will not be copied'
+            )
+            return
+        self.backups = backups
+
     async def _load_kcpc_extension(self, extension: extensions.Extension) -> None:
         """Load a KCPC extension; if that fails, log why and carry on without it.
 
@@ -286,6 +313,9 @@ class TLEBot(commands.Bot):
             )
 
     async def close(self) -> None:
+        # First, while the databases are still open: a copy in progress ends.
+        if self.backups is not None:
+            await self.backups.stop()
         if self.kcpc is not None:
             await self.kcpc.shutdown()
         if self.oauth_server is not None:

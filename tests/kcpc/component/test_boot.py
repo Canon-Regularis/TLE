@@ -37,6 +37,7 @@ from tle.access.service import AccessService, AccessTree
 from tle.access.settings import GuildAccess, decode
 from tle.kcpc import bootstrap
 from tle.kcpc.bot.cog import KcpcCog
+from tle.kcpc.core.backups import Backups
 from tle.kcpc.core.errors import MigrationError
 from tle.kcpc.core.scheduler import ScheduledJob, Scheduler
 from tle.kcpc.core.settings import FeatureSettings
@@ -526,6 +527,7 @@ async def test_setup_hook_starts_things_in_order(
     real_resolve_owners = AccessService.resolve_owners
     real_report_unruled = AccessService.report_unruled
     real_apply_visibility = slash.apply_visibility
+    real_start_backups = Backups.start
 
     async def build_services(*args: Any, **kwargs: Any) -> KcpcServices:
         steps.append('kcpc.build_services')
@@ -562,7 +564,13 @@ async def test_setup_hook_starts_things_in_order(
     monkeypatch.setattr(AccessService, 'load', load)
     monkeypatch.setattr(AccessService, 'resolve_owners', resolve_owners)
     monkeypatch.setattr(AccessService, 'report_unruled', report_unruled)
+
+    def start_backups(backups: Backups) -> None:
+        steps.append('backups.start')
+        real_start_backups(backups)
+
     monkeypatch.setattr('tle.__main__.apply_visibility', apply_visibility)
+    monkeypatch.setattr(Backups, 'start', start_backups)
 
     async with booted(db_path, stubs=stubs):
         pass
@@ -571,7 +579,8 @@ async def test_setup_hook_starts_things_in_order(
     # Then the access settings, and /access and /help, which no extension can
     # switch off. KCPC's services come before the extensions that use them,
     # and kcpc.admin before the features that add their admin commands to
-    # /kcpc. Once every command is in: the owners, whose commands need them,
+    # /kcpc. The backups copy kcpc.db, so they start after KCPC's services.
+    # Once every command is in: the owners, whose commands need them,
     # the report of commands without a rule, and the slash pass, which must
     # come before the sync.
     assert steps == [
@@ -581,6 +590,7 @@ async def test_setup_hook_starts_things_in_order(
         'add_cog Access',
         'add_cog Help',
         'kcpc.build_services',
+        'backups.start',
         *sorted(TLE_MODULES - {LOGGING_MODULE}),
         *(extension.module for extension in KCPC),
         'access.resolve_owners',
@@ -717,6 +727,73 @@ async def test_nodb_is_reported(
 
     assert 'KCPC is disabled with --nodb' in bot_messages(caplog, logging.INFO)
     assert bot_messages(caplog, logging.ERROR) == []
+
+
+# The backups
+
+
+async def test_the_backups_copy_the_database_files_and_stop_first(
+    monkeypatch: pytest.MonkeyPatch, db_path: Path
+) -> None:
+    steps: list[str] = []
+    real_stop = Backups.stop
+    real_shutdown = KcpcServices.shutdown
+
+    async def stop(backups: Backups) -> None:
+        steps.append('backups.stop')
+        await real_stop(backups)
+
+    async def shutdown(services: KcpcServices) -> None:
+        steps.append('kcpc.shutdown')
+        await real_shutdown(services)
+
+    given: dict[str, Any] = {}
+    real_init = Backups.__init__
+
+    def init(backups: Backups, databases: Any, clock: Any, **options: Any) -> None:
+        given.update(databases=list(databases), **options)
+        real_init(backups, databases, clock, **options)
+
+    monkeypatch.setattr(Backups, 'stop', stop)
+    monkeypatch.setattr(KcpcServices, 'shutdown', shutdown)
+    monkeypatch.setattr(Backups, '__init__', init)
+
+    async with booted(db_path) as bot:
+        assert bot.backups is not None
+        assert bot.kcpc is not None
+        assert given == {
+            'databases': [bot.user_db.database, bot.kcpc.db],
+            'ready': bot.wait_until_ready,
+        }
+        # The stand-in user database is in memory, so only kcpc.db is copied,
+        # and only once the bot is ready, which it never is here.
+        assert [status.name for status in bot.backups.status()] == ['kcpc.db']
+        assert not (db_path.parent / 'backups').exists()
+        await bot.close()
+
+    # A copy in progress ends while the databases are still open.
+    assert steps[:2] == ['backups.stop', 'kcpc.shutdown']
+
+
+async def test_there_are_no_backups_under_nodb(db_path: Path) -> None:
+    async with booted(db_path, nodb=True) as bot:
+        assert bot.backups is None
+
+
+async def test_the_bot_boots_when_the_backups_fail_to_start(
+    monkeypatch: pytest.MonkeyPatch, db_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(Backups, 'start', MagicMock(side_effect=RuntimeError('boom')))
+
+    async with booted(db_path) as bot:
+        assert bot.backups is None
+        assert set(bot.extensions) == TLE_MODULES | modules_of(KCPC)
+
+    [record] = bot_records(caplog, logging.ERROR)
+    assert record.getMessage() == (
+        'Backups failed to start; the databases will not be copied'
+    )
+    assert record.exc_info is not None and record.exc_info[0] is RuntimeError
 
 
 async def test_unknown_disabled_extensions_are_reported(
