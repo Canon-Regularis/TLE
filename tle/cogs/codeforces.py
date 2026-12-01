@@ -14,7 +14,7 @@ from tle.util import (
     markdown,
     paginator,
 )
-from tle.util.cache import ContestNotFound, ProblemsetNotCached
+from tle.util.cache import ContestNotFound
 from tle.util.db.user_db_conn import Gitgud
 
 _GITGUD_NO_SKIP_TIME = 3 * 60 * 60
@@ -717,18 +717,14 @@ class Codeforces(commands.Cog):
                 except ContestNotFound:
                     pass
 
+        # A contest without stored problems, recent or bugged, is left out.
+        problem_counts = await self.bot.cf_cache.problemset_cache.get_problem_counts()
         contest_unsolved_pairs: list[tuple[cf.Contest, int, int]] = []
         for contest in contests:
             num_solved = len(subs_by_contest_id[contest.id])
-            try:
-                num_problems = len(
-                    await self.bot.cf_cache.problemset_cache.get_problemset(contest.id)
-                )
-                if 0 < num_solved < num_problems:
-                    contest_unsolved_pairs.append((contest, num_solved, num_problems))
-            except ProblemsetNotCached:
-                # In case of recent contents or cetain bugged contests
-                pass
+            num_problems = problem_counts.get(contest.id, 0)
+            if 0 < num_solved < num_problems:
+                contest_unsolved_pairs.append((contest, num_solved, num_problems))
 
         contest_unsolved_pairs.sort(
             key=lambda p: (p[2] - p[1], -(p[0].startTimeSeconds or 0)),

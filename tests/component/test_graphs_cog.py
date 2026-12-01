@@ -14,7 +14,7 @@ discord.py does before it runs one.
 import asyncio
 import contextlib
 import warnings
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -41,7 +41,7 @@ from tle.cogs.graphs import (
     Graphs,
 )
 from tle.util import codeforces_api as cf
-from tle.util.cache import ContestNotFound, ProblemsetNotCached
+from tle.util.cache import ContestNotFound
 from tle.util.db.user_db_conn import UserDbConn
 
 # Real snowflakes are 64-bit, so use big ones.
@@ -691,14 +691,18 @@ class ExtremesCodeforces:
                 raise ContestNotFound(contest_id)
             return extreme_contest(contest_id)
 
-        async def get_problemset(contest_id: int) -> list[cf.Problem]:
-            if contest_id not in EXTREME_PROBLEMS:
-                raise ProblemsetNotCached(contest_id)
-            return EXTREME_PROBLEMS[contest_id]
+        async def get_problemsets(
+            contest_ids: Iterable[int],
+        ) -> dict[int, list[cf.Problem]]:
+            return {
+                contest_id: EXTREME_PROBLEMS[contest_id]
+                for contest_id in contest_ids
+                if contest_id in EXTREME_PROBLEMS
+            }
 
         bot.cf_cache.contest_cache.get_contest.side_effect = get_contest
-        bot.cf_cache.problemset_cache.get_problemset = AsyncMock(
-            side_effect=get_problemset
+        bot.cf_cache.problemset_cache.get_problemsets = AsyncMock(
+            side_effect=get_problemsets
         )
         # What each plot was drawn from: (contest ID, submissions) by contest.
         self.plotted: list[list[tuple[int, list[cf.Submission]]]] = []

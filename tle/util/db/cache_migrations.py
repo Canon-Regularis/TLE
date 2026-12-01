@@ -91,6 +91,19 @@ async def _adopt_the_schema(db: Database) -> None:
     """)
 
 
+async def _drop_the_duplicate_indexes(db: Database) -> None:
+    """Each repeats the start of another index, which serves its lookups, and
+    each insert into a large table had to update it too.
+    """
+    # The start of UNIQUE (contest_id, handle).
+    await db.execute('DROP INDEX IF EXISTS ix_rating_change_contest_id')
+    # The start of ix_rating_change_handle_time_rating.
+    await db.execute('DROP INDEX IF EXISTS ix_rating_change_handle')
+    # The start of the primary key (contest_id, [index]).
+    await db.execute('DROP INDEX IF EXISTS ix_problem2_contest_id')
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
+    Migration(2, 'drop the duplicate indexes', _drop_the_duplicate_indexes),
 )
