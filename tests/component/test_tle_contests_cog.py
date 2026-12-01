@@ -776,6 +776,57 @@ def data_lines(page: str) -> list[list[str]]:
     ]
 
 
+def nobody_rated() -> Ranklist:
+    """An Educational round's predicted standings, with nobody it rates: all
+    of its contestants are rated 2100 or more.
+    """
+    contest = make_contest('FINISHED')._replace(
+        type='ICPC', name='Educational Codeforces Round 183 (Rated for Div. 2)'
+    )
+    rows = [make_row('tourist', 1, 30, rank=1)]
+    ranklist = Ranklist(contest, [watermelon(contest)], rows, 0.0, is_rated=True)
+    ranklist.predict({})
+    return ranklist
+
+
+async def test_a_ranklist_with_nobody_rated_shows_no_rating_change(
+    cog: Contests, bot: MagicMock, guild: MagicMock
+) -> None:
+    ranklist = nobody_rated()
+    bot.cf_cache.contest_cache.get_contest.return_value = ranklist.contest
+    bot.cf_cache.ranklist_cache.get_ranklist.return_value = ranklist
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    await type(cog).ranklist.callback(cog, ctx, CONTEST_ID, 'tourist')
+
+    *_, standings = ctx.send.await_args_list
+    assert data_lines(standings.args[0]) == [['1', 'tourist:', '1', '30', '+']]
+
+
+async def test_ranklist_plus_official_with_nobody_rated_finds_none_of_the_handles(
+    cog: Contests, bot: MagicMock, guild: MagicMock
+) -> None:
+    ranklist = nobody_rated()
+    ranklist.remove_unofficial_contestants()
+    bot.cf_cache.contest_cache.get_contest.return_value = ranklist.contest
+    cache = bot.cf_cache.ranklist_cache
+    cache.get_ranklist.side_effect = RanklistNotMonitored(ranklist.contest)
+    cache.generate_ranklist = AsyncMock(return_value=ranklist)
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).ranklist.callback(cog, ctx, CONTEST_ID, 'tourist', '+official')
+
+    # +official asks for the standings without those the round doesn't rate.
+    cache.generate_ranklist.assert_awaited_once_with(
+        CONTEST_ID, fetch_changes=True, rated_only=True
+    )
+    assert str(refused.value) == (
+        'None of these handles are in the standings of '
+        '`Educational Codeforces Round 183 (Rated for Div. 2)`.'
+    )
+
+
 async def test_a_member_left_out_of_the_public_standings_shows_their_official_rank(
     cog: Contests, bot: MagicMock, guild: MagicMock
 ) -> None:
