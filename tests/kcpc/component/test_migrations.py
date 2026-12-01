@@ -1,7 +1,9 @@
 """Tests for the kcpc.db migrations and the schemas of migrations 1 to 7."""
 
 import contextlib
+import os
 import sqlite3
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -240,6 +242,20 @@ async def test_upgrade_backs_up_the_previous_version(tmp_path: Path) -> None:
             1,
         )
         assert conn.execute('SELECT job FROM job_state').fetchall() == [('probe',)]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+async def test_only_the_owner_may_read_the_copy_before_an_upgrade(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / 'kcpc.db'
+    db = await open_database(path, [CORE])
+    await db.close()
+
+    db = await open_database(path, [CORE, EXTRA])
+    await db.close()
+
+    assert stat.S_IMODE((tmp_path / 'kcpc.db.v1.bak').stat().st_mode) == 0o600
 
 
 async def test_a_version_1_database_upgrades_to_version_2(tmp_path: Path) -> None:
