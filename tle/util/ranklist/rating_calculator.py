@@ -9,6 +9,10 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.fft import fft, ifft
 
+# The rating that Codeforces' calculation counts a new account at, whose
+# rating changes show an old rating of 0.
+NEW_ACCOUNT_RATING = 1400
+
 
 def intdiv(x: int, y: int) -> int:
     return -(-x // y) if x < 0 else x // y

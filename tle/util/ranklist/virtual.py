@@ -26,7 +26,10 @@ from fractions import Fraction
 from typing import NamedTuple
 
 from tle.util import codeforces_api as cf
-from tle.util.ranklist.rating_calculator import CodeforcesRatingCalculator
+from tle.util.ranklist.rating_calculator import (
+    NEW_ACCOUNT_RATING,
+    CodeforcesRatingCalculator,
+)
 
 # The formats the bot can score: Codeforces' own and ICPC's. IOI's and the
 # others aren't scored.
@@ -38,9 +41,6 @@ PENDING: frozenset[str | None] = frozenset({None, 'TESTING', 'SUBMITTED'})
 NOT_PENALISED = frozenset(
     {'COMPILATION_ERROR', 'FAILED', 'CRASHED', 'INPUT_PREPARATION_CRASHED'}
 )
-# The rating that Codeforces' calculation counts a new account at, whose
-# rating changes show an old rating of 0.
-NEW_ACCOUNT_RATING = 1400
 
 _ACCEPTED = 'OK'
 _VIRTUAL = 'VIRTUAL'
