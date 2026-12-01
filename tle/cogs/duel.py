@@ -20,7 +20,7 @@ from tle.util import (
     paginator,
     table,
 )
-from tle.util.db.user_db_conn import Duel, DuelType, Winner
+from tle.util.db.user_db_conn import Duel, DuelType, DuelistBusyError, Winner
 
 _DUEL_INVALIDATE_TIME = 2 * 60
 _DUEL_EXPIRY_TIME = 5 * 60
@@ -290,12 +290,16 @@ class Dueling(commands.Cog):
         score: float,
         dtype: DuelType,
     ) -> discord.Embed | None:
-        winner_r = await self.bot.user_db.get_duel_rating(winner.id)
-        loser_r = await self.bot.user_db.get_duel_rating(loser.id)
-        delta = round(elo_delta(winner_r, loser_r, score))
-        rc = await self.bot.user_db.complete_duel(
-            duelid, win_status, finish_time, winner.id, loser.id, delta, dtype
-        )
+        user_db = self.bot.user_db
+        # The ratings that the change is reckoned from can't change before it
+        # is made.
+        async with user_db.transaction():
+            winner_r = await user_db.get_duel_rating(winner.id)
+            loser_r = await user_db.get_duel_rating(loser.id)
+            delta = round(elo_delta(winner_r, loser_r, score))
+            rc = await user_db.complete_duel(
+                duelid, win_status, finish_time, winner.id, loser.id, delta, dtype
+            )
         if rc == 0:
             # Its other duelist ended it first, or it was invalidated.
             raise DuelCogError('This duel has already ended.')
@@ -495,9 +499,17 @@ class Dueling(commands.Cog):
         problem = problems[choice]
 
         issue_time = datetime.datetime.now().timestamp()
-        duelid = await self.bot.user_db.create_duel(
-            challenger_id, challengee_id, issue_time, problem, dtype
-        )
+        try:
+            duelid = await self.bot.user_db.create_duel(
+                challenger_id, challengee_id, issue_time, problem, dtype
+            )
+        except DuelistBusyError as busy:
+            # Another challenge was made while Codeforces was asked.
+            if busy.user_id == challenger_id:
+                raise DuelCogError(
+                    f'{ctx.author.mention}, you are currently in a duel!'
+                ) from busy
+            raise DuelCogError(f'{opponent.mention} is currently in a duel!') from busy
 
         ostr = 'an **unofficial**' if unofficial else 'a'
         view = DuelChallengeView(

@@ -2495,20 +2495,21 @@ async def test_a_reset_never_replaces_rows_that_were_not_read(
     good = GuildAccess(frozenset({BOT_CHANNEL_ID}), STAFF_CHANNEL_ID)
     await user_db.set_access_settings(GUILD_ID, encode(good))
     await user_db.set_access_settings(OTHER_GUILD_ID, encode(good))
-    await user_db.conn.execute(
+    await user_db.database.execute(
         "INSERT INTO access_settings (guild_id, settings) VALUES ('not-a-guild', '{}')"
     )
-    await user_db.conn.commit()
     bot.access.use_user_db(user_db)
     await bot.access.load()
 
     with pytest.raises(SettingsUnreadable):
         await bot.access.change(GUILD_ID, GuildAccess.without_limits)
 
-    cursor = await user_db.conn.execute(
-        'SELECT guild_id, settings FROM access_settings ORDER BY guild_id'
-    )
-    rows = [tuple(row) for row in await cursor.fetchall()]
+    rows = [
+        tuple(row)
+        for row in await user_db.database.fetchall(
+            'SELECT guild_id, settings FROM access_settings ORDER BY guild_id'
+        )
+    ]
     assert rows == [
         (str(GUILD_ID), encode(good)),
         (str(OTHER_GUILD_ID), encode(good)),

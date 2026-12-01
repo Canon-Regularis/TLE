@@ -665,9 +665,7 @@ class Starboard(commands.Cog):
         Examples:
             /starboard delete ⭐
         """
-        removed = await self.bot.user_db.remove_starboard_emoji(ctx.guild.id, emoji)
-        cleared = await self.bot.user_db.clear_starboard_channel(ctx.guild.id, emoji)
-        if not removed and not cleared:
+        if not await self.bot.user_db.delete_starboard_emoji(ctx.guild.id, emoji):
             raise StarboardCogError(NOT_ON_STARBOARD_TEXT.format(emoji=emoji))
         await ctx.send(
             embed=discord_common.embed_success(DELETED_TEXT.format(emoji=emoji))

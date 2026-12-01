@@ -21,6 +21,7 @@ import pytest
 from discord.ext import commands
 from discord.ext.commands.view import StringView
 
+from tests.dbfaults import fails_cleanly_at_every_statement
 from tle import constants
 from tle.access.help import describe_cooldown, split_help
 from tle.access.rules import Limit, Who
@@ -42,7 +43,7 @@ MODERATOR_ROLE_ID = 1_300_000_000_000_000_002
 # Members of the server, and members of another server only, with the
 # Codeforces handles they linked in this server.
 ALICE, BOB, CAROL, DAVE, ERIN = (1_400_000_000_000_000_001 + n for n in range(5))
-XAVIER, YVONNE = 1_400_000_000_000_000_101, 1_400_000_000_000_000_102
+XAVIER, YVONNE, ZACK = (1_400_000_000_000_000_101 + n for n in range(3))
 NAMES = {
     ALICE: 'alice',
     BOB: 'bob',
@@ -51,6 +52,7 @@ NAMES = {
     ERIN: 'erin',
     XAVIER: 'xavier',
     YVONNE: 'yvonne',
+    ZACK: 'zack',
 }
 IN_SERVER = (ALICE, BOB, CAROL, DAVE, ERIN)
 # A line of duel ongoing: '[alice](url) vs [bob](url): [problem](url) [1500] 1m 0s'.
@@ -403,6 +405,38 @@ async def test_ending_a_duel_that_already_ended_says_so(
     assert str(refused.value) == 'This duel has already ended.'
 
 
+async def test_a_failure_while_ending_a_duel_changes_nothing(
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    make_user: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The duel's result and both ratings are one change.
+    duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.ONGOING)
+    monkeypatch.setattr(cog, '_get_cf_user', AsyncMock(return_value=make_user()))
+
+    async def end() -> None:
+        await cog._complete_duel(
+            duelid,
+            GUILD_ID,
+            Winner.CHALLENGER,
+            members[ALICE],
+            members[BOB],
+            time.time(),
+            1,
+            DuelType.OFFICIAL,
+        )
+
+    # Two ratings read, then the duel and both ratings written.
+    assert await fails_cleanly_at_every_statement(user_db.database, end) == 5
+    ratings = await user_db.database.fetchall(
+        'SELECT user_id, rating FROM duelist WHERE user_id IN (?, ?)', (ALICE, BOB)
+    )
+    assert sorted(tuple(row) for row in ratings) == [(ALICE, 1530), (BOB, 1470)]
+
+
 # duel recent and duel ongoing: this server's duels only
 
 
@@ -476,7 +510,7 @@ async def ongoing(
     await add_duel(user_db, problem, ALICE, BOB, Duel.ONGOING, start=now - 60)
     await add_duel(user_db, problem, CAROL, DAVE, Duel.ONGOING, start=now - 120)
     await add_duel(user_db, problem, ERIN, XAVIER, Duel.ONGOING, start=now - 180)
-    await add_duel(user_db, problem, YVONNE, XAVIER, Duel.ONGOING, start=now - 240)
+    await add_duel(user_db, problem, YVONNE, ZACK, Duel.ONGOING, start=now - 240)
 
 
 @pytest.mark.usefixtures('ongoing')
@@ -577,8 +611,7 @@ async def test_a_refused_challenge_asks_codeforces_nothing(
     # Codeforces is asked through one limiter for the whole bot, so refused
     # challenges, as repeated ones are, must not queue requests there.
     await add_duel(user_db, problem, ALICE, DAVE, Duel.PENDING)
-    await user_db.conn.execute('DELETE FROM duelist WHERE user_id = ?', (ERIN,))
-    await user_db.conn.commit()
+    await user_db.database.execute('DELETE FROM duelist WHERE user_id = ?', (ERIN,))
     status = AsyncMock(return_value=[])
     monkeypatch.setattr(cf.user, 'status', status)
     monkeypatch.setattr(cf_common, 'resolve_handles', AsyncMock())
@@ -696,6 +729,55 @@ def offer(
     return offer
 
 
+@pytest.mark.parametrize(
+    ('first', 'second', 'refusal'),
+    [
+        ((ALICE, CAROL), (BOB, CAROL), f'<@{CAROL}> is currently in a duel!'),
+        ((ALICE, BOB), (ALICE, CAROL), f'<@{ALICE}>, you are currently in a duel!'),
+    ],
+    ids=['one opponent', 'one challenger'],
+)
+async def test_two_challenges_at_once_with_one_member_make_one_duel(
+    cog: Dueling,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    offer: Callable[..., CountingProblemCache],
+    monkeypatch: pytest.MonkeyPatch,
+    first: tuple[int, int],
+    second: tuple[int, int],
+    refusal: str,
+) -> None:
+    # Both pass the first check before either is stored: Codeforces is asked
+    # in between.
+    offer(2500)
+    both_asked = asyncio.Event()
+    calls = 0
+
+    async def status(*, handle: str) -> list[cf.Submission]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # the second challenge's first question
+            both_asked.set()
+        await both_asked.wait()
+        return []
+
+    monkeypatch.setattr(cf.user, 'status', status)
+    contexts = [make_ctx(members[challenger]) for challenger, _ in (first, second)]
+
+    results = await asyncio.gather(
+        *(
+            type(cog).challenge.callback(cog, ctx, members[opponent], '2500')
+            for ctx, (_, opponent) in zip(contexts, (first, second), strict=False)
+        ),
+        return_exceptions=True,
+    )
+
+    # Either may be first; the other is refused.
+    assert sorted(map(str, results)) == sorted(['None', refusal])
+    assert await stored_duels(user_db) == [('P2500', DuelType.OFFICIAL)]
+    assert sorted(ctx.send.await_count for ctx in contexts) == [0, 1]
+
+
 async def challenge_bob(cog: Dueling, ctx: MagicMock, *args: str) -> None:
     """Challenge Bob with the arguments ``args``."""
     bob = ctx.guild.get_member(BOB)
@@ -704,8 +786,12 @@ async def challenge_bob(cog: Dueling, ctx: MagicMock, *args: str) -> None:
 
 async def stored_duels(user_db: UserDbConn) -> list[tuple[str, DuelType]]:
     """The problem and type of every duel stored."""
-    cursor = await user_db.conn.execute('SELECT problem_name, type FROM duel')
-    return [(name, DuelType(dtype)) for name, dtype in await cursor.fetchall()]
+    return [
+        (name, DuelType(dtype))
+        for name, dtype in await user_db.database.fetchall(
+            'SELECT problem_name, type FROM duel'
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -955,10 +1041,9 @@ def answered(interaction: MagicMock) -> str | None:
 
 
 async def status_of(user_db: UserDbConn, duelid: int) -> Duel:
-    cursor = await user_db.conn.execute(
+    row = await user_db.database.fetchone(
         'SELECT status FROM duel WHERE id = ?', (duelid,)
     )
-    row = await cursor.fetchone()
     assert row is not None
     return Duel(row[0])
 

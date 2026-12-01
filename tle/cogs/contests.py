@@ -184,6 +184,14 @@ async def _send_reminder_at(
     await channel.send(role.mention, embed=embed, allowed_mentions=mentions)
 
 
+def _busy_text(ctx: commands.Context, member_ids: Sequence[str]) -> str:
+    """The refusal of a rated virtual contest whose ``member_ids`` are in one."""
+    busy = ', '.join(
+        ctx.guild.get_member(int(member_id)).mention for member_id in member_ids
+    )
+    return f'Already in a rated virtual contest: {busy}.'
+
+
 class Contests(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot: commands.Bot = bot
@@ -926,6 +934,7 @@ class Contests(commands.Cog):
             raise ContestCogError(
                 'Name the members who take part, yourself included if you do.'
             )
+        members = tuple(dict.fromkeys(members))  # a member named twice, once
         contest = self._get_contest(ctx, contest_id)
         if contest.type not in virtual.SCORABLE_TYPES:
             # The bot couldn't score it. Codeforces wasn't asked anything.
@@ -947,17 +956,13 @@ class Contests(commands.Cog):
             raise ContestCogError(error)
 
         ongoing_vc_member_ids = await self._get_ongoing_vc_participants()
-        this_vc_member_ids = {str(member.id) for member in members}
-        intersection = this_vc_member_ids & ongoing_vc_member_ids
-        if intersection:
-            busy_members = ', '.join(
-                [
-                    ctx.guild.get_member(int(member_id)).mention
-                    for member_id in intersection
-                ]
-            )
-            error = f'Already in a rated virtual contest: {busy_members}.'
-            raise ContestCogError(error)
+        busy = [
+            str(member.id)
+            for member in members
+            if str(member.id) in ongoing_vc_member_ids
+        ]
+        if busy:
+            raise ContestCogError(_busy_text(ctx, busy))
 
         handles = await cf_common.members_to_handles(members, ctx.guild.id)
         visited_contests = await cf_common.get_visited_contests(handles)
@@ -969,13 +974,17 @@ class Contests(commands.Cog):
             )
         start_time = time.time()
         finish_time = start_time + contest.durationSeconds + _RATED_VC_EXTRA_TIME
-        await self.bot.user_db.create_rated_vc(
-            contest_id,
-            start_time,
-            finish_time,
-            ctx.guild.id,
-            [member.id for member in members],
-        )
+        try:
+            await self.bot.user_db.create_rated_vc(
+                contest_id,
+                start_time,
+                finish_time,
+                ctx.guild.id,
+                [member.id for member in members],
+            )
+        except db.RatedVcBusyError as error:
+            # Another one started for them while Codeforces was asked.
+            raise ContestCogError(_busy_text(ctx, error.user_ids)) from error
         title = f'Starting {markdown.escape(contest.name)} for:'
         msg = '\n'.join(
             markdown.link(handle, cf.PROFILE_BASE_URL + handle) for handle in handles
@@ -1142,8 +1151,7 @@ class Contests(commands.Cog):
             # Gone for good: it finishes all the same once every submission
             # is judged, as its members can't start another meanwhile.
             if not running_subs_flag:
-                await self._save_vc_ratings(vc_id, ranklist, handles, member_ids)
-                await self.bot.user_db.finish_rated_vc(vc_id)
+                await self._finish_rated_vc(vc_id, ranklist, handles, member_ids)
                 self.logger.warning(
                     f'Rated virtual contest {vc_id} finished without a post: its '
                     'channel is gone.'
@@ -1172,10 +1180,9 @@ class Contests(commands.Cog):
                 delete_after=_WATCHING_RATED_VC_WAIT_TIME,
             )
             return
-        rating_change_by_handle = await self._save_vc_ratings(
+        rating_change_by_handle = await self._finish_rated_vc(
             vc_id, ranklist, handles, member_ids
         )
-        await self.bot.user_db.finish_rated_vc(vc_id)
         await channel.send(
             embed=await self._make_vc_rating_changes_embed(
                 channel.guild, vc.contest_id, rating_change_by_handle
@@ -1185,38 +1192,32 @@ class Contests(commands.Cog):
             channel, vc.contest_id, handles_shown, ranklist=ranklist, vc=True
         )
 
-    async def _save_vc_ratings(
+    async def _finish_rated_vc(
         self,
         vc_id: int,
         ranklist: rl.Ranklist,
         handles: Sequence[str | None],
         member_ids: Sequence[str],
     ) -> dict[str, Any]:
-        """Save the new ratings that the members of the rated virtual contest
-        ``vc_id``, with ``handles``, earned in ``ranklist``, and take out those
-        who took no part. Returns the rating changes saved, by handle.
+        """Finish the rated virtual contest ``vc_id``, in one transaction: save
+        the new ratings that its members, with ``handles``, earned in
+        ``ranklist``, and take out those who took no part. Returns the rating
+        changes saved, by handle.
 
-        If an earlier try at finishing saved some members' ratings before it
-        failed, those members keep them, as a change counts once, and are left
-        out of what it returns.
+        Members whose rating an earlier finish saved keep it, as a change
+        counts once, and are left out of what it returns.
         """
-        rating_change_by_handle = {}
+        deltas = {
+            member_id: self._get_vc_delta(ranklist, handle)
+            for handle, member_id in zip(handles, member_ids, strict=True)
+        }
+        saved = await self.bot.user_db.record_rated_vc_results(vc_id, deltas)
         RatingChange = namedtuple('RatingChange', 'handle oldRating newRating')
-        for handle, member_id in zip(handles, member_ids, strict=True):
-            history = await self.bot.user_db.get_vc_rating_history(member_id)
-            if any(row.vc_id == vc_id for row in history):
-                continue
-            delta = self._get_vc_delta(ranklist, handle)
-            if delta is None:  # The user did not participate.
-                await self.bot.user_db.remove_last_ratedvc_participation(member_id)
-                continue
-            old_rating = await self.bot.user_db.get_vc_rating(member_id)
-            new_rating = old_rating + delta
-            rating_change_by_handle[handle] = RatingChange(
-                handle=handle, oldRating=old_rating, newRating=new_rating
-            )
-            await self.bot.user_db.update_vc_rating(vc_id, member_id, new_rating)
-        return rating_change_by_handle
+        return {
+            handle: RatingChange(handle, *saved[member_id])
+            for handle, member_id in zip(handles, member_ids, strict=True)
+            if member_id in saved
+        }
 
     @tasks.task_spec(
         name='WatchRatedVCs',
@@ -1287,10 +1288,8 @@ class Contests(commands.Cog):
             /_unregistervc user:@alice
             ;_unregistervc @alice
         """
-        ongoing_vc_member_ids = await self._get_ongoing_vc_participants()
-        if str(user.id) not in ongoing_vc_member_ids:
+        if not await self.bot.user_db.leave_ongoing_rated_vc(str(user.id)):
             raise ContestCogError(f"{user.mention} isn't in a rated virtual contest.")
-        await self.bot.user_db.remove_last_ratedvc_participation(user.id)
         await ctx.send(
             embed=discord_common.embed_success(
                 f'Took {user.mention} out of their rated virtual contest.'
