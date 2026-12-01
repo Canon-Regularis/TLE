@@ -1029,9 +1029,9 @@ the bot's user.
 
 An older version of the bot can't use a database that a newer version has
 upgraded. Recent versions refuse it, and the log names the file and both
-versions: for `user.db` the bot stops, and for `kcpc.db` KCPC stays off. So,
-to go back to an older version, restore the databases as they were before the
-upgrade:
+versions: for `user.db` and `cache.db` the bot stops, and for `kcpc.db` KCPC
+stays off. So, to go back to an older version, restore the databases as they
+were before the upgrade:
 
 1. Stop the bot: `docker compose stop`.
 2. Before checking out the older version, which may not have `tle.restore`,
@@ -1039,7 +1039,8 @@ upgrade:
    the upgrade made, `<database>.v<N>.bak`, where `<N>` is the version before
    the upgrade (the log then said "Backed up … (schema version N)"), or a
    daily copy from before the upgrade. Whatever changed since that copy is
-   lost.
+   lost. `cache.db` has no copies: delete `data/db/cache.db` instead. The older
+   version makes a new one, which fills up again as described above.
 3. Check out the older version.
 4. Rebuild and start the bot: `docker compose up -d --build`.
 

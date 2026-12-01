@@ -141,6 +141,15 @@ next to each, `data/db/backups` by default. It keeps the 7 newest copies of each
 the last copy of each of the 7 latest days. `python -m tle.restore` (`tle/restore.py`)
 puts a copy back while the bot is stopped.
 
+`user.db` refuses a second pending or ongoing duel, or ongoing rated virtual contest,
+for one member: triggers check each new or changed row (migration 3). `create_duel`
+turns the refusal into `DuelistBusyError`; `create_rated_vc` looks for busy members
+first, so that a refusal writes nothing, and raises `RatedVcBusyError`.
+`tests/component/test_query_plans.py` checks that the lookups it lists find their rows
+by an index, and `extra/benchmark_db.py` times them on large files. The duel lookups
+by status alone (recent, ongoing and official duels) still read the whole table; see
+Traps.
+
 ### Background work
 
 | | TLE: `tle/util/tasks.py` | KCPC: `core/scheduler.py` |
@@ -175,6 +184,7 @@ puts a copy back while the bot is stopped.
 | The rating monitor saves, sends the event, then refreshes | A slow refresh was cancelled, and the event with it | Keep this order (`359a06d`) |
 | KCPC serves one club | Its servers share contests and a time zone | Commands that change club contests are the bot owner's |
 | Compose stops the bot with SIGINT | Python as PID 1 ignores SIGTERM | `TLEBot.close` runs on stop |
+| Triggers keep a member to one active duel and one ongoing rated vc (#21) | A unique index can't: a member is the challenger in one duel and the challengee in another, and a vc's status is in another table | Only new or changed rows are checked, so a file that already breaks the rule keeps working |
 | A copy of a database is made with SQLite's backup call, checked, then renamed (#20) | A copy of the file alone misses what is still in its `-wal` file, and a copy cut short must never count | A file named `<name>.<time>.bak` is whole. Restoring moves the old `-wal` aside, as SQLite would apply it to the restored file |
 
 ### Inferred
@@ -229,9 +239,10 @@ site also need a migration, as the tables allow only `codeforces` and `atcoder`.
 **Migration of a database.** For `kcpc.db`, add a module to `core/migrations` and list
 it in `ALL_MIGRATIONS`; for `user.db` or `cache.db`, add a `Migration` to
 `tle/util/db/user_migrations.py` or `cache_migrations.py`. One `db.execute` for each
-statement. Never edit a released one. Update `test_migrations.py` or
-`test_db_migrations.py`. A database newer than the code stops the bot, naming the file
-and both versions.
+statement. Never edit a released one, nor the messages its triggers abort with
+(`user_migrations.DUEL_BUSY`), which the code looks for. Update `test_migrations.py` or
+`test_db_migrations.py`, and `test_query_plans.py` for a new lookup. A database newer
+than the code stops the bot, naming the file and both versions.
 
 **Algorithm topic.** Add an `AlgoTopic` inside its level's group in `algo/catalog.py`.
 Not first or last: `test_algo_cog.py` pins the first two and the last.
@@ -248,6 +259,9 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
   lazily in `discord_common`.
 - **A view must call `component_allowed`.** No test enforces it.
 - **`allowed_mentions` blocks role and @everyone pings** unless a message allows them.
+- **No duel index starts with `status`.** Without statistics, SQLite would pick it for
+  a member's duels and read most of the table. A query matches the expression index
+  on handles only as `UPPER(handle)`.
 
 discord.py:
 
@@ -327,6 +341,7 @@ open.
 | Remove the globals of `codeforces_common` | `tle/util` | The import cycle is the obstacle |
 | Turn on the mypy codes that are off | `pyproject.toml` | One module at a time |
 | Add a health check | `Dockerfile` | Needs a sign of life first; the only HTTP server is optional |
+| Look up the rest without reading whole tables | `tle/util/db/user_db_conn.py`, `tle/cogs` | Left from #21: the duel lookups by status, gudgitters, and the lookups per member in rated vcs, `;vcrating` and `;duel profile`. Also `ANALYZE`, which changes every plan |
 | Keep `logs/`, and copy the backups off the machine | `docker-compose.yaml` | The daily copies are on the same disk as the databases |
 | Let members delete their data | `tle/util/db`, `tle/kcpc/core` | `/unlink atcoder` removes only that link |
 | Test against a real Discord server | `tests` | Needs a test server and token |
