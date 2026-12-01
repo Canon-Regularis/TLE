@@ -76,11 +76,12 @@ of allowed TLE modules, and nothing in KCPC imports `tle.access`.
 2. the databases, caches and events (`codeforces_common.initialize`)
 3. the access settings, `/access` and `/help`
 4. KCPC's services (`bootstrap.build_services`)
-5. TLE's extensions, then KCPC's
-6. the OAuth server, if configured
-7. the bot's owners, the report of commands without a rule, and the pass that
+5. the daily copies of `user.db` and `kcpc.db` (`kcpc/core/backups.py`)
+6. TLE's extensions, then KCPC's
+7. the OAuth server, if configured
+8. the bot's owners, the report of commands without a rule, and the pass that
    hides staff slash commands
-8. the slash command sync
+9. the slash command sync
 
 A TLE extension that fails to load stops the bot. A KCPC extension that fails is
 logged and left out; if KCPC's services fail, all of KCPC is. Three things in KCPC
@@ -88,8 +89,8 @@ can still stop the bot: an error in the `tle.kcpc.core` modules that `config.py`
 and `__main__.py` import, an invalid `KCPC_TIMEZONE`, and a slash command that
 Discord refuses.
 
-`TLEBot.close` stops KCPC, the OAuth server, `user.db`, `cache.db` and the
-connection, in that order. `--nodb` replaces `user.db` with a stand-in, and turns
+`TLEBot.close` stops the backups, KCPC, the OAuth server, `user.db`, `cache.db`
+and the connection, in that order. `--nodb` replaces `user.db` with a stand-in, and turns
 KCPC off.
 
 ### A command
@@ -135,6 +136,11 @@ and ranklists, and the timers of `;remind`. New rating changes send
 | `cache.db` | Codeforces data | numbered migrations | yes, then refill it |
 | `kcpc.db` | KCPC's settings, contests, workshops, AtCoder links, the record of posts | numbered migrations, with a backup before each upgrade | no |
 
+Every day, `kcpc/core/backups.py` copies `user.db` and `kcpc.db` into a `backups` folder
+next to each, `data/db/backups` by default. It keeps the 7 newest copies of each, and
+the last copy of each of the 7 latest days. `python -m tle.restore` (`tle/restore.py`)
+puts a copy back while the bot is stopped.
+
 ### Background work
 
 | | TLE: `tle/util/tasks.py` | KCPC: `core/scheduler.py` |
@@ -169,6 +175,7 @@ and ranklists, and the timers of `;remind`. New rating changes send
 | The rating monitor saves, sends the event, then refreshes | A slow refresh was cancelled, and the event with it | Keep this order (`359a06d`) |
 | KCPC serves one club | Its servers share contests and a time zone | Commands that change club contests are the bot owner's |
 | Compose stops the bot with SIGINT | Python as PID 1 ignores SIGTERM | `TLEBot.close` runs on stop |
+| A copy of a database is made with SQLite's backup call, checked, then renamed (#20) | A copy of the file alone misses what is still in its `-wal` file, and a copy cut short must never count | A file named `<name>.<time>.bak` is whole. Restoring moves the old `-wal` aside, as SQLite would apply it to the restored file |
 
 ### Inferred
 
@@ -320,7 +327,7 @@ open.
 | Remove the globals of `codeforces_common` | `tle/util` | The import cycle is the obstacle |
 | Turn on the mypy codes that are off | `pyproject.toml` | One module at a time |
 | Add a health check | `Dockerfile` | Needs a sign of life first; the only HTTP server is optional |
-| Back up `user.db`, and keep `logs/` | `docker-compose.yaml` | Only `kcpc.db` is backed up, before upgrades |
+| Keep `logs/`, and copy the backups off the machine | `docker-compose.yaml` | The daily copies are on the same disk as the databases |
 | Let members delete their data | `tle/util/db`, `tle/kcpc/core` | `/unlink atcoder` removes only that link |
 | Test against a real Discord server | `tests` | Needs a test server and token |
 
