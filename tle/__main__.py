@@ -19,7 +19,7 @@ from tle.access.help import Help
 from tle.access.service import AccessService, AccessTree
 from tle.access.slash import apply_visibility
 from tle.config import Settings
-from tle.kcpc.core.errors import ConfigError
+from tle.kcpc.core.errors import ConfigError, MigrationError
 from tle.util import codeforces_common as cf_common, db, discord_common
 
 if TYPE_CHECKING:
@@ -334,7 +334,14 @@ def main() -> None:
         command_prefix=commands.when_mentioned_or(';'),
         intents=intents,
     )
-    bot.run(token)
+    try:
+        bot.run(token)
+    except MigrationError as exc:
+        # user.db or cache.db can't be brought up to date: a newer bot made
+        # it, or a migration failed. The message names the file; a failure
+        # comes with its cause. The bot stops, reporting a failure.
+        logging.error(f'Cannot open a database: {exc}', exc_info=exc.__cause__)
+        raise SystemExit(1) from None
 
 
 if __name__ == '__main__':
