@@ -78,13 +78,15 @@ async def link_handle(
     """
     role_to_assign = rank_role_for(guild, user)
     try:
-        await user_db.set_handle(member.id, guild.id, user.handle)
+        # The link and the account it shows, together.
+        async with user_db.transaction():
+            await user_db.set_handle(member.id, guild.id, user.handle)
+            await user_db.cache_cf_user(user)
     except db.UniqueConstraintFailed as exc:
         raise HandleTakenError(
             f'The handle {markdown.code(user.handle)} is already associated with '
             'another user.'
         ) from exc
-    await user_db.cache_cf_user(user)
     await update_member_rank_role(
         member, role_to_assign, reason=reason, user_db=user_db, log=log
     )
