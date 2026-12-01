@@ -187,13 +187,18 @@ class RatingChangesCache:
         self, contest_changes_pairs: list[tuple[cf.Contest, list[cf.RatingChange]]]
     ) -> None:
         """Replace the stored rating changes of each contest in
-        ``contest_changes_pairs`` with its new ones, which have arrived.
+        ``contest_changes_pairs`` with its new ones, which have arrived, in
+        one transaction.
         """
+        if not contest_changes_pairs:
+            return
         # Changes that Codeforces no longer gives, such as those of a handle
         # it removed from the contest, go too.
-        for contest, _ in contest_changes_pairs:
-            await self.cache_master.conn.clear_rating_changes(contest_id=contest.id)
-        await self._save_changes(contest_changes_pairs)
+        rc = await self.cache_master.conn.replace_rating_changes(
+            [contest.id for contest, _ in contest_changes_pairs],
+            [change for _, changes in contest_changes_pairs for change in changes],
+        )
+        self.logger.info(f'Saved {rc} changes to database.')
 
     async def _refresh_handle_cache(self) -> None:
         self.handle_rating_cache = (
