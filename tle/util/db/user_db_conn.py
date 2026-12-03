@@ -14,6 +14,8 @@ from tle.util import codeforces_api as cf
 from tle.util.db import user_migrations
 
 _DEFAULT_VC_RATING = 1500
+# How long a challenge to a duel waits to be accepted, in seconds.
+DUEL_EXPIRY_TIME = 5 * 60
 
 
 class Gitgud(IntEnum):
@@ -437,6 +439,13 @@ class UserDbConn:
         res = await self.database.fetchall(query, (guild_id,))
         return [(int(user_id), handle) for user_id, handle in res]
 
+    async def get_handles_anywhere(self, user_id: int) -> list[str]:
+        """The member's handles in every server, linked now or before they
+        left it.
+        """
+        query = 'SELECT handle FROM user_handle WHERE user_id = ?'
+        return [row.handle for row in await self.database.fetchall(query, (user_id,))]
+
     async def get_cf_users_for_guild(self, guild_id: int) -> list[Any]:
         query = """
             SELECT
@@ -723,7 +732,8 @@ class UserDbConn:
 
     async def check_duel_accept(self, challengee: int) -> Any:
         query = """
-            SELECT id, challenger, problem_name FROM duel
+            SELECT id, challenger, problem_name, contest_id, p_index, expires_at
+            FROM duel
             WHERE challengee = ? AND status == ?
         """
         return await self.database.fetchone(query, (challengee, Duel.PENDING))
@@ -744,7 +754,9 @@ class UserDbConn:
 
     async def check_duel_draw(self, userid: int) -> Any:
         query = """
-            SELECT id, challenger, challengee, start_time, type FROM duel
+            SELECT
+                id, challenger, challengee, start_time, type, draw_offered_by
+            FROM duel
             WHERE (challenger = ? OR challengee = ?) AND status == ?
         """
         return await self.database.fetchone(query, (userid, userid, Duel.ONGOING))
@@ -766,7 +778,8 @@ class UserDbConn:
         prob: Any,
         dtype: int,
     ) -> int:
-        """Store a pending duel; its id.
+        """Store a pending duel, which expires DUEL_EXPIRY_TIME after
+        ``issue_time``; its id.
 
         A member already in a pending or ongoing duel, the challenger first,
         raises ``DuelistBusyError``, and nothing is stored. The database
@@ -775,8 +788,8 @@ class UserDbConn:
         query = """
             INSERT INTO duel (
                 challenger, challengee, issue_time, problem_name, contest_id,
-                p_index, status, type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                p_index, status, type, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         params = (
             challenger,
@@ -787,6 +800,7 @@ class UserDbConn:
             prob.index,
             Duel.PENDING,
             dtype,
+            issue_time + DUEL_EXPIRY_TIME,
         )
         async with self.transaction() as db:
             try:
@@ -800,6 +814,24 @@ class UserDbConn:
                 raise
             assert result.lastrowid is not None
             return result.lastrowid
+
+    async def get_pending_duels(self) -> list[Any]:
+        """Every pending challenge: (id, expires_at)."""
+        # status = 0, as the index of pending duels (migration 4) says: SQLite
+        # then reads that small index rather than the whole table.
+        query = 'SELECT id, expires_at FROM duel WHERE status = 0'
+        return await self.database.fetchall(query)
+
+    async def offer_draw(self, duelid: int, user_id: int) -> int:
+        """Record that ``user_id`` offers a draw in ongoing duel ``duelid``;
+        0 if it isn't ongoing, or a draw is offered already.
+        """
+        query = """
+            UPDATE duel SET draw_offered_by = ?
+            WHERE id = ? AND status = ? AND draw_offered_by IS NULL
+        """
+        result = await self.database.execute(query, (user_id, duelid, Duel.ONGOING))
+        return result.rowcount
 
     async def cancel_duel(self, duelid: int, status: int) -> int:
         query = """
@@ -871,7 +903,9 @@ class UserDbConn:
     async def get_duel_wins(self, userid: int) -> list[Any]:
         query = """
             SELECT
-                start_time, finish_time, problem_name, challenger, challengee FROM duel
+                start_time, finish_time, problem_name, challenger, challengee,
+                contest_id, p_index
+            FROM duel
             WHERE (
                 (challenger = ? AND winner == ?)
                 OR (challengee = ? AND winner == ?)
@@ -885,7 +919,7 @@ class UserDbConn:
         query = """
             SELECT
                 id, start_time, finish_time, problem_name, challenger,
-                challengee, winner
+                challengee, winner, contest_id, p_index
             FROM duel
             WHERE (challengee = ? OR challenger = ?) AND status == ?
             ORDER BY start_time DESC
@@ -908,7 +942,8 @@ class UserDbConn:
         query = """
             SELECT
                 id, start_time, finish_time, problem_name, challenger,
-                challengee, winner FROM duel
+                challengee, winner, contest_id, p_index
+            FROM duel
             WHERE (
                 (challenger = ? AND challengee = ?)
                 OR (challenger = ? AND challengee = ?)
@@ -933,7 +968,9 @@ class UserDbConn:
 
     async def get_ongoing_duels(self) -> list[Any]:
         query = """
-            SELECT start_time, problem_name, challenger, challengee
+            SELECT
+                start_time, problem_name, challenger, challengee, contest_id,
+                p_index
             FROM duel
             WHERE status == ? ORDER BY start_time DESC
         """
@@ -1307,17 +1344,19 @@ class UserDbConn:
         channel_id = await self.database.fetchone(query, (guild_id,))
         return int(channel_id[0]) if channel_id else None
 
-    async def leave_ongoing_rated_vc(self, user_id: str) -> int:
-        """Remove the member from the ongoing rated vc they are in; 0 if they
-        are in none.
+    async def leave_ongoing_rated_vc(self, user_id: str, guild_id: int | str) -> int:
+        """Remove the member from the ongoing rated vc they are in, if it is
+        one of the server ``guild_id``; 0 if they are in none of its.
         """
         query = """
             DELETE FROM rated_vc_users
             WHERE user_id = ? AND vc_id IN (
-                SELECT id FROM rated_vcs WHERE status = ?
+                SELECT id FROM rated_vcs WHERE status = ? AND guild_id = ?
             )
         """
-        result = await self.database.execute(query, (user_id, RatedVC.ONGOING))
+        result = await self.database.execute(
+            query, (user_id, RatedVC.ONGOING, str(guild_id))
+        )
         return result.rowcount
 
     # Access settings

@@ -150,6 +150,13 @@ by an index, and `extra/benchmark_db.py` times them on large files. The duel loo
 by status alone (recent, ongoing and official duels) still read the whole table; see
 Traps.
 
+Each duel stores when its challenge expires and who offered a draw (migration 4), so a
+restart keeps both. When the duel cog loads, it expires the challenges whose time ran
+out and times the others; their buttons are gone, but their commands work. Duels are
+shared by every server, so a duel command looks up everything that can be missing,
+members, handles and the problem, before it writes, and shows someone who isn't a
+member by the handle they linked in the server, else by their ID.
+
 ### Background work
 
 | | TLE: `tle/util/tasks.py` | KCPC: `core/scheduler.py` |
@@ -261,7 +268,8 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
 - **`allowed_mentions` blocks role and @everyone pings** unless a message allows them.
 - **No duel index starts with `status`.** Without statistics, SQLite would pick it for
   a member's duels and read most of the table. A query matches the expression index
-  on handles only as `UPPER(handle)`.
+  on handles only as `UPPER(handle)`, and the index of pending duels only when the
+  status asked for is 0.
 
 discord.py:
 
@@ -320,8 +328,6 @@ open.
 | Add an algorithm topic | `features/algo/catalog.py` | See the recipe |
 | Add a clist.by site | `features/contests/sources.py` | Needs a free clist.by key to try |
 | Let admins set `reminder_minutes` | `features/contests/cog.py`, `features/workshops/cog.py` | The engine already uses the setting; copy `start-posts` |
-| Expire old duel challenges at start | `tle/cogs/duel.py` | After a restart their buttons are dead, but they still block both members |
-| Keep draw offers after a restart | `tle/cogs/duel.py` | A new table is enough |
 | Make `;meta git` work in Docker | `tle/cogs/meta.py`, `Dockerfile` | The image has no git and no repository |
 | Write module docstrings | `tle/cogs`, `tle/util` | A good way to learn the code |
 | Set ruff's target to `py310` | `ruff.toml` | The project supports Python 3.10 |
@@ -341,6 +347,7 @@ open.
 | Remove the globals of `codeforces_common` | `tle/util` | The import cycle is the obstacle |
 | Turn on the mypy codes that are off | `pyproject.toml` | One module at a time |
 | Add a health check | `Dockerfile` | Needs a sign of life first; the only HTTP server is optional |
+| Keep rated virtual contests working when a member leaves or a contest disappears | `tle/cogs/contests.py` | Left from #22: the results post leaves out members who left, and a contest gone from the cache stalls its watcher |
 | Look up the rest without reading whole tables | `tle/util/db/user_db_conn.py`, `tle/cogs` | Left from #21: the duel lookups by status, gudgitters, and the lookups per member in rated vcs, `;vcrating` and `;duel profile`. Also `ANALYZE`, which changes every plan |
 | Keep `logs/`, and copy the backups off the machine | `docker-compose.yaml` | The daily copies are on the same disk as the databases |
 | Let members delete their data | `tle/util/db`, `tle/kcpc/core` | `/unlink atcoder` removes only that link |

@@ -43,12 +43,12 @@
 ### ~~CRIT-03: Synchronous SQLite Blocking the Event Loop~~ (RESOLVED)
 **Status:** Fixed in Step 3. Migrated both `user_db_conn.py` and `cache_db_conn.py` from `sqlite3` to `aiosqlite`. All methods are now async, all callers updated to `await`.
 
-### CRIT-04: In-Memory State Lost on Restart (PARTIALLY RESOLVED)
+### ~~CRIT-04: In-Memory State Lost on Restart~~ (RESOLVED)
 **File:** `tle/cogs/duel.py:456-479` (draw_offers), `tle/cogs/starboard.py` (locks)
 **Severity:** Critical
 **Description:** Duel draw offers (`self.draw_offers = {}`) are stored only in memory. If the bot restarts during a duel, draw state is lost. Similarly, starboard guild locks accumulate without cleanup.
 **Impact:** Data loss on restart, inconsistent game state, potential memory leak from unbounded lock dict.
-**Status:** Starboard locks bounded with LRU dict (maxsize=256) in Step 4. Duel draw persistence deferred to Step 9 (schema-breaking).
+**Status:** Starboard locks bounded with LRU dict (maxsize=256) in Step 4. Draw offers are stored in the duel table since #22.
 
 ---
 
@@ -446,8 +446,8 @@ These issues must be addressed when migrating from discord.py 1.7.3 to 2.x:
 | Line | Issue | Severity |
 |------|-------|----------|
 | ~244 | 5-minute `asyncio.sleep()` blocking pattern | Medium |
-| ~456-479 | `draw_offers` dict not persisted | High |
-| ~571-572 | No cleanup of expired draw offers | Medium |
+| ~~456-479~~ | ~~`draw_offers` dict not persisted~~ (fixed in #22: stored with the duel) | ~~High~~ |
+| ~~571-572~~ | ~~No cleanup of expired draw offers~~ (fixed in #22: an offer ends with its duel) | ~~Medium~~ |
 | ~213-216 | Double `randrange` loop for problem selection is inefficient | Low |
 
 ### `tle/cogs/graphs.py`

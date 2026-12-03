@@ -1,15 +1,24 @@
-"""Tests for DuelChallengeView in tle.cogs.duel."""
+"""Tests for DuelChallengeView in tle.cogs.duel.
+
+Each button checks who pressed it, then hands the challenge to the cog (its
+flows are tested with the cog, in tests/component/test_duel_cog.py). The view's
+timeout only disables the buttons: the cog expires the challenge itself.
+"""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
 from discord.ext import commands
 
-from tle.cogs.duel import DuelChallengeView
+from tle.cogs.duel import DuelChallengeView, DuelCogError
+from tle.util import codeforces_api as cf
 from tle.util.db.user_db_conn import Duel
+from tle.util.discord_common import embed_alert
 
+PROBLEM = cf.Problem(100, None, 'A', 'Test Problem', 'PROGRAMMING', None, 1500, [])
+EXPIRES_AT = 1_000_300.0
 # Each button, the command whose access rule it follows, the duelist it is
 # for, and what anyone else who presses it is told.
 BUTTONS = [
@@ -20,26 +29,27 @@ BUTTONS = [
 
 
 def _make_view(timeout=300):
-    bot = MagicMock()
-    bot.user_db = AsyncMock()
-    view = DuelChallengeView(
-        bot=bot,
-        duelid=42,
-        challenger_id=1001,
-        challengee_id=2002,
-        problem_name='A. Test Problem',
+    cog = MagicMock()
+    cog.accept_challenge = AsyncMock()
+    cog.end_challenge = AsyncMock()
+    return DuelChallengeView(
+        cog,
+        42,
+        1001,
+        2002,
+        PROBLEM,
+        expires_at=EXPIRES_AT,
         timeout=timeout,
     )
-    return view
 
 
-def _make_interaction(user_id, guild=None, channel=None):
+def _make_interaction(user_id):
     interaction = MagicMock()
     interaction.user = MagicMock()
     interaction.user.id = user_id
     interaction.response = AsyncMock()
-    interaction.guild = guild or MagicMock()
-    interaction.channel = channel or AsyncMock()
+    interaction.guild = MagicMock()
+    interaction.channel = AsyncMock()
     # A bot without an access service, which lets every press through.
     interaction.client = MagicMock(spec=commands.Bot)
     return interaction
@@ -61,7 +71,8 @@ class TestDuelChallengeViewInit:
         assert view.duelid == 42
         assert view.challenger_id == 1001
         assert view.challengee_id == 2002
-        assert view.problem_name == 'A. Test Problem'
+        assert view.problem == PROBLEM
+        assert view.expires_at == EXPIRES_AT
         assert view.message is None
 
     async def test_has_three_buttons(self):
@@ -86,257 +97,119 @@ class TestDuelChallengeViewInit:
         assert styles['Withdraw'] == discord.ButtonStyle.secondary
 
 
-class TestAcceptButton:
-    async def test_rejects_wrong_user(self):
+class TestWhoMayPress:
+    @pytest.mark.parametrize(('button', 'command', 'user_id', 'other'), BUTTONS)
+    @pytest.mark.parametrize('presser', [9999, 'the other duelist'])
+    async def test_anyone_but_its_duelist_is_told_so(
+        self, button, command, user_id, other, presser
+    ):
         view = _make_view()
-        interaction = _make_interaction(user_id=9999)
+        if presser == 'the other duelist':
+            presser = 1001 if user_id == 2002 else 2002
+        interaction = _make_interaction(user_id=presser)
 
-        await view.accept_button.callback(interaction)
+        await getattr(view, button).callback(interaction)
 
         interaction.response.send_message.assert_awaited_once_with(
-            'Only the challenged user can accept.',
-            ephemeral=True,
+            other, ephemeral=True
         )
-
-    async def test_rejects_challenger(self):
-        view = _make_view()
-        interaction = _make_interaction(user_id=1001)
-
-        await view.accept_button.callback(interaction)
-
-        interaction.response.send_message.assert_awaited_once_with(
-            'Only the challenged user can accept.',
-            ephemeral=True,
-        )
-
-    async def test_accepts_and_disables_buttons(self):
-        view = _make_view()
-        view.bot.user_db.start_duel.return_value = 1
-        problem = MagicMock()
-        problem.index = 'A'
-        problem.name = 'Test Problem'
-        problem.url = 'https://example.com'
-        problem.rating = 1500
-        problem.contestId = 100
-        contest = MagicMock()
-        contest.name = 'Test Contest'
-        view.bot.cf_cache.problem_cache.problem_by_name = {
-            'A. Test Problem': problem,
-        }
-        view.bot.cf_cache.contest_cache.get_contest.return_value = contest
-
-        guild = MagicMock()
-        guild.get_member.return_value = MagicMock(mention='@user')
-        channel = AsyncMock()
-        interaction = _make_interaction(
-            user_id=2002,
-            guild=guild,
-            channel=channel,
-        )
-
-        with patch('tle.cogs.duel.asyncio.sleep', new_callable=AsyncMock):
-            await view.accept_button.callback(interaction)
-
-        interaction.response.edit_message.assert_awaited_once()
-        for item in view.children:
-            assert item.disabled is True
-
-    async def test_handles_start_duel_failure(self):
-        view = _make_view()
-        view.bot.user_db.start_duel.return_value = 0
-
-        guild = MagicMock()
-        guild.get_member.return_value = MagicMock(mention='@user')
-        channel = AsyncMock()
-        interaction = _make_interaction(
-            user_id=2002,
-            guild=guild,
-            channel=channel,
-        )
-
-        with patch('tle.cogs.duel.asyncio.sleep', new_callable=AsyncMock):
-            await view.accept_button.callback(interaction)
-
-        # Should send error about unable to start
-        calls = channel.send.call_args_list
-        assert any('Unable to start' in str(call) for call in calls)
+        view.cog.accept_challenge.assert_not_awaited()
+        view.cog.end_challenge.assert_not_awaited()
+        assert not any(item.disabled for item in view.children)
 
 
-class TestDeclineButton:
-    async def test_rejects_wrong_user(self):
-        view = _make_view()
-        interaction = _make_interaction(user_id=9999)
-
-        await view.decline_button.callback(interaction)
-
-        interaction.response.send_message.assert_awaited_once_with(
-            'Only the challenged user can decline.',
-            ephemeral=True,
-        )
-
-    async def test_rejects_challenger(self):
-        view = _make_view()
-        interaction = _make_interaction(user_id=1001)
-
-        await view.decline_button.callback(interaction)
-
-        interaction.response.send_message.assert_awaited_once_with(
-            'Only the challenged user can decline.',
-            ephemeral=True,
-        )
-
-    async def test_decline_cancels_duel(self):
-        view = _make_view()
-        view.bot.user_db.cancel_duel.return_value = 1
-
-        guild = MagicMock()
-        guild.get_member.return_value = MagicMock(mention='@user')
-        channel = AsyncMock()
-        interaction = _make_interaction(
-            user_id=2002,
-            guild=guild,
-            channel=channel,
-        )
-
-        await view.decline_button.callback(interaction)
-
-        view.bot.user_db.cancel_duel.assert_awaited_once_with(42, Duel.DECLINED)
-        interaction.response.edit_message.assert_awaited_once()
-        for item in view.children:
-            assert item.disabled is True
-
-    async def test_decline_already_resolved(self):
-        view = _make_view()
-        view.bot.user_db.cancel_duel.return_value = 0
-
-        guild = MagicMock()
-        guild.get_member.return_value = MagicMock(mention='@user')
-        channel = AsyncMock()
-        interaction = _make_interaction(
-            user_id=2002,
-            guild=guild,
-            channel=channel,
-        )
-
-        await view.decline_button.callback(interaction)
-
-        channel.send.assert_awaited_with('This duel has already been resolved.')
-
-
-class TestWithdrawButton:
-    async def test_rejects_wrong_user(self):
-        view = _make_view()
-        interaction = _make_interaction(user_id=9999)
-
-        await view.withdraw_button.callback(interaction)
-
-        interaction.response.send_message.assert_awaited_once_with(
-            'Only the challenger can withdraw.',
-            ephemeral=True,
-        )
-
-    async def test_rejects_challengee(self):
+class TestEachButtonDoesWhatItsCommandDoes:
+    async def test_accept_starts_the_duel_through_the_cog(self):
         view = _make_view()
         interaction = _make_interaction(user_id=2002)
 
-        await view.withdraw_button.callback(interaction)
+        await view.accept_button.callback(interaction)
 
-        interaction.response.send_message.assert_awaited_once_with(
-            'Only the challenger can withdraw.',
-            ephemeral=True,
+        interaction.response.edit_message.assert_awaited_once_with(view=view)
+        assert all(item.disabled for item in view.children)
+        view.cog.accept_challenge.assert_awaited_once_with(
+            interaction.guild,
+            42,
+            1001,
+            2002,
+            PROBLEM,
+            EXPIRES_AT,
+            interaction.channel.send,
         )
 
-    async def test_withdraw_cancels_duel(self):
+    @pytest.mark.parametrize(
+        ('button', 'user_id', 'status'),
+        [
+            ('decline_button', 2002, Duel.DECLINED),
+            ('withdraw_button', 1001, Duel.WITHDRAWN),
+        ],
+    )
+    async def test_decline_and_withdraw_end_it_through_the_cog(
+        self, button, user_id, status
+    ):
         view = _make_view()
-        view.bot.user_db.cancel_duel.return_value = 1
+        interaction = _make_interaction(user_id=user_id)
 
-        guild = MagicMock()
-        guild.get_member.return_value = MagicMock(mention='@user')
-        channel = AsyncMock()
-        interaction = _make_interaction(
-            user_id=1001,
-            guild=guild,
-            channel=channel,
+        await getattr(view, button).callback(interaction)
+
+        interaction.response.edit_message.assert_awaited_once_with(view=view)
+        assert all(item.disabled for item in view.children)
+        view.cog.end_challenge.assert_awaited_once_with(
+            interaction.guild, 42, 1001, 2002, status, interaction.channel.send
         )
 
-        await view.withdraw_button.callback(interaction)
-
-        view.bot.user_db.cancel_duel.assert_awaited_once_with(42, Duel.WITHDRAWN)
-        interaction.response.edit_message.assert_awaited_once()
-        for item in view.children:
-            assert item.disabled is True
-
-    async def test_withdraw_already_resolved(self):
+    @pytest.mark.parametrize(('button', 'command', 'user_id', 'other'), BUTTONS)
+    async def test_a_refusal_is_posted_as_its_command_would(
+        self, button, command, user_id, other
+    ):
         view = _make_view()
-        view.bot.user_db.cancel_duel.return_value = 0
+        refused = DuelCogError('This duel has already been resolved.')
+        view.cog.accept_challenge.side_effect = refused
+        view.cog.end_challenge.side_effect = refused
+        interaction = _make_interaction(user_id=user_id)
 
-        guild = MagicMock()
-        guild.get_member.return_value = MagicMock(mention='@user')
-        channel = AsyncMock()
-        interaction = _make_interaction(
-            user_id=1001,
-            guild=guild,
-            channel=channel,
-        )
+        await getattr(view, button).callback(interaction)
 
-        await view.withdraw_button.callback(interaction)
-
-        channel.send.assert_awaited_with('This duel has already been resolved.')
+        interaction.channel.send.assert_awaited_once()
+        embed = interaction.channel.send.await_args.kwargs['embed']
+        assert embed.to_dict() == embed_alert(refused).to_dict()
 
 
 class TestOnTimeout:
-    async def test_disables_buttons_and_expires_duel(self):
+    async def test_only_disables_the_buttons(self):
         view = _make_view()
-        view.bot.user_db.cancel_duel.return_value = 1
         message = AsyncMock()
-        message.guild = MagicMock()
-        message.guild.get_member.return_value = MagicMock(mention='@user')
-        message.channel = AsyncMock()
         view.message = message
 
         await view.on_timeout()
 
-        for item in view.children:
-            assert item.disabled is True
+        assert all(item.disabled for item in view.children)
         message.edit.assert_awaited_once_with(view=view)
-        view.bot.user_db.cancel_duel.assert_awaited_once_with(42, Duel.EXPIRED)
-        message.channel.send.assert_awaited_once()
-
-    async def test_timeout_no_message(self):
-        view = _make_view()
-        view.bot.user_db.cancel_duel.return_value = 0
-
-        # Should not raise when message is None
-        await view.on_timeout()
-
-        for item in view.children:
-            assert item.disabled is True
-
-    async def test_timeout_handles_not_found(self):
-        view = _make_view()
-        view.bot.user_db.cancel_duel.return_value = 0
-        message = AsyncMock()
-        message.edit.side_effect = discord.NotFound(
-            MagicMock(status=404),
-            'Not found',
-        )
-        view.message = message
-
-        # Should not raise
-        await view.on_timeout()
-
-    async def test_timeout_already_resolved_no_alert(self):
-        view = _make_view()
-        view.bot.user_db.cancel_duel.return_value = 0
-        message = AsyncMock()
-        message.guild = MagicMock()
-        message.channel = AsyncMock()
-        view.message = message
-
-        await view.on_timeout()
-
-        # cancel_duel returned 0, so no expiry alert
+        # The cog expires the challenge, and says so.
         message.channel.send.assert_not_awaited()
+        view.cog.end_challenge.assert_not_awaited()
+
+    async def test_without_a_message(self):
+        view = _make_view()
+
+        await view.on_timeout()
+
+        assert all(item.disabled for item in view.children)
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            discord.NotFound(MagicMock(status=404), 'Not found'),
+            discord.HTTPException(MagicMock(status=500), 'Server error'),
+        ],
+        ids=['deleted', 'Discord failed'],
+    )
+    async def test_a_message_that_cant_be_edited_is_left(self, error):
+        view = _make_view()
+        view.message = AsyncMock()
+        view.message.edit.side_effect = error
+
+        await view.on_timeout()  # raises nothing
 
 
 class TestButtonsAskTheAccessRules:
@@ -353,16 +226,15 @@ class TestButtonsAskTheAccessRules:
         interaction = _make_interaction(user_id=user_id)
         access = _with_access(interaction, allowed=False)
 
-        with patch('tle.cogs.duel.asyncio.sleep', new_callable=AsyncMock):
-            await getattr(view, button).callback(interaction)
+        await getattr(view, button).callback(interaction)
 
         access.component_allowed.assert_awaited_once_with(interaction, command)
         # The service has answered the press; the button adds nothing.
         interaction.response.send_message.assert_not_awaited()
         interaction.response.edit_message.assert_not_awaited()
         interaction.channel.send.assert_not_awaited()
-        view.bot.user_db.start_duel.assert_not_awaited()
-        view.bot.user_db.cancel_duel.assert_not_awaited()
+        view.cog.accept_challenge.assert_not_awaited()
+        view.cog.end_challenge.assert_not_awaited()
         assert not any(item.disabled for item in view.children)
 
     @pytest.mark.parametrize(('button', 'command', 'user_id', 'other'), BUTTONS)

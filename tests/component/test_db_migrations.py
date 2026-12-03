@@ -352,9 +352,12 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         ('unversioned', user_migrations.MIGRATIONS[:1], 24),
         ('at version 1', user_migrations.MIGRATIONS[:2], 6),
         # The version read, then the table, 13 statements and the version row.
-        ('at version 2', user_migrations.MIGRATIONS, 17),
+        ('at version 2', user_migrations.MIGRATIONS[:3], 17),
+        # The version read, then the table; a look for each of the 2 columns,
+        # each added, the expiry of pending duels, the index; the version row.
+        ('at version 3', user_migrations.MIGRATIONS, 10),
     ],
-    ids=['1 on an old file', '1 on a file just before versions', '2', '3'],
+    ids=['1 on an old file', '1 on a file just before versions', '2', '3', '4'],
 )
 async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
     tmp_path: Path, make: str, migrations: Any, statements: int
@@ -407,6 +410,31 @@ async def test_a_failed_cache_db_migration_leaves_the_file_as_it_was(
         assert await schema_version(db) == len(migrations)
     finally:
         await db.close()
+
+
+async def test_pending_challenges_get_the_expiry_they_had(tmp_path: Path) -> None:
+    path = tmp_path / 'user.db'
+    load(USER_DB_BEFORE_VERSIONS, path)
+    db = await bare(path)
+    try:
+        await migrate(db, user_migrations.MIGRATIONS[:3])
+        for challenger, status in ((1, 0), (3, 4), (5, 5)):  # pending, ongoing, done
+            await db.execute(
+                'INSERT INTO duel (challenger, challengee, issue_time, status)'
+                ' VALUES (?, ?, 1000, ?)',
+                (challenger, challenger + 1, status),
+            )
+    finally:
+        await db.close()
+
+    await open_and_close(UserDbConn(str(path)))
+
+    with closing(sqlite3.connect(path)) as conn:
+        rows = conn.execute(
+            'SELECT status, expires_at, draw_offered_by FROM duel ORDER BY id'
+        ).fetchall()
+    # The 5 minutes a challenge had; nothing for the others.
+    assert rows == [(0, 1300.0, None), (4, None, None), (5, None, None)]
 
 
 async def test_a_cache_db_loses_the_duplicate_indexes(tmp_path: Path) -> None:

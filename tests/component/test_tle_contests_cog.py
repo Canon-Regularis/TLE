@@ -1243,7 +1243,9 @@ async def test_unregistervc_takes_a_member_out_of_their_ongoing_contest_only(
 
     with pytest.raises(ContestCogError) as refused:
         await type(cog)._unregistervc.callback(cog, ctx, alice)
-    assert str(refused.value) == f"<@{MEMBER_ID}> isn't in a rated virtual contest."
+    assert str(refused.value) == (
+        f"<@{MEMBER_ID}> isn't in a rated virtual contest of this server."
+    )
 
     new = await user_db.create_rated_vc(CONTEST_ID, 2.0, 3.0, GUILD_ID, [MEMBER_ID])
     await type(cog)._unregistervc.callback(cog, ctx, alice)
@@ -1251,6 +1253,24 @@ async def test_unregistervc_takes_a_member_out_of_their_ongoing_contest_only(
     assert await user_db.get_rated_vc_user_ids(new) == []
     # The finished contest's rating stays.
     assert await vc_rating(user_db, MEMBER_ID) == 1600
+
+
+async def test_unregistervc_leaves_another_servers_contest_alone(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock
+) -> None:
+    alice = make_member()
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
+    elsewhere = await user_db.create_rated_vc(
+        CONTEST_ID, 0.0, 1.0, GUILD_ID + 1, [MEMBER_ID]
+    )
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog)._unregistervc.callback(cog, ctx, alice)
+
+    assert str(refused.value) == (
+        f"<@{MEMBER_ID}> isn't in a rated virtual contest of this server."
+    )
+    assert await user_db.get_rated_vc_user_ids(elsewhere) == [str(MEMBER_ID)]
 
 
 @pytest.fixture
@@ -1296,6 +1316,40 @@ async def test_vcratings_defers_its_answer_before_finding_the_members(
     await type(cog).vcratings.callback(cog, ctx)
 
     assert steps == ['typing', 'found a member', 'typed', 'answered']
+
+
+@pytest.mark.usefixtures('rated')
+async def test_vcratings_leaves_out_a_member_who_left(
+    cog: Contests,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Bob left while the bot was down: his handle is still marked active.
+    vc_id = await user_db.create_rated_vc(CONTEST_ID, 2.0, 3.0, GUILD_ID, [OTHER_ID])
+    await user_db.set_handle(OTHER_ID, GUILD_ID, 'petr')
+    await user_db.record_rated_vc_results(vc_id, {str(OTHER_ID): 40})
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    async def find(ctx: Any, argument: str) -> MagicMock:
+        if int(argument) == OTHER_ID:
+            raise commands.MemberNotFound(argument)
+        return make_member()
+
+    cog.member_converter = MagicMock(convert=AsyncMock(side_effect=find))
+    pages: list[Any] = []
+
+    async def paginate(channel: Any, given: list[Any], **kwargs: Any) -> None:
+        pages.extend(given)
+
+    monkeypatch.setattr(contests.paginator, 'paginate', paginate)
+
+    await type(cog).vcratings.callback(cog, ctx)
+
+    # Alice alone, rather than a failure.
+    [(_, embed)] = pages
+    assert 'tourist' in embed.description
+    assert 'petr' not in embed.description
 
 
 @pytest.mark.usefixtures('rated')
