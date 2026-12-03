@@ -169,6 +169,20 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
         None,
     ),
     (
+        'get_pending_duels',
+        lambda db: db.get_pending_duels(),
+        'ix_duel_pending_expires_at',
+        # Every pending duel: the whole of that small index, never the table.
+        r'USING COVERING INDEX ix_duel_pending_expires_at',
+    ),
+    ('offer_draw', lambda db: db.offer_draw(1, 2), 'INTEGER PRIMARY KEY', None),
+    (
+        'get_handles_anywhere',
+        lambda db: db.get_handles_anywhere(1),
+        'sqlite_autoindex_user_handle_1',
+        None,
+    ),
+    (
         'get_ongoing_rated_vc_ids',
         lambda db: db.get_ongoing_rated_vc_ids(),
         'ix_rated_vcs_status',
@@ -188,7 +202,7 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'leave_ongoing_rated_vc',
-        lambda db: db.leave_ongoing_rated_vc('1'),
+        lambda db: db.leave_ongoing_rated_vc('1', 1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),

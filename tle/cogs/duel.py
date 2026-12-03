@@ -1,8 +1,10 @@
 import asyncio
-import datetime
+import logging
 import random
+import time
 from collections import defaultdict, namedtuple
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any, cast
 
 import discord
@@ -20,10 +22,23 @@ from tle.util import (
     paginator,
     table,
 )
-from tle.util.db.user_db_conn import Duel, DuelType, DuelistBusyError, Winner
+from tle.util.cache import ContestNotFound
+from tle.util.db.user_db_conn import (
+    DUEL_EXPIRY_TIME,
+    DatabaseDisabledError,
+    Duel,
+    DuelType,
+    DuelistBusyError,
+    Winner,
+)
+
+logger = logging.getLogger(__name__)
 
 _DUEL_INVALIDATE_TIME = 2 * 60
-_DUEL_EXPIRY_TIME = 5 * 60
+_DUEL_EXPIRY_TIME = DUEL_EXPIRY_TIME
+# How long after a challenge is accepted its duel starts, in seconds.
+_DUEL_START_DELAY = 15
+_NOT_PENDING = 'This challenge was already accepted, declined, withdrawn or expired.'
 _DUEL_RATING_DELTA = -400
 _DUEL_NO_DRAW_TIME = 10 * 60
 _ELO_CONSTANT = 60
@@ -107,6 +122,86 @@ def _are_members(guild: discord.Guild, *user_ids: int) -> bool:
     return all(guild.get_member(user_id) is not None for user_id in user_ids)
 
 
+@dataclass(frozen=True)
+class _Duelist:
+    """A duelist as a server shows them: a member of it, or someone who left it
+    or is only in another server, by the handle they linked in it (kept after
+    they leave), else by their ID. Never a mention of someone who isn't a
+    member, so no one is pinged.
+    """
+
+    user_id: int
+    member: discord.Member | None
+    handle: str | None
+
+    @property
+    def link(self) -> str:
+        """Their handle, linked to their Codeforces profile; else, for a
+        member, their name; else their ID.
+        """
+        if self.handle is not None:
+            return markdown.link(self.handle, cf.PROFILE_BASE_URL + self.handle)
+        if self.member is not None:
+            return markdown.escape(self.member.display_name)
+        return f'member {self.user_id}'
+
+    @property
+    def mention(self) -> str:
+        """A mention of a member of the server; else ``link``."""
+        return self.member.mention if self.member is not None else self.link
+
+    @property
+    def name(self) -> str:
+        """Plain text, for an embed field's name or a table."""
+        if self.member is not None:
+            return self.member.display_name
+        return self.handle if self.handle is not None else f'member {self.user_id}'
+
+
+def _duel_problem(
+    bot: commands.Bot, name: str, contest_id: int | None, index: Any
+) -> cf.Problem:
+    """The problem of a duel: from the cache, or, if the cache no longer has
+    it, from what the duel stored, without a rating.
+    """
+    problem: cf.Problem | None = bot.cf_cache.problem_cache.problem_by_name.get(name)
+    if problem is not None:
+        return problem
+    # The index is stored in a column of numbers, but is text, such as 'A'.
+    return cf.Problem(contest_id, None, str(index), name, 'PROGRAMMING', None, None, [])
+
+
+def _problem_link(problem: cf.Problem, *, bold: bool = False) -> str:
+    """The problem's name, linked to it, with its rating if it has one."""
+    if problem.contestId is None:
+        shown = markdown.escape(problem.name)
+    else:
+        shown = markdown.link(problem.name, problem.url)
+    if bold:
+        shown = f'**{shown}**'
+    return shown if problem.rating is None else f'{shown} [{problem.rating}]'
+
+
+def _problem_embed(bot: commands.Bot, problem: cf.Problem) -> discord.Embed:
+    """The embed that starts a duel: the problem, its contest and rating, each
+    if it is known.
+    """
+    title = markdown.escape(f'{problem.index}. {problem.name}')
+    try:
+        contest = bot.cf_cache.contest_cache.get_contest(problem.contestId)
+    except ContestNotFound:
+        description = None
+    else:
+        description = markdown.escape(contest.name)
+    embed = discord.Embed(title=title, url=problem.url, description=description)
+    if problem.rating is not None:
+        embed.add_field(name='Rating', value=problem.rating)
+    return embed
+
+
+Send = Callable[..., Awaitable[Any]]
+
+
 async def _button_allowed(interaction: discord.Interaction, command: str) -> bool:
     """Whether the access rules let the member press a button of ``command``,
     such as 'duel accept'; if not, the access service has told them why.
@@ -125,25 +220,30 @@ class DuelChallengeView(discord.ui.View):
     Each button counts as its command (duel accept, duel decline or duel
     withdraw) for the access rules: who may use it, and whether this server
     switched it off. Channels don't count, as the challenge was posted where
-    duels are allowed.
+    duels are allowed. Each does what its command does, through the cog.
+
+    Only the buttons time out here: the cog expires the challenge itself, even
+    after a restart, when these buttons no longer work.
     """
 
     def __init__(
         self,
-        bot: commands.Bot,
+        cog: 'Dueling',
         duelid: int,
         challenger_id: int,
         challengee_id: int,
-        problem_name: str,
+        problem: cf.Problem,
         *,
+        expires_at: float,
         timeout: float,
     ) -> None:
         super().__init__(timeout=timeout)
-        self.bot = bot
+        self.cog = cog
         self.duelid = duelid
         self.challenger_id = challenger_id
         self.challengee_id = challengee_id
-        self.problem_name = problem_name
+        self.problem = problem
+        self.expires_at = expires_at
         self.message: discord.Message | None = None
 
     async def _disable_all(self, interaction: discord.Interaction) -> None:
@@ -151,6 +251,15 @@ class DuelChallengeView(discord.ui.View):
             item.disabled = True
         await interaction.response.edit_message(view=self)
         self.stop()
+
+    async def _run(
+        self, interaction: discord.Interaction, flow: Awaitable[None]
+    ) -> None:
+        """Run a button's flow, posting why it was refused, as its command would."""
+        try:
+            await flow
+        except DuelCogError as refused:
+            await interaction.channel.send(embed=discord_common.embed_alert(refused))
 
     @discord.ui.button(label='Accept', style=discord.ButtonStyle.success)
     async def accept_button(
@@ -164,37 +273,18 @@ class DuelChallengeView(discord.ui.View):
                 ephemeral=True,
             )
             return
-
         await self._disable_all(interaction)
-
-        challenger = interaction.guild.get_member(self.challenger_id)
-        challengee = interaction.guild.get_member(self.challengee_id)
-        channel = interaction.channel
-
-        await channel.send(
-            f'Duel between {challenger.mention} and'
-            f' {challengee.mention} starting in 15 seconds!'
-        )
-        await asyncio.sleep(15)
-
-        start_time = datetime.datetime.now().timestamp()
-        rc = await self.bot.user_db.start_duel(self.duelid, start_time)
-        if rc != 1:
-            await channel.send(
-                f'Unable to start the duel between {challenger.mention}'
-                f' and {challengee.mention}.'
-            )
-            return
-
-        problem = self.bot.cf_cache.problem_cache.problem_by_name[self.problem_name]
-        title = markdown.escape(f'{problem.index}. {problem.name}')
-        contest = self.bot.cf_cache.contest_cache.get_contest(problem.contestId)
-        desc = markdown.escape(contest.name)
-        embed = discord.Embed(title=title, url=problem.url, description=desc)
-        embed.add_field(name='Rating', value=problem.rating)
-        await channel.send(
-            f'Starting duel: {challenger.mention} vs {challengee.mention}',
-            embed=embed,
+        await self._run(
+            interaction,
+            self.cog.accept_challenge(
+                interaction.guild,
+                self.duelid,
+                self.challenger_id,
+                self.challengee_id,
+                self.problem,
+                self.expires_at,
+                interaction.channel.send,
+            ),
         )
 
     @discord.ui.button(label='Decline', style=discord.ButtonStyle.danger)
@@ -209,19 +299,18 @@ class DuelChallengeView(discord.ui.View):
                 ephemeral=True,
             )
             return
-
         await self._disable_all(interaction)
-        rc = await self.bot.user_db.cancel_duel(self.duelid, Duel.DECLINED)
-        challenger = interaction.guild.get_member(self.challenger_id)
-        challengee = interaction.guild.get_member(self.challengee_id)
-        if rc:
-            message = (
-                f'{challengee.mention} declined a challenge by {challenger.mention}.'
-            )
-            embed = discord_common.embed_alert(message)
-            await interaction.channel.send(embed=embed)
-        else:
-            await interaction.channel.send('This duel has already been resolved.')
+        await self._run(
+            interaction,
+            self.cog.end_challenge(
+                interaction.guild,
+                self.duelid,
+                self.challenger_id,
+                self.challengee_id,
+                Duel.DECLINED,
+                interaction.channel.send,
+            ),
+        )
 
     @discord.ui.button(label='Withdraw', style=discord.ButtonStyle.secondary)
     async def withdraw_button(
@@ -235,19 +324,18 @@ class DuelChallengeView(discord.ui.View):
                 ephemeral=True,
             )
             return
-
         await self._disable_all(interaction)
-        rc = await self.bot.user_db.cancel_duel(self.duelid, Duel.WITHDRAWN)
-        challenger = interaction.guild.get_member(self.challenger_id)
-        challengee = interaction.guild.get_member(self.challengee_id)
-        if rc:
-            message = (
-                f'{challenger.mention} withdrew a challenge to {challengee.mention}.'
-            )
-            embed = discord_common.embed_alert(message)
-            await interaction.channel.send(embed=embed)
-        else:
-            await interaction.channel.send('This duel has already been resolved.')
+        await self._run(
+            interaction,
+            self.cog.end_challenge(
+                interaction.guild,
+                self.duelid,
+                self.challenger_id,
+                self.challengee_id,
+                Duel.WITHDRAWN,
+                interaction.channel.send,
+            ),
+        )
 
     async def on_timeout(self) -> None:
         for item in self.children:
@@ -255,59 +343,210 @@ class DuelChallengeView(discord.ui.View):
         if self.message:
             try:
                 await self.message.edit(view=self)
-            except discord.NotFound:
-                pass
-        rc = await self.bot.user_db.cancel_duel(self.duelid, Duel.EXPIRED)
-        if rc and self.message:
-            challenger = self.message.guild.get_member(self.challenger_id)
-            challengee = self.message.guild.get_member(self.challengee_id)
-            message = (
-                f'{challenger.mention}, your request to duel'
-                f' {challengee.mention} has expired!'
-            )
-            embed = discord_common.embed_alert(message)
-            await self.message.channel.send(embed=embed)
+            except discord.HTTPException:
+                pass  # deleted, say: the challenge expires all the same
+
+
+# Where a challenge's expiry is announced, and what is said: none after a
+# restart, when the challenge's channel isn't known.
+_Notice = tuple[discord.abc.Messageable, str] | None
+
+
+@dataclass
+class _Expiry:
+    """A challenge's timer, and what it announces."""
+
+    task: 'asyncio.Task[None]'
+    notice: _Notice
 
 
 class Dueling(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot: commands.Bot = bot
         self.converter: commands.MemberConverter = commands.MemberConverter()
-        self.draw_offers: dict[int, int] = {}
+        # The timer of each pending challenge, by duel id.
+        self._expiries: dict[int, _Expiry] = {}
 
-    async def _get_cf_user(self, userid: int, guild_id: int) -> Any:
-        handle = await self.bot.user_db.get_handle(userid, guild_id)
-        return await self.bot.user_db.fetch_cf_user(handle)
+    async def cog_load(self) -> None:
+        """Expire the challenges whose time ran out while the bot was down,
+        and time the others: their buttons are gone, but their commands work.
+        """
+        try:
+            pending = await self.bot.user_db.get_pending_duels()
+        except DatabaseDisabledError:
+            return  # --nodb: there are no duels
+        now = time.time()
+        for duel in pending:
+            if duel.expires_at is None or duel.expires_at <= now:
+                await self.bot.user_db.cancel_duel(duel.id, Duel.EXPIRED)
+            else:
+                self._time_expiry(duel.id, duel.expires_at, None)
 
-    async def _get_cf_users(
-        self, user_ids: Iterable[int], guild_id: int
-    ) -> dict[int, Any]:
-        """The Codeforces user of each of ``user_ids``, each looked up once."""
+    async def cog_unload(self) -> None:
+        for expiry in self._expiries.values():
+            expiry.task.cancel()
+        self._expiries.clear()
+
+    def _time_expiry(self, duelid: int, expires_at: float, notice: _Notice) -> None:
+        """Expire challenge ``duelid`` at ``expires_at``, announcing it with
+        ``notice``, in place of any timer it had.
+        """
+        self._stop_expiry(duelid)
+        task = asyncio.create_task(self._expire(duelid, expires_at, notice))
+        self._expiries[duelid] = _Expiry(task, notice)
+
+        def forget(done: 'asyncio.Task[None]') -> None:
+            expiry = self._expiries.get(duelid)
+            if expiry is not None and expiry.task is done:
+                del self._expiries[duelid]
+
+        task.add_done_callback(forget)
+
+    def _stop_expiry(self, duelid: int) -> _Notice:
+        """Stop the timer of challenge ``duelid``; what it would announce."""
+        expiry = self._expiries.pop(duelid, None)
+        if expiry is None:
+            return None
+        expiry.task.cancel()
+        return expiry.notice
+
+    async def _expire(self, duelid: int, expires_at: float, notice: _Notice) -> None:
+        await asyncio.sleep(max(0.0, expires_at - time.time()))
+        try:
+            # Nothing, if it was accepted, declined or withdrawn meanwhile.
+            expired = await self.bot.user_db.cancel_duel(duelid, Duel.EXPIRED)
+            if expired and notice is not None:
+                channel, text = notice
+                await channel.send(embed=discord_common.embed_alert(text))
+        except Exception:
+            logger.warning('Could not expire the challenge %d', duelid, exc_info=True)
+
+    async def _duelist(self, guild: discord.Guild, user_id: int) -> _Duelist:
+        handle = await self.bot.user_db.get_handle(user_id, guild.id)
+        return _Duelist(user_id, guild.get_member(user_id), handle)
+
+    async def _duelists(
+        self, guild: discord.Guild, user_ids: Iterable[int]
+    ) -> dict[int, _Duelist]:
+        """Each of ``user_ids`` as ``guild`` shows them, each looked up once."""
         return {
-            user_id: await self._get_cf_user(user_id, guild_id)
+            user_id: await self._duelist(guild, user_id)
             for user_id in dict.fromkeys(user_ids)
         }
+
+    async def _judging_handle(self, duelist: _Duelist) -> str:
+        """The handle whose submissions decide the duelist's result.
+
+        The one they linked in this server, kept if they left it; else, for
+        someone only in other servers, the one they linked there, if they
+        linked one account only. Otherwise the duel can't be judged here.
+        """
+        if duelist.handle is not None:
+            return duelist.handle
+        handles: dict[str, str] = {
+            handle.lower(): handle
+            for handle in await self.bot.user_db.get_handles_anywhere(duelist.user_id)
+        }
+        if len(handles) == 1:
+            return next(iter(handles.values()))
+        raise DuelCogError(
+            f'{duelist.mention} has no Codeforces handle linked in this server,'
+            " so the duel can't be judged here."
+        )
+
+    async def accept_challenge(
+        self,
+        guild: discord.Guild,
+        duelid: int,
+        challenger_id: int,
+        challengee_id: int,
+        problem: cf.Problem,
+        expires_at: float,
+        send: Send,
+    ) -> None:
+        """Start a challenge's duel, after the start delay; ;duel accept and
+        the Accept button.
+
+        A challenge no longer pending, accepted already or ended, is refused
+        before anything is said. Its timer is held meanwhile, so that it can't
+        expire once accepted, and set again if something fails before the
+        duel starts.
+        """
+        challenger = await self._duelist(guild, challenger_id)
+        challengee = await self._duelist(guild, challengee_id)
+        embed = _problem_embed(self.bot, problem)
+        pending = await self.bot.user_db.check_duel_accept(challengee_id)
+        if pending is None or pending.id != duelid:
+            raise DuelCogError(_NOT_PENDING)
+        notice = self._stop_expiry(duelid)
+        try:
+            await send(
+                f'Duel between {challenger.mention} and {challengee.mention}'
+                f' starting in {_DUEL_START_DELAY} seconds!'
+            )
+            await asyncio.sleep(_DUEL_START_DELAY)
+            started = await self.bot.user_db.start_duel(duelid, time.time()) == 1
+        except BaseException:
+            # Still pending: it expires on time.
+            self._time_expiry(duelid, expires_at, notice)
+            raise
+        if not started:
+            # Declined or withdrawn meanwhile, or accepted twice at once.
+            raise DuelCogError(_NOT_PENDING)
+        await send(
+            f'Starting duel: {challenger.mention} vs {challengee.mention}', embed=embed
+        )
+
+    async def end_challenge(
+        self,
+        guild: discord.Guild,
+        duelid: int,
+        challenger_id: int,
+        challengee_id: int,
+        status: Duel,
+        send: Send,
+    ) -> None:
+        """Decline or withdraw a challenge; their commands and buttons."""
+        challenger = await self._duelist(guild, challenger_id)
+        challengee = await self._duelist(guild, challengee_id)
+        if await self.bot.user_db.cancel_duel(duelid, status) == 0:
+            raise DuelCogError('This duel has already been resolved.')
+        self._stop_expiry(duelid)
+        if status == Duel.DECLINED:
+            text = f'{challengee.mention} declined a challenge by {challenger.mention}.'
+        else:
+            text = f'{challenger.mention} withdrew a challenge to {challengee.mention}.'
+        await send(embed=discord_common.embed_alert(text))
 
     async def _complete_duel(
         self,
         duelid: int,
-        guild_id: int,
         win_status: Winner,
-        winner: discord.Member,
-        loser: discord.Member,
+        winner: _Duelist,
+        loser: _Duelist,
         finish_time: float,
         score: float,
         dtype: DuelType,
     ) -> discord.Embed | None:
+        """End the duel, changing the ratings if it is official; the embed of
+        the change, built from what is already known, so nothing can fail
+        once the duel has ended.
+        """
         user_db = self.bot.user_db
         # The ratings that the change is reckoned from can't change before it
         # is made.
         async with user_db.transaction():
-            winner_r = await user_db.get_duel_rating(winner.id)
-            loser_r = await user_db.get_duel_rating(loser.id)
+            winner_r = await user_db.get_duel_rating(winner.user_id)
+            loser_r = await user_db.get_duel_rating(loser.user_id)
             delta = round(elo_delta(winner_r, loser_r, score))
             rc = await user_db.complete_duel(
-                duelid, win_status, finish_time, winner.id, loser.id, delta, dtype
+                duelid,
+                win_status,
+                finish_time,
+                winner.user_id,
+                loser.user_id,
+                delta,
+                dtype,
             )
         if rc == 0:
             # Its other duelist ended it first, or it was invalidated.
@@ -316,20 +555,15 @@ class Dueling(commands.Cog):
         if dtype == DuelType.UNOFFICIAL:
             return None
 
-        winner_cf = await self._get_cf_user(winner.id, guild_id)
-        loser_cf = await self._get_cf_user(loser.id, guild_id)
-        desc = (
-            f'Rating change after **{markdown.link(winner_cf.handle, winner_cf.url)}**'
-            f' vs **{markdown.link(loser_cf.handle, loser_cf.url)}**:'
-        )
+        desc = f'Rating change after **{winner.link}** vs **{loser.link}**:'
         embed = discord_common.cf_color_embed(description=desc)
         embed.add_field(
-            name=markdown.escape(winner.display_name),
+            name=markdown.escape(winner.name),
             value=f'{winner_r} -> {winner_r + delta}',
             inline=False,
         )
         embed.add_field(
-            name=markdown.escape(loser.display_name),
+            name=markdown.escape(loser.name),
             value=f'{loser_r} -> {loser_r - delta}',
             inline=False,
         )
@@ -507,7 +741,7 @@ class Dueling(commands.Cog):
         choice = max(random.randrange(len(problems)) for _ in range(2))
         problem = problems[choice]
 
-        issue_time = datetime.datetime.now().timestamp()
+        issue_time = time.time()
         try:
             duelid = await self.bot.user_db.create_duel(
                 challenger_id, challengee_id, issue_time, problem, dtype
@@ -520,13 +754,22 @@ class Dueling(commands.Cog):
                 ) from busy
             raise DuelCogError(f'{opponent.mention} is currently in a duel!') from busy
 
+        # Timed at once, so that it expires even if the challenge can't be sent.
+        expires_at = issue_time + _DUEL_EXPIRY_TIME
+        notice = (
+            ctx.channel,
+            f'{ctx.author.mention}, your request to duel {opponent.mention}'
+            ' has expired!',
+        )
+        self._time_expiry(duelid, expires_at, notice)
         ostr = 'an **unofficial**' if unofficial else 'a'
         view = DuelChallengeView(
-            self.bot,
+            self,
             duelid,
             challenger_id,
             challengee_id,
-            problem.name,
+            problem,
+            expires_at=expires_at,
             timeout=_DUEL_EXPIRY_TIME,
         )
         view.message = await ctx.send(
@@ -546,13 +789,14 @@ class Dueling(commands.Cog):
         active = await self.bot.user_db.check_duel_decline(ctx.author.id)
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not being challenged!')
-
-        duelid, challenger = active
-        challenger = ctx.guild.get_member(challenger)
-        await self.bot.user_db.cancel_duel(duelid, Duel.DECLINED)
-        message = f'{ctx.author.mention} declined a challenge by {challenger.mention}.'
-        embed = discord_common.embed_alert(message)
-        await ctx.send(embed=embed)
+        await self.end_challenge(
+            ctx.guild,
+            active.id,
+            active.challenger,
+            ctx.author.id,
+            Duel.DECLINED,
+            ctx.send,
+        )
 
     @duel.command(brief='Withdraw your challenge to a duel')
     async def withdraw(self, ctx: commands.Context) -> None:
@@ -565,13 +809,14 @@ class Dueling(commands.Cog):
         active = await self.bot.user_db.check_duel_withdraw(ctx.author.id)
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not challenging anyone.')
-
-        duelid, challengee = active
-        challengee = ctx.guild.get_member(challengee)
-        await self.bot.user_db.cancel_duel(duelid, Duel.WITHDRAWN)
-        message = f'{ctx.author.mention} withdrew a challenge to {challengee.mention}.'
-        embed = discord_common.embed_alert(message)
-        await ctx.send(embed=embed)
+        await self.end_challenge(
+            ctx.guild,
+            active.id,
+            ctx.author.id,
+            active.challengee,
+            Duel.WITHDRAWN,
+            ctx.send,
+        )
 
     @duel.command(brief='Accept a challenge to a duel')
     async def accept(self, ctx: commands.Context) -> None:
@@ -585,31 +830,17 @@ class Dueling(commands.Cog):
         active = await self.bot.user_db.check_duel_accept(ctx.author.id)
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not being challenged.')
-
-        duelid, challenger_id, name = active
-        challenger = ctx.guild.get_member(challenger_id)
-        await ctx.send(
-            f'Duel between {challenger.mention} and'
-            f' {ctx.author.mention} starting in 15 seconds!'
+        problem = _duel_problem(
+            self.bot, active.problem_name, active.contest_id, active.p_index
         )
-        await asyncio.sleep(15)
-
-        start_time = datetime.datetime.now().timestamp()
-        rc = await self.bot.user_db.start_duel(duelid, start_time)
-        if rc != 1:
-            raise DuelCogError(
-                f'Unable to start the duel between {challenger.mention}'
-                f' and {ctx.author.mention}.'
-            )
-
-        problem = self.bot.cf_cache.problem_cache.problem_by_name[name]
-        title = markdown.escape(f'{problem.index}. {problem.name}')
-        contest = self.bot.cf_cache.contest_cache.get_contest(problem.contestId)
-        desc = markdown.escape(contest.name)
-        embed = discord.Embed(title=title, url=problem.url, description=desc)
-        embed.add_field(name='Rating', value=problem.rating)
-        await ctx.send(
-            f'Starting duel: {challenger.mention} vs {ctx.author.mention}', embed=embed
+        await self.accept_challenge(
+            ctx.guild,
+            active.id,
+            active.challenger,
+            ctx.author.id,
+            problem,
+            active.expires_at if active.expires_at is not None else time.time(),
+            ctx.send,
         )
 
     @duel.command(brief='End your duel once one of you has solved its problem')
@@ -626,28 +857,23 @@ class Dueling(commands.Cog):
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not in a duel.')
 
-        (
-            duelid,
-            challenger_id,
-            challengee_id,
-            start_time,
-            problem_name,
-            contest_id,
-            index,
-            dtype,
-        ) = active
+        # Everything that can be missing, before Codeforces is asked or
+        # anything is written.
+        challenger = await self._duelist(ctx.guild, active.challenger)
+        challengee = await self._duelist(ctx.guild, active.challengee)
+        challenger_handle = await self._judging_handle(challenger)
+        challengee_handle = await self._judging_handle(challengee)
 
         UNSOLVED = 0
         TESTING = -1
 
-        async def get_solve_time(userid: int) -> int:
-            handle = await self.bot.user_db.get_handle(userid, ctx.guild.id)
+        async def get_solve_time(handle: str) -> int:
             subs = [
                 sub
                 for sub in await cf.user.status(handle=handle)
                 if (sub.verdict == 'OK' or sub.verdict == 'TESTING')
-                and sub.problem.contestId == contest_id
-                and sub.problem.index == index
+                and sub.problem.contestId == active.contest_id
+                and sub.problem.index == active.p_index
             ]
 
             if not subs:
@@ -661,8 +887,8 @@ class Dueling(commands.Cog):
         # Codeforces can take longer to answer than the 3 seconds a slash
         # command has, so the answer is deferred first.
         async with ctx.typing():
-            challenger_time = await get_solve_time(challenger_id)
-            challengee_time = await get_solve_time(challengee_id)
+            challenger_time = await get_solve_time(challenger_handle)
+            challengee_time = await get_solve_time(challengee_handle)
 
         if challenger_time == TESTING or challengee_time == TESTING:
             await ctx.send(
@@ -670,28 +896,24 @@ class Dueling(commands.Cog):
             )
             return
 
-        challenger = ctx.guild.get_member(challenger_id)
-        challengee = ctx.guild.get_member(challengee_id)
-
         if challenger_time and challengee_time:
             if challenger_time != challengee_time:
                 diff = cf_common.pretty_time_format(
                     abs(challengee_time - challenger_time), always_seconds=True
                 )
-                winner = challenger if challenger_time < challengee_time else challengee
-                loser = challenger if challenger_time > challengee_time else challengee
-                win_status = (
-                    Winner.CHALLENGER if winner == challenger else Winner.CHALLENGEE
+                first = challenger_time < challengee_time
+                winner, loser = (
+                    (challenger, challengee) if first else (challengee, challenger)
                 )
+                win_status = Winner.CHALLENGER if first else Winner.CHALLENGEE
                 embed = await self._complete_duel(
-                    duelid,
-                    ctx.guild.id,
+                    active.id,
                     win_status,
                     winner,
                     loser,
                     min(challenger_time, challengee_time),
                     1,
-                    dtype,
+                    active.type,
                 )
                 await ctx.send(
                     f'Both {challenger.mention} and {challengee.mention}'
@@ -700,14 +922,13 @@ class Dueling(commands.Cog):
                 )
             else:
                 embed = await self._complete_duel(
-                    duelid,
-                    ctx.guild.id,
+                    active.id,
                     Winner.DRAW,
                     challenger,
                     challengee,
                     challenger_time,
                     0.5,
-                    dtype,
+                    active.type,
                 )
                 await ctx.send(
                     f'{challenger.mention} and {challengee.mention} solved the problem'
@@ -717,14 +938,13 @@ class Dueling(commands.Cog):
 
         elif challenger_time:
             embed = await self._complete_duel(
-                duelid,
-                ctx.guild.id,
+                active.id,
                 Winner.CHALLENGER,
                 challenger,
                 challengee,
                 challenger_time,
                 1,
-                dtype,
+                active.type,
             )
             await ctx.send(
                 f'{challenger.mention} beat {challengee.mention} in a duel!',
@@ -732,14 +952,13 @@ class Dueling(commands.Cog):
             )
         elif challengee_time:
             embed = await self._complete_duel(
-                duelid,
-                ctx.guild.id,
+                active.id,
                 Winner.CHALLENGEE,
                 challengee,
                 challenger,
                 challengee_time,
                 1,
-                dtype,
+                active.type,
             )
             await ctx.send(
                 f'{challengee.mention} beat {challenger.mention} in a duel!',
@@ -764,39 +983,42 @@ class Dueling(commands.Cog):
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not in a duel.')
 
-        duelid, challenger_id, challengee_id, start_time, dtype = active
-        now = datetime.datetime.now().timestamp()
-        if now - start_time < _DUEL_NO_DRAW_TIME:
+        now = time.time()
+        if now - active.start_time < _DUEL_NO_DRAW_TIME:
             draw_time = cf_common.pretty_time_format(
-                start_time + _DUEL_NO_DRAW_TIME - now
+                active.start_time + _DUEL_NO_DRAW_TIME - now
             )
             await ctx.send(
                 f'Think more {ctx.author.mention}. You can offer a draw in {draw_time}.'
             )
             return
 
-        if duelid not in self.draw_offers:
-            self.draw_offers[duelid] = ctx.author.id
-            offeree_id = (
-                challenger_id if ctx.author.id != challenger_id else challengee_id
-            )
-            offeree = ctx.guild.get_member(offeree_id)
-            await ctx.send(
-                f'{ctx.author.mention} is offering a draw to {offeree.mention}!'
-            )
+        opponent_id = (
+            active.challengee
+            if ctx.author.id == active.challenger
+            else active.challenger
+        )
+        me = await self._duelist(ctx.guild, ctx.author.id)
+        opponent = await self._duelist(ctx.guild, opponent_id)
+        # The offer is stored, so that a restart keeps it.
+        if active.draw_offered_by is None:
+            if await self.bot.user_db.offer_draw(active.id, ctx.author.id) == 0:
+                raise DuelCogError(
+                    'Your opponent offered a draw meanwhile, or the duel ended.'
+                    ' Try again.'
+                )
+            await ctx.send(f'{me.mention} is offering a draw to {opponent.mention}!')
             return
 
-        if self.draw_offers[duelid] == ctx.author.id:
+        if active.draw_offered_by == ctx.author.id:
             await ctx.send(f"{ctx.author.mention}, you've already offered a draw.")
             return
 
-        offerer = ctx.guild.get_member(self.draw_offers[duelid])
         embed = await self._complete_duel(
-            duelid, ctx.guild.id, Winner.DRAW, offerer, ctx.author, now, 0.5, dtype
+            active.id, Winner.DRAW, opponent, me, now, 0.5, active.type
         )
         await ctx.send(
-            f'{ctx.author.mention} accepted draw offer by {offerer.mention}.',
-            embed=embed,
+            f'{me.mention} accepted draw offer by {opponent.mention}.', embed=embed
         )
 
     @duel.command(brief="Show a duelist's duel rating and record")
@@ -816,15 +1038,19 @@ class Dueling(commands.Cog):
         if not await self.bot.user_db.is_duelist(member.id):
             raise DuelCogError(f'{member.mention} is not a registered duelist.')
 
-        user = await self._get_cf_user(member.id, ctx.guild.id)
+        duelist = await self._duelist(ctx.guild, member.id)
+        account = (
+            None
+            if duelist.handle is None
+            else await self.bot.user_db.fetch_cf_user(duelist.handle)
+        )
         rating = await self.bot.user_db.get_duel_rating(member.id)
         rank = rating2rank(rating)
         rank_title = rank.title if rank else 'Unknown'
         rank_color = rank.color_embed if rank else None
-        desc = (
-            f'Duelist profile of {rank_title} {member.mention}'
-            f' aka **{markdown.link(user.handle, user.url)}**'
-        )
+        desc = f'Duelist profile of {rank_title} {member.mention}'
+        if duelist.handle is not None:
+            desc += f' aka **{duelist.link}**'
         embed = discord.Embed(description=desc, color=rank_color)
         embed.add_field(name='Rating', value=rating, inline=True)
 
@@ -840,24 +1066,26 @@ class Dueling(commands.Cog):
         num_rdeclined = await self.bot.user_db.get_num_duel_rdeclined(member.id)
         embed.add_field(name='Got declined', value=num_rdeclined, inline=True)
 
-        async def duel_to_string(duel: tuple[Any, ...]) -> str:
-            start_time, finish_time, problem_name, challenger, challengee = duel
+        async def duel_to_string(duel: Any) -> str:
             duel_time = cf_common.pretty_time_format(
-                finish_time - start_time, shorten=True, always_seconds=True
+                duel.finish_time - duel.start_time, shorten=True, always_seconds=True
             )
-            when = cf_common.days_ago(start_time)
-            loser_id = challenger if member.id != challenger else challengee
-            loser = await self._get_cf_user(loser_id, ctx.guild.id)
-            problem = self.bot.cf_cache.problem_cache.problem_by_name[problem_name]
+            when = cf_common.days_ago(duel.start_time)
+            loser_id = (
+                duel.challenger if member.id != duel.challenger else duel.challengee
+            )
+            loser = await self._duelist(ctx.guild, loser_id)
+            problem = _duel_problem(
+                self.bot, duel.problem_name, duel.contest_id, duel.p_index
+            )
             return (
-                f'**{markdown.link(problem.name, problem.url)}** [{problem.rating}]'
-                f' versus {markdown.link(loser.handle, loser.url)}'
-                f' {when} in {duel_time}'
+                f'{_problem_link(problem, bold=True)}'
+                f' versus {loser.link} {when} in {duel_time}'
             )
 
         if wins:
             # sort by finish_time - start_time
-            wins.sort(key=lambda duel: duel[1] - duel[0])
+            wins.sort(key=lambda duel: duel.finish_time - duel.start_time)
             embed.add_field(
                 name='Fastest win', value=await duel_to_string(wins[0]), inline=False
             )
@@ -865,59 +1093,56 @@ class Dueling(commands.Cog):
                 name='Slowest win', value=await duel_to_string(wins[-1]), inline=False
             )
 
-        embed.set_thumbnail(url=f'{user.titlePhoto}')
+        if account is not None:
+            embed.set_thumbnail(url=f'{account.titlePhoto}')
         await ctx.send(embed=embed)
 
     async def _paginate_duels(
-        self, data: list[Any], message: str, guild_id: int, show_id: bool
+        self, data: list[Any], message: str, guild: discord.Guild, show_id: bool
     ) -> list[tuple[str, discord.Embed]]:
-        async def make_line(entry: Any) -> str:
-            duelid, start_time, finish_time, name, challenger, challengee, winner = (
-                entry
-            )
+        def make_line(entry: Any) -> str:
             duel_time = cf_common.pretty_time_format(
-                finish_time - start_time, shorten=True, always_seconds=True
+                entry.finish_time - entry.start_time, shorten=True, always_seconds=True
             )
-            problem = self.bot.cf_cache.problem_cache.problem_by_name[name]
-            when = cf_common.days_ago(start_time)
-            idstr = f'{duelid}: '
-            if winner != Winner.DRAW:
-                loser = users[challenger if winner == Winner.CHALLENGEE else challengee]
-                winner = users[
-                    challenger if winner == Winner.CHALLENGER else challengee
-                ]
-                return (
-                    f'{idstr if show_id else str()}{markdown.link(name, problem.url)}'
-                    f' [{problem.rating}] won by'
-                    f' {markdown.link(winner.handle, winner.url)}'
-                    f' vs {markdown.link(loser.handle, loser.url)}'
-                    f' {when} in {duel_time}'
+            problem = _duel_problem(
+                self.bot, entry.problem_name, entry.contest_id, entry.p_index
+            )
+            when = cf_common.days_ago(entry.start_time)
+            idstr = f'{entry.id}: ' if show_id else ''
+            challenger = users[entry.challenger]
+            challengee = users[entry.challengee]
+            if entry.winner != Winner.DRAW:
+                won = entry.winner == Winner.CHALLENGER
+                winner, loser = (
+                    (challenger, challengee) if won else (challengee, challenger)
                 )
-            else:
-                challenger = users[challenger]
-                challengee = users[challengee]
                 return (
-                    f'{idstr if show_id else str()}{markdown.link(name, problem.url)}'
-                    f' [{problem.rating}] drawn by'
-                    f' {markdown.link(challenger.handle, challenger.url)} and'
-                    f' {markdown.link(challengee.handle, challengee.url)}'
-                    f' {when} after {duel_time}'
+                    f'{idstr}{_problem_link(problem)} won by {winner.link}'
+                    f' vs {loser.link} {when} in {duel_time}'
                 )
+            return (
+                f'{idstr}{_problem_link(problem)} drawn by {challenger.link} and'
+                f' {challengee.link} {when} after {duel_time}'
+            )
 
-        async def make_page(chunk: Sequence[Any]) -> tuple[str, discord.Embed]:
-            lines = [await make_line(entry) for entry in chunk]
-            log_str = '\n'.join(lines)
+        def make_page(chunk: Sequence[Any]) -> tuple[str, discord.Embed]:
+            log_str = '\n'.join(make_line(entry) for entry in chunk)
             embed = discord_common.cf_color_embed(description=log_str)
             return message, embed
 
         if not data:
             raise DuelCogError('There are no duels to show.')
 
-        # Each member once, however many lines they are on.
-        users = await self._get_cf_users(
-            (user_id for entry in data for user_id in (entry[4], entry[5])), guild_id
+        # Each duelist once, however many lines they are on.
+        users = await self._duelists(
+            guild,
+            (
+                user_id
+                for entry in data
+                for user_id in (entry.challenger, entry.challengee)
+            ),
         )
-        return [await make_page(chunk) for chunk in paginator.chunkify(data, 7)]
+        return [make_page(chunk) for chunk in paginator.chunkify(data, 7)]
 
     @duel.command(brief='Show the duels between two members', aliases=['versushistory'])
     @app_commands.describe(
@@ -946,9 +1171,13 @@ class Dueling(commands.Cog):
         member2 = member2 or ctx.author
         data = await self.bot.user_db.get_pair_duels(member1.id, member2.id)
         wins, losses, draws = 0, 0, 0
-        for _, _, _, _, challenger, challengee, winner in data:
-            if winner != Winner.DRAW:
-                winnerid = challenger if winner == Winner.CHALLENGER else challengee
+        for duel in data:
+            if duel.winner != Winner.DRAW:
+                winnerid = (
+                    duel.challenger
+                    if duel.winner == Winner.CHALLENGER
+                    else duel.challengee
+                )
                 if winnerid == member1.id:
                     wins += 1
                 else:
@@ -959,7 +1188,7 @@ class Dueling(commands.Cog):
             f'{markdown.code(member1.display_name)} ({wins}/{draws}/{losses})'
             f' {markdown.code(member2.display_name)}'
         )
-        pages = await self._paginate_duels(data, message, ctx.guild.id, False)
+        pages = await self._paginate_duels(data, message, ctx.guild, False)
         await paginator.paginate(
             ctx.channel,
             pages,
@@ -983,7 +1212,7 @@ class Dueling(commands.Cog):
         member = member or ctx.author
         data = await self.bot.user_db.get_duels(member.id)
         message = f'Finished duels of {markdown.code(member.display_name)}'
-        pages = await self._paginate_duels(data, message, ctx.guild.id, False)
+        pages = await self._paginate_duels(data, message, ctx.guild, False)
         await paginator.paginate(
             ctx.channel,
             pages,
@@ -1005,11 +1234,12 @@ class Dueling(commands.Cog):
             if guild.get_member(user_id) is None:
                 continue
             for entry in await self.bot.user_db.get_duels(user_id):
-                duelid, _, _, _, challenger, challengee, _ = entry
-                if _are_members(guild, challenger, challengee):
-                    found[duelid] = entry
+                if _are_members(guild, entry.challenger, entry.challengee):
+                    found[entry.id] = entry
         newest = sorted(
-            found.values(), key=lambda entry: (entry[1], entry[0]), reverse=True
+            found.values(),
+            key=lambda entry: (entry.start_time, entry.id),
+            reverse=True,
         )
         return newest[:_RECENT_DUELS]
 
@@ -1022,7 +1252,7 @@ class Dueling(commands.Cog):
         """
         data = await self._recent_duels(ctx.guild)
         pages = await self._paginate_duels(
-            data, 'Recent duels in this server', ctx.guild.id, True
+            data, 'Recent duels in this server', ctx.guild, True
         )
         await paginator.paginate(
             ctx.channel,
@@ -1047,33 +1277,31 @@ class Dueling(commands.Cog):
             /duel ongoing member:@alice
         """
 
-        async def make_line(entry: Any) -> str:
-            start_time, name, challenger, challengee = entry
-            problem = self.bot.cf_cache.problem_cache.problem_by_name[name]
-            now = datetime.datetime.now().timestamp()
-            when = cf_common.pretty_time_format(
-                now - start_time, shorten=True, always_seconds=True
+        def make_line(entry: Any) -> str:
+            problem = _duel_problem(
+                self.bot, entry.problem_name, entry.contest_id, entry.p_index
             )
-            challenger = users[challenger]
-            challengee = users[challengee]
+            when = cf_common.pretty_time_format(
+                time.time() - entry.start_time, shorten=True, always_seconds=True
+            )
+            challenger = users[entry.challenger]
+            challengee = users[entry.challengee]
             return (
-                f'{markdown.link(challenger.handle, challenger.url)}'
-                f' vs {markdown.link(challengee.handle, challengee.url)}:'
-                f' {markdown.link(name, problem.url)} [{problem.rating}] {when}'
+                f'{challenger.link} vs {challengee.link}:'
+                f' {_problem_link(problem)} {when}'
             )
 
-        async def make_page(chunk: Sequence[Any]) -> tuple[str, discord.Embed]:
+        def make_page(chunk: Sequence[Any]) -> tuple[str, discord.Embed]:
             message = 'Ongoing duels in this server'
-            lines = [await make_line(entry) for entry in chunk]
+            lines = [make_line(entry) for entry in chunk]
             log_str = '\n'.join(lines)
             embed = discord_common.cf_color_embed(description=log_str)
             return message, embed
 
         def shown(entry: Any) -> bool:
-            _start_time, _name, challenger, challengee = entry
-            if not _are_members(ctx.guild, challenger, challengee):
+            if not _are_members(ctx.guild, entry.challenger, entry.challengee):
                 return False
-            return member is None or member.id in (challenger, challengee)
+            return member is None or member.id in (entry.challenger, entry.challengee)
 
         duels = await self.bot.user_db.get_ongoing_duels()
         data = [entry for entry in duels if shown(entry)]
@@ -1084,11 +1312,15 @@ class Dueling(commands.Cog):
                 )
             raise DuelCogError('There are no ongoing duels in this server.')
 
-        users = await self._get_cf_users(
-            (user_id for entry in data for user_id in (entry[2], entry[3])),
-            ctx.guild.id,
+        users = await self._duelists(
+            ctx.guild,
+            (
+                user_id
+                for entry in data
+                for user_id in (entry.challenger, entry.challengee)
+            ),
         )
-        pages = [await make_page(chunk) for chunk in paginator.chunkify(data, 7)]
+        pages = [make_page(chunk) for chunk in paginator.chunkify(data, 7)]
         await paginator.paginate(
             ctx.channel,
             pages,
@@ -1125,7 +1357,7 @@ class Dueling(commands.Cog):
                 t += table.Data(
                     _PER_PAGE * page_num + index,
                     member.display_name,
-                    handle,
+                    handle if handle is not None else '-',
                     rating_str,
                 )
 
@@ -1148,15 +1380,23 @@ class Dueling(commands.Cog):
             ctx=ctx,
         )
 
-    async def invalidate_duel(
-        self, ctx: commands.Context, duelid: int, challenger_id: int, challengee_id: int
+    async def _invalidate_duel(
+        self, ctx: commands.Context, duel: Any, *, linked_here: bool
     ) -> None:
-        rc = await self.bot.user_db.invalidate_duel(duelid)
-        if rc == 0:
-            raise DuelCogError(f'Unable to invalidate duel {duelid}.')
-
-        challenger = ctx.guild.get_member(challenger_id)
-        challengee = ctx.guild.get_member(challengee_id)
+        """Invalidate an ongoing duel. With ``linked_here``, as a moderator does,
+        only one whose duelists both linked a handle in this server.
+        """
+        challenger = await self._duelist(ctx.guild, duel.challenger)
+        challengee = await self._duelist(ctx.guild, duel.challengee)
+        if linked_here:
+            for duelist in (challenger, challengee):
+                if duelist.handle is None:
+                    raise DuelCogError(
+                        f'{duelist.mention} has no Codeforces handle linked in this'
+                        " server, so their duel can't be invalidated here."
+                    )
+        if await self.bot.user_db.invalidate_duel(duel.id) == 0:
+            raise DuelCogError(f'Unable to invalidate duel {duel.id}.')
         await ctx.send(
             f'Duel between {challenger.mention} and'
             f' {challengee.mention} has been invalidated.'
@@ -1179,14 +1419,13 @@ class Dueling(commands.Cog):
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not in a duel.')
 
-        duelid, challenger_id, challengee_id, start_time, _, _, _, _ = active
-        if datetime.datetime.now().timestamp() - start_time > _DUEL_INVALIDATE_TIME:
+        if time.time() - active.start_time > _DUEL_INVALIDATE_TIME:
             window = cf_common.pretty_time_format(_DUEL_INVALIDATE_TIME)
             raise DuelCogError(
                 f'{ctx.author.mention}, you can invalidate a duel only in its'
                 f' first {window}.'
             )
-        await self.invalidate_duel(ctx, duelid, challenger_id, challengee_id)
+        await self._invalidate_duel(ctx, active, linked_here=False)
 
     @duel.command(brief="Invalidate a member's ongoing duel")
     @app_commands.describe(member='A member in the duel to invalidate')
@@ -1201,8 +1440,7 @@ class Dueling(commands.Cog):
         if not active:
             raise DuelCogError(f'{member.mention} is not in a duel.')
 
-        duelid, challenger_id, challengee_id, _, _, _, _, _ = active
-        await self.invalidate_duel(ctx, duelid, challenger_id, challengee_id)
+        await self._invalidate_duel(ctx, active, linked_here=True)
 
     # Plotting is slow, so it has a cooldown, which a mistyped member doesn't
     # spend.
@@ -1276,12 +1514,9 @@ class Dueling(commands.Cog):
         plt.xlim(0, time_tick - 1)
         plt.ylim(min_rating - 100, max_rating + 100)
 
+        names = {member.id: member.display_name for member in members}
         labels = [
-            gc.StrWrap(
-                '{} ({})'.format(
-                    ctx.guild.get_member(duelist).display_name, rating_data[-1][1]
-                )
-            )
+            gc.StrWrap(f'{names[duelist]} ({rating_data[-1][1]})')
             for duelist, rating_data in plot_data.items()
         ]
         plt.legend(labels, loc='upper left', prop=gc.fontprop)

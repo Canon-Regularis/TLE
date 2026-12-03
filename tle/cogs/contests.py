@@ -1281,15 +1281,20 @@ class Contests(commands.Cog):
         user='The member to take out of the rated virtual contest they are in'
     )
     async def _unregistervc(self, ctx: commands.Context, user: discord.Member) -> None:
-        """Take a member out of the rated virtual contest they are in, so that
-        it doesn't change their rating.
+        """Take a member out of the rated virtual contest they are in, if this
+        server started it, so that it doesn't change their rating.
 
         Examples:
             /_unregistervc user:@alice
             ;_unregistervc @alice
         """
-        if not await self.bot.user_db.leave_ongoing_rated_vc(str(user.id)):
-            raise ContestCogError(f"{user.mention} isn't in a rated virtual contest.")
+        # Only this server's: another server's contest is its own to manage.
+        if not await self.bot.user_db.leave_ongoing_rated_vc(
+            str(user.id), ctx.guild.id
+        ):
+            raise ContestCogError(
+                f"{user.mention} isn't in a rated virtual contest of this server."
+            )
         await ctx.send(
             embed=discord_common.embed_success(
                 f'Took {user.mention} out of their rated virtual contest.'
@@ -1372,7 +1377,10 @@ class Contests(commands.Cog):
             # Only rated members: those who finished a rated vc.
             rated = await self.bot.user_db.get_vc_ratings_for_guild(ctx.guild.id)
             for member_id, handle, rating in rated:
-                member = await self.member_converter.convert(ctx, str(member_id))
+                try:
+                    member = await self.member_converter.convert(ctx, str(member_id))
+                except commands.MemberNotFound:
+                    continue  # left, before the bot marked their handle so
                 users.append((member, handle, rating))
         users.sort(key=lambda user: -user[2])
 

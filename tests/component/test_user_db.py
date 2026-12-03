@@ -16,6 +16,7 @@ from tle.kcpc.core.db import Database
 from tle.kcpc.core.migrations import migrate
 from tle.util.db import user_migrations
 from tle.util.db.user_db_conn import (
+    DUEL_EXPIRY_TIME,
     DatabaseDisabledError,
     Duel,
     DuelType,
@@ -277,6 +278,28 @@ class TestDuel:
     async def test_is_not_duelist(self, user_db):
         result = await user_db.is_duelist(999)
         assert result is None
+
+    async def test_a_challenge_expires_after_its_time(self, user_db, make_problem):
+        prob = make_problem(name='Duel Problem', contestId=1, index='A')
+        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        other = await user_db.create_duel(3, 4, 2000.0, prob, DuelType.OFFICIAL)
+        await user_db.start_duel(other, 2100.0)
+
+        assert [tuple(row) for row in await user_db.get_pending_duels()] == [
+            (duel_id, 1000.0 + DUEL_EXPIRY_TIME)
+        ]
+
+    async def test_a_draw_is_offered_once_in_an_ongoing_duel(
+        self, user_db, make_problem
+    ):
+        prob = make_problem(name='Duel Problem', contestId=1, index='A')
+        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        assert await user_db.offer_draw(duel_id, 1) == 0  # still pending
+        await user_db.start_duel(duel_id, 1100.0)
+
+        assert await user_db.offer_draw(duel_id, 1) == 1
+        assert await user_db.offer_draw(duel_id, 2) == 0  # offered already
+        assert (await user_db.check_duel_draw(2)).draw_offered_by == 1
 
     async def test_create_duel(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
@@ -551,7 +574,7 @@ class TestRatedVC:
 
     async def test_leave_the_ongoing_one(self, user_db):
         vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 'guild1', ['u1'])
-        assert await user_db.leave_ongoing_rated_vc('u1') == 1
+        assert await user_db.leave_ongoing_rated_vc('u1', 'guild1') == 1
         assert await user_db.get_rated_vc_user_ids(vc_id) == []
 
 
@@ -1006,7 +1029,7 @@ class TestWritersInterleaved:
             42, 1000.0, 2000.0, 'guild1', ['u1', 'u2']
         )
         deltas = {'u1': 10, 'u2': 20}
-        assert await user_db.leave_ongoing_rated_vc('u2') == 1
+        assert await user_db.leave_ongoing_rated_vc('u2', 'guild1') == 1
 
         changes = await user_db.record_rated_vc_results(vc_id, deltas)
 
@@ -1099,12 +1122,18 @@ class TestRatedVcMembers:
         ) == [('u1', 1540), ('u3', 1700)]
         assert (await user_db.get_rated_vc(vc_id)).status == RatedVC.FINISHED
 
+    async def test_leaving_removes_only_from_this_servers_ongoing_one(self, user_db):
+        await user_db.create_rated_vc(42, 0.0, 1.0, 'guild2', ['u1'])
+        # Another server's contest is its own to manage.
+        assert await user_db.leave_ongoing_rated_vc('u1', 'guild1') == 0
+        assert await user_db.leave_ongoing_rated_vc('u1', 'guild2') == 1
+
     async def test_leaving_removes_only_from_the_ongoing_one(self, user_db):
         old = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['u1'])
         await user_db.record_rated_vc_results(old, {'u1': 10})
-        assert await user_db.leave_ongoing_rated_vc('u1') == 0
+        assert await user_db.leave_ongoing_rated_vc('u1', 'guild1') == 0
         new = await user_db.create_rated_vc(43, 2.0, 3.0, 'guild1', ['u1'])
-        assert await user_db.leave_ongoing_rated_vc('u1') == 1
+        assert await user_db.leave_ongoing_rated_vc('u1', 'guild1') == 1
         assert await user_db.get_rated_vc_user_ids(new) == []
         assert await user_db.get_vc_rating('u1') == 1510
 
@@ -1431,7 +1460,7 @@ class TestAFileThatBreaksTheRuleAlready:
             assert await user_db.record_rated_vc_results(1, {'u1': 10}) == {
                 'u1': (1600, 1610)
             }
-            assert await user_db.leave_ongoing_rated_vc('u1') == 1
+            assert await user_db.leave_ongoing_rated_vc('u1', 'g') == 1
             await user_db.finish_rated_vc(2)
         finally:
             await user_db.close()

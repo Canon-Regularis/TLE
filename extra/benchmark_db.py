@@ -379,9 +379,11 @@ def cases(sizes: Sizes) -> list[Case]:
 
     async def challenge_before(c: Connections) -> None:
         async def write() -> None:
+            # What create_duel ran before #21: a check of each member, then the
+            # duel, in a schema without the columns added since.
             for user_id in (member, member + 1):
                 await c.user.check_duel_challenge(user_id)
-            await c.user.create_duel(member, member + 1, 0.0, _PROBLEM, 1)
+            await c.user.database.execute(_OLD_DUEL_INSERT, (member, member + 1))
 
         await rolled_back(c.user.database, write)
 
@@ -450,7 +452,8 @@ def cases(sizes: Sizes) -> list[Case]:
         same(lambda c: c.user.get_ongoing_rated_vc_ids(), 'get_ongoing_rated_vc_ids'),
         same(lambda c: c.user.get_vc_rating(vc_member), 'get_vc_rating'),
         same(
-            lambda c: c.user.leave_ongoing_rated_vc('nobody'), 'leave_ongoing_rated_vc'
+            lambda c: c.user.leave_ongoing_rated_vc('nobody', BIG_GUILD),
+            'leave_ongoing_rated_vc',
         ),
         same(
             lambda c: c.results.claimants('atcoder', 'coder7', 99, now=NOW),
@@ -508,6 +511,12 @@ def cases(sizes: Sizes) -> list[Case]:
             'get_latest_rating_by_handle',
         ),
     ]
+
+
+_OLD_DUEL_INSERT = (
+    'INSERT INTO duel (challenger, challengee, issue_time, problem_name,'
+    " contest_id, p_index, status, type) VALUES (?, ?, 0, 'A', 1, 'A', 0, 1)"
+)
 
 
 @dataclass(frozen=True)
