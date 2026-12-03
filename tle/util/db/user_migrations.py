@@ -249,6 +249,11 @@ async def _has_table(db: Database, name: str) -> bool:
     return await db.fetchone(query, (name,)) is not None
 
 
+async def _has_column(db: Database, table: str, name: str) -> bool:
+    query = 'SELECT 1 AS found FROM pragma_table_info(?) WHERE name = ?'
+    return await db.fetchone(query, (table, name)) is not None
+
+
 async def _drop_the_old_starboard_tables(db: Database) -> None:
     """Migration 1 copied them into the _v1 tables; kept, they came back
     whenever a server's last starboard was deleted.
@@ -390,6 +395,28 @@ async def _index_the_lookups(db: Database) -> None:
         await db.execute(statement)
 
 
+async def _keep_challenges_and_draw_offers(db: Database) -> None:
+    """When each challenge expires, and who offered a draw, so that a restart
+    loses neither.
+
+    A pending challenge (status 0) is given the 5 minutes that challenges had
+    then. The index holds pending duels only, by when they expire, for queries
+    of duels whose status is 0.
+    """
+    for column, kind in (('expires_at', 'REAL'), ('draw_offered_by', 'INTEGER')):
+        # Unless it is there already: a file's migrations can run again.
+        if not await _has_column(db, 'duel', column):
+            await db.execute(f'ALTER TABLE duel ADD COLUMN {column} {kind}')
+    await db.execute(
+        'UPDATE duel SET expires_at = issue_time + 300'
+        ' WHERE status = 0 AND expires_at IS NULL'
+    )
+    await db.execute(
+        'CREATE INDEX IF NOT EXISTS ix_duel_pending_expires_at'
+        ' ON duel (expires_at) WHERE status = 0'
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
@@ -397,5 +424,10 @@ MIGRATIONS: tuple[Migration, ...] = (
         3,
         'index the lookups and allow one active duel or rated vc',
         _index_the_lookups,
+    ),
+    Migration(
+        4,
+        'keep the expiry of challenges and offers of draws',
+        _keep_challenges_and_draw_offers,
     ),
 )
