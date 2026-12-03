@@ -80,6 +80,13 @@ everything.
   `duel withdraw`, and whether this server switched them off, but not
   channels. `/duel selfregister` needs a Codeforces handle linked first, with
   `/link codeforces`.
+  Duels are shared by every server the bot is in. A duelist can always end
+  their own duel, even with someone who left. Someone who isn't a member is
+  shown by the Codeforces handle they linked in this server, else as
+  `member <ID>`, and is never pinged. A moderator's `;duel _invalidate`, and
+  `;_unregistervc`, act only on duels whose duelists both linked a handle in
+  this server (kept after they leave), and on rated virtual contests started
+  here. A challenge still expires after a restart, and a draw offer is kept.
 - **Starboard.** Messages in the staff channel and its threads, in private
   threads, and in channels that some readers of the starboard channel can't
   see, by their roles or their own permissions, are never reposted. Messages
