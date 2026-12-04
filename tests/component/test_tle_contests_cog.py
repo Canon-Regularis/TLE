@@ -16,7 +16,7 @@ import itertools
 import json
 import logging
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, call
@@ -30,6 +30,7 @@ from tle import constants
 from tle.__main__ import TLEBot
 from tle.access.cog import RATED_VC_STAFF_WARNING, RATED_VC_WARNING
 from tle.access.help import describe_cooldown
+from tle.access.rules import Limit
 from tle.access.service import AccessService
 from tle.access.settings import GuildAccess
 from tle.cogs import contests
@@ -37,8 +38,27 @@ from tle.cogs.contests import (
     RANKLIST_LISTED_NOTE,
     RANKLIST_OFFICIAL_NOTE,
     RANKLIST_PREDICTED_NOTE,
+    RATED_VC_ALL_BUSY_TEXT,
+    RATED_VC_BUSY_TEXT,
     RATED_VC_CHANNEL_SET_TEXT,
+    RATED_VC_CHECKING_TEXT,
+    RATED_VC_CLOSED_TEXT,
+    RATED_VC_CODEFORCES_TEXT,
+    RATED_VC_ENDED_TEXT,
+    RATED_VC_FULL_TEXT,
+    RATED_VC_JOINED_TEXT,
+    RATED_VC_LEFT_SIGNUP_TEXT,
+    RATED_VC_LEFT_TEXT,
+    RATED_VC_NAMES_TEXT,
+    RATED_VC_NOBODY_TEXT,
+    RATED_VC_NOTHING_TO_LEAVE_TEXT,
+    RATED_VC_NOT_IN_TEXT,
+    RATED_VC_NOT_JOINED_TEXT,
+    RATED_VC_NO_HANDLE_TEXT,
+    RATED_VC_OTHER_SIGNUP_TEXT,
+    RATED_VC_SIGNUP_OPEN_TEXT,
     RATED_VC_START_TEXT,
+    RATED_VC_VISITED_TEXT,
     UNASSIGNABLE_REMINDER_ROLE_TEXT,
     UNLISTED_NOTE,
     UNSCORABLE_RATED_VC_TEXT,
@@ -46,6 +66,8 @@ from tle.cogs.contests import (
     VC_RANKLIST_NOTE,
     ContestCogError,
     Contests,
+    RatedVcLeaveView,
+    _SignUp,
 )
 from tle.config import Settings
 from tle.util import codeforces_api as cf, codeforces_common as cf_common, tasks
@@ -213,8 +235,11 @@ def bot(user_db: UserDbConn) -> MagicMock:
 
 
 @pytest.fixture
-def cog(bot: MagicMock) -> Contests:
-    return Contests(bot)
+async def cog(bot: MagicMock) -> AsyncIterator[Contests]:
+    cog = Contests(bot)
+    yield cog
+    # Its sign-ups' tasks end with it.
+    await cog.cog_unload()
 
 
 @pytest.fixture
@@ -222,6 +247,8 @@ async def access(bot: MagicMock) -> AccessService:
     """The bot's access service, in a server with a bot channel and a staff
     channel; its settings are kept in memory.
     """
+    # Nobody owns it: the access rules alone decide.
+    bot.owner_id, bot.owner_ids = None, set()
     service = AccessService(bot)
     settings = GuildAccess(frozenset({BOT_CHANNEL_ID}), STAFF_CHANNEL_ID)
     await service.change(GUILD_ID, lambda _: settings)
@@ -1043,7 +1070,7 @@ async def test_ratedvc_says_where_it_works(
     ctx = make_ctx(guild, make_channel(STAFF_CHANNEL_ID), make_member())
 
     with pytest.raises(ContestCogError) as refused:
-        await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID, make_member())
+        await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID)
 
     assert str(refused.value) == text
     # Codeforces wasn't asked anything, so the member's cooldown isn't spent.
@@ -1064,9 +1091,10 @@ async def test_ratedvc_refused_after_asking_codeforces_spends_its_cooldown(
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
 
     with pytest.raises(ContestCogError, match="can't be a rated virtual contest"):
-        await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID, make_member())
+        await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID)
 
     ctx.command.reset_cooldown.assert_not_called()
+    assert cog._signups == {}
 
 
 async def test_ratedvc_refuses_a_contest_it_cannot_score_before_asking_codeforces(
@@ -1085,7 +1113,7 @@ async def test_ratedvc_refuses_a_contest_it_cannot_score_before_asking_codeforce
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
 
     with pytest.raises(ContestCogError) as refused:
-        await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID, make_member())
+        await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID)
 
     assert str(refused.value) == UNSCORABLE_RATED_VC_TEXT.format(
         name=f'`{CONTEST_NAME}`'
@@ -1094,44 +1122,13 @@ async def test_ratedvc_refuses_a_contest_it_cannot_score_before_asking_codeforce
     ctx.command.reset_cooldown.assert_called_once_with(ctx)
 
 
-async def test_ratedvc_asks_its_members_to_start_on_their_own_within_10_minutes(
-    cog: Contests,
-    bot: MagicMock,
-    user_db: UserDbConn,
-    guild: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
-    clock: 'Clock',
-) -> None:
-    bot.cf_cache.contest_cache.get_contest.return_value = make_contest('FINISHED')
-    changes = [make_change(f'rated{rank}', rank, 0) for rank in range(1, 51)]
-    monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=changes))
-    monkeypatch.setattr(cf_common, 'user_db', user_db)
-    monkeypatch.setattr(
-        cf_common, 'get_visited_contests', AsyncMock(return_value=set())
-    )
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'alice')
-    await user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
-    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
-
-    await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID, make_member())
-
-    _, alert = ctx.send.await_args_list
-    # The contest's 2 hours, and the 10 minutes to start it.
-    assert alert.kwargs['embed'].description == (
-        'You have 130 minutes to finish the contest!\n'
-        + RATED_VC_START_TEXT.format(minutes=10)
-    )
-    [vc_id] = await user_db.get_ongoing_rated_vc_ids()
-    vc = await user_db.get_rated_vc(vc_id)
-    assert (vc.start_time, vc.finish_time) == (clock.now, clock.now + 130 * 60)
-
-
 def findable_member(guild: MagicMock, member_id: int, name: str) -> MagicMock:
     """A member of the server, whom ``guild.get_member`` finds."""
     member = make_member()
     member.id = member_id
     member.mention = f'<@{member_id}>'
     member.display_name = name.capitalize()
+    member.guild_permissions = discord.Permissions.none()
     found = getattr(guild, 'members_found', {})
     found[member_id] = member
     guild.members_found = found
@@ -1139,98 +1136,804 @@ def findable_member(guild: MagicMock, member_id: int, name: str) -> MagicMock:
     return member
 
 
+def people(guild: MagicMock) -> tuple[MagicMock, MagicMock, MagicMock]:
+    """Alice, Bob and Carol, members of the server."""
+    return (
+        findable_member(guild, MEMBER_ID, 'alice'),
+        findable_member(guild, OTHER_ID, 'bob'),
+        findable_member(guild, THIRD_ID, 'carol'),
+    )
+
+
 async def ready_for_ratedvc(
     bot: MagicMock,
     user_db: UserDbConn,
     monkeypatch: pytest.MonkeyPatch,
     handles: Mapping[int, str],
-) -> None:
+) -> AsyncMock:
     """A rated contest that none of the members with ``handles`` has seen,
-    and the rated virtual contest channel.
+    and the rated virtual contest channel. Returns Codeforces' answer of the
+    contests that handles have submitted to.
     """
     bot.cf_cache.contest_cache.get_contest.return_value = make_contest('FINISHED')
     changes = [make_change(f'rated{rank}', rank, 0) for rank in range(1, 51)]
     monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=changes))
     monkeypatch.setattr(cf_common, 'user_db', user_db)
-    monkeypatch.setattr(
-        cf_common, 'get_visited_contests', AsyncMock(return_value=set())
-    )
+    visited = AsyncMock(return_value=set())
+    monkeypatch.setattr(cf_common, 'get_visited_contests', visited)
     for member_id, handle in handles.items():
         await user_db.set_handle(member_id, GUILD_ID, handle)
     await user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
+    return visited
 
 
-async def test_ratedvc_counts_a_member_named_twice_once(
-    cog: Contests,
-    bot: MagicMock,
-    user_db: UserDbConn,
-    guild: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    await ready_for_ratedvc(bot, user_db, monkeypatch, {MEMBER_ID: 'alice'})
-    alice = findable_member(guild, MEMBER_ID, 'alice')
-    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
-
-    await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID, alice, alice)
-
-    [vc_id] = await user_db.get_ongoing_rated_vc_ids()
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
-    starting, _ = ctx.send.await_args_list
-    assert starting.kwargs['embed'].description.count('[alice]') == 1
-
-
-async def test_two_ratedvc_at_once_with_a_member_in_common_start_one(
-    cog: Contests,
-    bot: MagicMock,
-    user_db: UserDbConn,
-    guild: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    await ready_for_ratedvc(
+@pytest.fixture
+async def visited(
+    bot: MagicMock, user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch
+) -> AsyncMock:
+    """Ready for ;ratedvc, with Alice, Bob and Carol's handles linked."""
+    return await ready_for_ratedvc(
         bot,
         user_db,
         monkeypatch,
         {MEMBER_ID: 'alice', OTHER_ID: 'bob', THIRD_ID: 'carol'},
     )
-    alice, bob, carol = (
-        findable_member(guild, member_id, name)
-        for member_id, name in (
-            (MEMBER_ID, 'alice'),
-            (OTHER_ID, 'bob'),
-            (THIRD_ID, 'carol'),
-        )
+
+
+async def open_signup(
+    cog: Contests, guild: MagicMock, author: MagicMock | None = None
+) -> tuple[_SignUp, MagicMock]:
+    """Post a sign-up with ;ratedvc; the sign-up, and the context."""
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), author or make_member())
+    await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID)
+    return cog._signups[guild.id], ctx
+
+
+def make_press(bot: MagicMock, member: MagicMock) -> MagicMock:
+    """A press of a button by ``member``; its answers are recorded."""
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.user = member
+    interaction.guild_id = GUILD_ID
+    interaction.client = bot
+    interaction.is_expired.return_value = False
+    interaction.response = MagicMock()
+    interaction.response.is_done.return_value = False
+    interaction.response.defer = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    interaction.followup = MagicMock()
+    interaction.followup.send = AsyncMock()
+    return interaction
+
+
+def answer(interaction: MagicMock) -> str:
+    """The one answer to a press, which only the member who pressed sees."""
+    [sent] = (
+        interaction.followup.send.await_args_list
+        + interaction.response.send_message.await_args_list
     )
-    # Both pass the first check before either is stored: Codeforces is asked
-    # in between.
-    both_checked = asyncio.Event()
+    assert sent.kwargs['ephemeral'] is True
+    return str(sent.kwargs['embed'].description)
+
+
+async def join(cog: Contests, signup: _SignUp, member: MagicMock) -> str:
+    """Press Join as ``member``; the answer."""
+    assert signup.view is not None
+    interaction = make_press(cog.bot, member)
+    await signup.view.join_button.callback(interaction)
+    return answer(interaction)
+
+
+async def leave(cog: Contests, signup: _SignUp, member: MagicMock) -> str:
+    """Press the sign-up's Leave as ``member``; the answer."""
+    assert signup.view is not None
+    interaction = make_press(cog.bot, member)
+    await signup.view.leave_button.callback(interaction)
+    return answer(interaction)
+
+
+def shown(signup: _SignUp) -> discord.Embed:
+    """The sign-up as it was last shown."""
+    assert signup.message is not None
+    embed = signup.message.edit.await_args.kwargs['embed']
+    assert isinstance(embed, discord.Embed)
+    return embed
+
+
+def joined_field(embed: discord.Embed) -> tuple[str, str]:
+    [field] = embed.fields
+    return str(field.name), str(field.value)
+
+
+async def test_ratedvc_refuses_names_before_asking_codeforces(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    visited: AsyncMock,
+) -> None:
+    # Nobody takes part without pressing Join.
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID, members=f'<@{OTHER_ID}>')
+
+    assert str(refused.value) == RATED_VC_NAMES_TEXT
+    cf.contest.ratingChanges.assert_not_awaited()
+    ctx.command.reset_cooldown.assert_called_once_with(ctx)
+    assert cog._signups == {}
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+
+
+async def test_ratedvc_posts_a_sign_up_with_nobody_in_it(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    visited: AsyncMock,
+    clock: 'Clock',
+) -> None:
+    signup, ctx = await open_signup(cog, guild)
+
+    embed = sent_embed(ctx)
+    assert embed.title == f'Rated virtual contest: {CONTEST_NAME}'
+    assert f'It starts <t:{VC_START + 5 * 60}:R>' in str(embed.description)
+    assert 'You will have 130 minutes to finish it.' in str(embed.description)
+    assert joined_field(embed) == ('Joined (0/25)', 'Nobody yet.')
+    view = ctx.send.await_args.kwargs['view']
+    assert view is signup.view
+    assert [item.label for item in view.children] == ['Join', 'Leave']
+    assert signup.message is ctx.send.return_value
+    assert signup.joined == {}
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+    visited.assert_not_awaited()
+    ctx.command.reset_cooldown.assert_not_called()
+
+
+async def test_a_server_has_one_sign_up_open_at_a_time(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    visited: AsyncMock,
+) -> None:
+    signup, _ = await open_signup(cog, guild)
+    assert signup.message is not None
+    signup.message.jump_url = 'https://discord.com/channels/1/2/3'
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).ratedvc.callback(cog, ctx, CONTEST_ID)
+
+    assert str(refused.value) == RATED_VC_SIGNUP_OPEN_TEXT.format(
+        link='https://discord.com/channels/1/2/3'
+    )
+    ctx.command.reset_cooldown.assert_called_once_with(ctx)
+    # Another server may open one meanwhile.
+    other_guild = MagicMock(spec=discord.Guild, id=GUILD_ID + 1)
+    await user_db.set_rated_vc_channel(GUILD_ID + 1, BOT_CHANNEL_ID)
+    other, _ = await open_signup(cog, other_guild)
+    assert cog._signups == {GUILD_ID: signup, GUILD_ID + 1: other}
+
+
+async def test_a_sign_up_opened_while_codeforces_was_asked_is_the_only_one(
+    cog: Contests,
+    guild: MagicMock,
+    visited: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    both_asked = asyncio.Event()
     calls = 0
 
-    async def visited(handles: list[str]) -> set[int]:
+    async def rating_changes(contest_id: int) -> list[RatingChange]:
         nonlocal calls
         calls += 1
         if calls == 2:
-            both_checked.set()
-        await both_checked.wait()
-        return set()
+            both_asked.set()
+        await both_asked.wait()
+        return [make_change(f'rated{rank}', rank, 0) for rank in range(1, 51)]
 
-    monkeypatch.setattr(cf_common, 'get_visited_contests', visited)
+    monkeypatch.setattr(cf.contest, 'ratingChanges', rating_changes)
     contexts = [
-        make_ctx(guild, make_channel(BOT_CHANNEL_ID), author)
-        for author in (alice, carol)
+        make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member()) for _ in range(2)
     ]
 
     results = await asyncio.gather(
-        type(cog).ratedvc.callback(cog, contexts[0], CONTEST_ID, alice, bob),
-        type(cog).ratedvc.callback(cog, contexts[1], CONTEST_ID, bob, carol),
+        *(type(cog).ratedvc.callback(cog, ctx, CONTEST_ID) for ctx in contexts),
         return_exceptions=True,
     )
 
-    # Either may be first; the other is refused, naming Bob.
-    assert sorted(map(str, results)) == sorted(
-        ['None', f'Already in a rated virtual contest: <@{OTHER_ID}>.']
+    assert [type(result) for result in results].count(ContestCogError) == 1
+    assert sum(ctx.send.await_count for ctx in contexts) == 1
+
+
+async def test_join_adds_the_member_with_one_codeforces_request(
+    cog: Contests,
+    guild: MagicMock,
+    visited: AsyncMock,
+    clock: 'Clock',
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    interaction = make_press(cog.bot, alice)
+    assert signup.view is not None
+
+    await signup.view.join_button.callback(interaction)
+
+    # Codeforces is asked, so the answer waits, privately.
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    assert answer(interaction) == (
+        f'You joined `{CONTEST_NAME}`. It starts <t:{VC_START + 5 * 60}:R>.'
     )
+    visited.assert_awaited_once_with(['alice'])
+    assert signup.joined == {MEMBER_ID: 'alice'}
+    assert signup.checking == set()
+    assert joined_field(shown(signup)) == ('Joined (1/25)', f'<@{MEMBER_ID}>')
+
+
+async def test_join_twice_is_refused_without_asking_codeforces_again(
+    cog: Contests, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+
+    assert await join(cog, signup, alice) == RATED_VC_JOINED_TEXT
+    visited.assert_awaited_once()
+
+
+async def test_a_full_sign_up_refuses_a_join_stating_the_limit(
+    cog: Contests, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, bob, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    signup.joined.update({member_id: f'h{member_id}' for member_id in range(24)})
+
+    # The 25th joins; the 26th is refused, before Codeforces is asked.
+    assert (await join(cog, signup, alice)).startswith('You joined')
+    visited.reset_mock()
+    refusal = await join(cog, signup, bob)
+
+    assert refusal == RATED_VC_FULL_TEXT.format(limit=25)
+    assert 'at most 25 members' in refusal
+    visited.assert_not_awaited()
+    assert len(signup.joined) == 25
+    assert OTHER_ID not in signup.joined
+
+
+async def test_two_joins_for_the_last_place_admit_one(
+    cog: Contests, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, bob, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    signup.joined.update({member_id: f'h{member_id}' for member_id in range(24)})
+
+    answers = await asyncio.gather(join(cog, signup, alice), join(cog, signup, bob))
+
+    assert sorted(text.startswith('You joined') for text in answers) == [False, True]
+    assert RATED_VC_FULL_TEXT.format(limit=25) in answers
+    assert len(signup.joined) == 25
+
+
+async def test_join_without_a_handle_is_refused(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    dave = findable_member(guild, THIRD_ID + 1, 'dave')
+    signup, _ = await open_signup(cog, guild)
+
+    assert await join(cog, signup, dave) == RATED_VC_NO_HANDLE_TEXT
+    visited.assert_not_awaited()
+    assert signup.joined == {}
+    assert signup.checking == set()  # the place is free again
+
+
+async def test_join_by_a_member_in_a_rated_virtual_contest_is_refused(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    # In another server's contest: a member is in one at most, anywhere.
+    await user_db.create_rated_vc(CONTEST_ID, 0.0, 1.0, GUILD_ID + 1, [MEMBER_ID])
+    signup, _ = await open_signup(cog, guild)
+
+    assert await join(cog, signup, alice) == RATED_VC_BUSY_TEXT
+    visited.assert_not_awaited()
+    assert signup.joined == {}
+
+
+async def test_join_by_a_member_who_submitted_is_refused_and_remembered(
+    cog: Contests, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    visited.return_value = {CONTEST_ID}
+    signup, _ = await open_signup(cog, guild)
+    refusal = RATED_VC_VISITED_TEXT.format(name=f'`{CONTEST_NAME}`')
+
+    assert await join(cog, signup, alice) == refusal
+    assert await join(cog, signup, alice) == refusal
+    visited.assert_awaited_once_with(['alice'])
+    assert signup.joined == {}
+
+
+async def test_join_when_codeforces_fails_asks_to_try_again(
+    cog: Contests, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    visited.side_effect = cf.ClientError()
+    signup, _ = await open_signup(cog, guild)
+
+    assert await join(cog, signup, alice) == RATED_VC_CODEFORCES_TEXT
+    assert signup.joined == {}
+    assert signup.checking == set()
+
+    visited.side_effect = None
+    assert (await join(cog, signup, alice)).startswith('You joined')
+
+
+async def test_join_in_a_second_server_is_refused(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    other_guild = MagicMock(spec=discord.Guild, id=GUILD_ID + 1)
+    await user_db.set_rated_vc_channel(GUILD_ID + 1, BOT_CHANNEL_ID)
+    await user_db.set_handle(MEMBER_ID, GUILD_ID + 1, 'alice')
+    elsewhere, _ = await open_signup(cog, other_guild)
+    await join(cog, elsewhere, alice)
+    signup, _ = await open_signup(cog, guild)
+
+    assert await join(cog, signup, alice) == RATED_VC_OTHER_SIGNUP_TEXT
+    assert signup.joined == {}
+    assert elsewhere.joined == {MEMBER_ID: 'alice'}
+
+
+async def test_join_after_the_start_is_refused(
+    cog: Contests, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, bob, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    await cog._start_rated_vc(signup)
+
+    assert await join(cog, signup, bob) == RATED_VC_CLOSED_TEXT
+    assert signup.joined == {MEMBER_ID: 'alice'}
+
+
+async def test_a_join_checked_while_the_sign_up_closes_is_refused(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    asked, answered = asyncio.Event(), asyncio.Event()
+
+    async def slow(handles: list[str]) -> set[int]:
+        asked.set()
+        await answered.wait()
+        return set()
+
+    visited.side_effect = slow
+    joining = asyncio.create_task(join(cog, signup, alice))
+    await asked.wait()
+    # Still being checked: leaving waits, and the place is held.
+    assert await leave(cog, signup, alice) == RATED_VC_CHECKING_TEXT
+    await cog._start_rated_vc(signup)
+    answered.set()
+
+    assert await joining == RATED_VC_CLOSED_TEXT
+    assert signup.joined == {}
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+
+
+async def test_join_switched_off_is_refused_privately_before_anything(
+    cog: Contests,
+    guild: MagicMock,
+    visited: AsyncMock,
+    access: AccessService,
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await access.change(
+        GUILD_ID, lambda settings: settings.with_limit('ratedvc', Limit(off=True))
+    )
+    interaction = make_press(cog.bot, alice)
+    assert signup.view is not None
+
+    await signup.view.join_button.callback(interaction)
+
+    interaction.response.send_message.assert_awaited_once_with(
+        embed=ANY, ephemeral=True
+    )
+    interaction.response.defer.assert_not_awaited()
+    visited.assert_not_awaited()
+    assert signup.joined == {}
+
+
+async def test_leave_switched_off_is_refused_privately(
+    cog: Contests,
+    guild: MagicMock,
+    visited: AsyncMock,
+    access: AccessService,
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    await access.change(
+        GUILD_ID,
+        lambda settings: settings.with_limit('ratedvc leave', Limit(off=True)),
+    )
+    interaction = make_press(cog.bot, alice)
+    assert signup.view is not None
+
+    await signup.view.leave_button.callback(interaction)
+
+    interaction.response.send_message.assert_awaited_once_with(
+        embed=ANY, ephemeral=True
+    )
+    assert answer(interaction) != RATED_VC_LEFT_SIGNUP_TEXT
+    assert signup.joined == {MEMBER_ID: 'alice'}
+
+
+async def test_leave_takes_the_member_out_of_the_sign_up(
+    cog: Contests, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, bob, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+
+    assert await leave(cog, signup, bob) == RATED_VC_NOT_JOINED_TEXT
+    assert await leave(cog, signup, alice) == RATED_VC_LEFT_SIGNUP_TEXT
+    assert signup.joined == {}
+    assert joined_field(shown(signup)) == ('Joined (0/25)', 'Nobody yet.')
+
+
+async def test_the_contest_starts_for_exactly_those_who_joined(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    visited: AsyncMock,
+    clock: 'Clock',
+) -> None:
+    alice, bob, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    await join(cog, signup, bob)
+
+    await cog._start_rated_vc(signup)
+
     [vc_id] = await user_db.get_ongoing_rated_vc_ids()
-    assert str(OTHER_ID) in await user_db.get_rated_vc_user_ids(vc_id)
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [
+        str(MEMBER_ID),
+        str(OTHER_ID),
+    ]
+    vc = await user_db.get_rated_vc(vc_id)
+    # The contest's 2 hours, and the 10 minutes to start it.
+    assert (vc.start_time, vc.finish_time) == (clock.now, clock.now + 130 * 60)
+    starting, alert = signup.channel.send.await_args_list
+    assert starting.kwargs['embed'].title == f'Starting {CONTEST_NAME} for:'
+    assert starting.kwargs['embed'].description == (
+        f'[alice]({cf.PROFILE_BASE_URL}alice)\n[bob]({cf.PROFILE_BASE_URL}bob)'
+    )
+    assert alert.kwargs['embed'].description == (
+        'You have 130 minutes to finish the contest!\n'
+        + RATED_VC_START_TEXT.format(minutes=10)
+    )
+    # Only those who joined are pinged.
+    assert alert.args == (f'<@{MEMBER_ID}> <@{OTHER_ID}>',)
+    mentions = alert.kwargs['allowed_mentions']
+    assert (mentions.everyone, mentions.roles) == (False, False)
+    assert [user.id for user in mentions.users] == [MEMBER_ID, OTHER_ID]
+    view = alert.kwargs['view']
+    assert isinstance(view, RatedVcLeaveView)
+    assert (view.vc_id, view.finish_time, view.timeout) == (
+        vc_id,
+        vc.finish_time,
+        130 * 60,
+    )
+    assert view.message is signup.channel.send.return_value
+    assert cog.leave_views == {view}
+    # The sign-up has closed, and its buttons are disabled.
+    assert signup.view is not None
+    assert all(item.disabled for item in signup.view.children)
+    assert signup.message is not None
+    signup.message.edit.assert_awaited_with(embed=ANY, view=signup.view)
+    assert str(shown(signup).description).startswith('The sign-up has closed.')
+    assert cog._signups == {}
+
+
+async def test_the_sign_up_shows_it_closed_once_the_contest_is_stored(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    assert signup.message is not None
+    stored_by_then: list[list[int]] = []
+
+    async def edit(**kwargs: Any) -> None:
+        stored_by_then.append(await user_db.get_ongoing_rated_vc_ids())
+
+    signup.message.edit.side_effect = edit
+
+    await cog._start_rated_vc(signup)
+
+    # ;ratedvc leave finds the contest whenever the sign-up looks closed.
+    [[vc_id]] = stored_by_then
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+
+
+async def test_a_closed_sign_up_is_never_shown_open_again(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    assert signup.message is not None
+    # The edit showing Alice is slow, and the contest starts meanwhile.
+    refreshing, released = asyncio.Event(), asyncio.Event()
+    landed_open: list[bool] = []
+
+    async def edit(**kwargs: Any) -> None:
+        shows_open = 'Press **Join**' in str(kwargs['embed'].description)
+        if not refreshing.is_set():
+            refreshing.set()
+            await released.wait()
+        landed_open.append(shows_open)
+
+    signup.message.edit.side_effect = edit
+    refresh = asyncio.create_task(cog.refresh_signup(signup))
+    await refreshing.wait()
+    start = asyncio.create_task(cog._start_rated_vc(signup))
+    while not await user_db.get_ongoing_rated_vc_ids():
+        await asyncio.sleep(0.01)
+    for _ in range(20):  # the start goes on to show the sign-up closed
+        await asyncio.sleep(0)
+    released.set()
+    await asyncio.gather(refresh, start)
+    await cog.refresh_signup(signup)  # after the close: nothing
+
+    # The closed sign-up is what was shown last.
+    assert landed_open == [True, False]
+
+
+async def test_a_sign_up_nobody_joined_starts_nothing(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    signup, _ = await open_signup(cog, guild)
+
+    await cog._start_rated_vc(signup)
+
+    signup.channel.send.assert_awaited_once()
+    assert signup.channel.send.await_args.kwargs['embed'].description == (
+        RATED_VC_NOBODY_TEXT.format(name=f'`{CONTEST_NAME}`')
+    )
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+    assert cog._signups == {}
+
+
+async def test_a_member_in_a_contest_by_the_start_is_left_out_and_named(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, bob, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    await join(cog, signup, bob)
+    elsewhere = await user_db.create_rated_vc(
+        CONTEST_ID, 0.0, 1.0, GUILD_ID + 1, [OTHER_ID]
+    )
+
+    await cog._start_rated_vc(signup)
+
+    ongoing = await user_db.get_ongoing_rated_vc_ids()
+    [vc_id] = [vc_id for vc_id in ongoing if vc_id != elsewhere]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    starting, alert = signup.channel.send.await_args_list
+    assert starting.kwargs['embed'].description == (
+        f'[alice]({cf.PROFILE_BASE_URL}alice)\n\nLeft out, as they are in another '
+        f'rated virtual contest: <@{OTHER_ID}>'
+    )
+    assert alert.args == (f'<@{MEMBER_ID}>',)
+
+
+async def test_a_sign_up_whose_members_are_all_busy_starts_nothing(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    elsewhere = await user_db.create_rated_vc(
+        CONTEST_ID, 0.0, 1.0, GUILD_ID + 1, [MEMBER_ID]
+    )
+
+    await cog._start_rated_vc(signup)
+
+    assert await user_db.get_ongoing_rated_vc_ids() == [elsewhere]
+    signup.channel.send.assert_awaited_once()
+    assert signup.channel.send.await_args.kwargs['embed'].description == (
+        RATED_VC_ALL_BUSY_TEXT.format(name=f'`{CONTEST_NAME}`')
+    )
+
+
+async def test_the_contest_starts_once_the_sign_up_time_has_passed(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    visited: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(contests, '_RATED_VC_SIGNUP_TIME', 0)
+    signup, _ = await open_signup(cog, guild)
+    # Its task hasn't run yet: Alice joins before the time has passed.
+    signup.joined[MEMBER_ID] = 'alice'
+    assert signup.task is not None
+
+    await asyncio.wait_for(signup.task, 5)
+
+    [vc_id] = await user_db.get_ongoing_rated_vc_ids()
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    assert cog._signups == {}
+
+
+async def test_unloading_the_cog_drops_its_sign_ups(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    assert signup.task is not None
+
+    await cog.cog_unload()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(signup.task, 5)
+    assert cog._signups == {}
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+    assert signup.view is not None
+    assert signup.view.is_finished()
+
+
+async def press_leave(cog: Contests, vc_id: int, member: MagicMock) -> str:
+    """Press the Leave under the start of the contest ``vc_id``; the answer."""
+    view = RatedVcLeaveView(cog, vc_id, finish_time=VC_FINISH)
+    interaction = make_press(cog.bot, member)
+    await view.leave_button.callback(interaction)
+    return answer(interaction)
+
+
+async def test_leave_under_the_start_takes_the_member_out_of_that_contest(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, clock: 'Clock'
+) -> None:
+    alice, _, carol = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    other = await user_db.create_rated_vc(
+        CONTEST_ID, VC_START, VC_FINISH, GUILD_ID, [THIRD_ID]
+    )
+
+    assert await press_leave(cog, other, alice) == RATED_VC_NOT_IN_TEXT
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_TEXT
+
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(OTHER_ID)]
+    assert await user_db.get_rated_vc_user_ids(other) == [str(THIRD_ID)]
+    assert sorted(await user_db.get_ongoing_rated_vc_ids()) == sorted([vc_id, other])
+    assert await press_leave(cog, vc_id, carol) == RATED_VC_NOT_IN_TEXT
+
+
+async def test_the_leave_under_the_start_switched_off_is_refused_privately(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    access: AccessService,
+    clock: 'Clock',
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    await access.change(
+        GUILD_ID,
+        lambda settings: settings.with_limit('ratedvc leave', Limit(off=True)),
+    )
+
+    assert await press_leave(cog, vc_id, alice) != RATED_VC_LEFT_TEXT
+
+    assert str(MEMBER_ID) in await user_db.get_rated_vc_user_ids(vc_id)
+
+
+async def test_the_last_member_to_leave_ends_the_contest(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, clock: 'Clock'
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_TEXT
+
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+
+
+@pytest.mark.parametrize('how', ['time is up', 'finished'])
+async def test_leave_after_the_end_says_the_contest_has_ended(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, clock: 'Clock', how: str
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    if how == 'time is up':
+        clock.now = VC_FINISH
+    else:
+        await user_db.finish_rated_vc(vc_id)
+
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_ENDED_TEXT
+    assert str(MEMBER_ID) in await user_db.get_rated_vc_user_ids(vc_id)
+
+
+async def test_a_press_does_not_put_off_the_end_of_the_leave_under_the_start(
+    cog: Contests, guild: MagicMock, clock: 'Clock'
+) -> None:
+    view = RatedVcLeaveView(cog, 1, finish_time=VC_FINISH)
+    assert view.timeout == 130 * 60
+    clock.now = VC_START + 100 * 60
+
+    # discord.py restarts the timeout from this after the check.
+    assert await view.interaction_check(make_press(cog.bot, make_member())) is True
+
+    assert view.timeout == 30 * 60
+
+
+async def test_the_leave_under_the_start_is_disabled_when_the_contest_ends(
+    cog: Contests,
+) -> None:
+    view = RatedVcLeaveView(cog, 1, finish_time=0.0)
+    view.message = MagicMock(spec=discord.Message)
+    cog.leave_views.add(view)
+
+    await view.on_timeout()
+
+    assert all(item.disabled for item in view.children)
+    view.message.edit.assert_awaited_once_with(view=view)
+    assert cog.leave_views == set()
+
+
+async def test_ratedvc_leave_takes_the_member_out_of_the_sign_up(
+    cog: Contests, guild: MagicMock, visited: AsyncMock
+) -> None:
+    alice, _, _ = people(guild)
+    signup, _ = await open_signup(cog, guild)
+    await join(cog, signup, alice)
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
+
+    await type(cog).ratedvc_leave.callback(cog, ctx)
+
+    assert sent_embed(ctx).description == RATED_VC_LEFT_SIGNUP_TEXT
+    assert signup.joined == {}
+    assert joined_field(shown(signup)) == ('Joined (0/25)', 'Nobody yet.')
+
+
+async def test_ratedvc_leave_takes_the_member_out_of_this_server_s_contest(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, clock: 'Clock'
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
+
+    await type(cog).ratedvc_leave.callback(cog, ctx)
+
+    assert sent_embed(ctx).description == RATED_VC_LEFT_TEXT
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(OTHER_ID)]
+
+
+async def test_ratedvc_leave_with_nothing_to_leave_says_so(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, clock: 'Clock'
+) -> None:
+    alice, _, _ = people(guild)
+    # Another server's contest is its own.
+    elsewhere = await user_db.create_rated_vc(
+        CONTEST_ID, VC_START, VC_FINISH, GUILD_ID + 1, [MEMBER_ID]
+    )
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).ratedvc_leave.callback(cog, ctx)
+
+    assert str(refused.value) == RATED_VC_NOTHING_TO_LEAVE_TEXT
+    assert await user_db.get_rated_vc_user_ids(elsewhere) == [str(MEMBER_ID)]
+
+
+def test_ratedvc_help_states_the_limit_and_the_times(cog: Contests) -> None:
+    help_text = ' '.join(str(type(cog).ratedvc.help).split())
+
+    assert 'at most 25,' in help_text
+    assert 'After 5 minutes it starts' in help_text
+    assert 'plus 10 minutes to start it' in help_text
 
 
 async def test_unregistervc_takes_a_member_out_of_their_ongoing_contest_only(

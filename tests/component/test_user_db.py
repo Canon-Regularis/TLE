@@ -1137,6 +1137,34 @@ class TestRatedVcMembers:
         assert await user_db.get_rated_vc_user_ids(new) == []
         assert await user_db.get_vc_rating('u1') == 1510
 
+    async def test_leaving_one_contest_leaves_only_it_while_it_is_ongoing(
+        self, user_db
+    ):
+        old = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['u1', 'u2'])
+        await user_db.record_rated_vc_results(old, {'u1': 10, 'u2': 20})
+        new = await user_db.create_rated_vc(43, 2.0, 3.0, 'guild1', ['u1', 'u2'])
+
+        # A finished contest keeps its members, and their ratings.
+        assert await user_db.leave_rated_vc(old, 'u1') == 0
+        assert await user_db.leave_rated_vc(new, 'u3') == 0
+        assert await user_db.leave_rated_vc(new, 'u1') == 1
+
+        assert await user_db.get_rated_vc_user_ids(old) == ['u1', 'u2']
+        assert await user_db.get_rated_vc_user_ids(new) == ['u2']
+
+    async def test_the_ongoing_contest_of_a_member_is_found_in_any_server(
+        self, user_db
+    ):
+        old = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['u1'])
+        await user_db.record_rated_vc_results(old, {'u1': 10})
+        assert await user_db.get_ongoing_rated_vc_of('u1') is None
+
+        new = await user_db.create_rated_vc(43, 2.0, 3.0, 'guild2', ['u1'])
+
+        found = await user_db.get_ongoing_rated_vc_of('u1')
+        assert (found.id, found.guild_id) == (new, 'guild2')
+        assert await user_db.get_ongoing_rated_vc_of('u2') is None
+
 
 class TestHandleRace:
     async def test_two_members_linking_one_handle_at_once(self, user_db):

@@ -28,6 +28,7 @@ from tests.kcpc.component.booting import booted
 from tle import constants
 from tle.__main__ import TLEBot
 from tle.access.settings import GuildAccess
+from tle.cogs.contests import RATED_VC_NAMES_TEXT, RATED_VC_NOTHING_TO_LEAVE_TEXT
 from tle.util import codeforces_api as cf, codeforces_common as cf_common
 from tle.util.cache import ContestNotFound, RanklistNotMonitored
 from tle.util.codeforces_api import (
@@ -636,21 +637,17 @@ async def test_ratedvc_refused_before_it_asks_codeforces_costs_no_wait(
     rating_changes = AsyncMock(return_value=[])
     monkeypatch.setattr(cf.contest, 'ratingChanges', rating_changes)
     member = make_member(guild, MEMBER_ID)
-    guild.get_member.side_effect = {OTHER_ID: make_member(guild, OTHER_ID)}.get
-    ratedvc = f';ratedvc {CONTEST.id} <@{OTHER_ID}>'
+    ratedvc = f';ratedvc {CONTEST.id}'
 
     await use_prefix(bot, member, BOT_CHANNEL_ID, ratedvc)
     await bot.user_db.set_rated_vc_channel(GUILD_ID, GENERAL_ID)
     await use_prefix(bot, member, BOT_CHANNEL_ID, ratedvc)
     await bot.user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
-    await use_prefix(bot, member, BOT_CHANNEL_ID, f';ratedvc {CONTEST.id}')
-    await use_prefix(
-        bot, member, BOT_CHANNEL_ID, f';ratedvc {UNKNOWN_CONTEST_ID} <@{OTHER_ID}>'
-    )
+    # Members join by pressing Join: names are refused.
+    await use_prefix(bot, member, BOT_CHANNEL_ID, f'{ratedvc} <@{OTHER_ID}>')
+    await use_prefix(bot, member, BOT_CHANNEL_ID, f';ratedvc {UNKNOWN_CONTEST_ID}')
     # The bot couldn't score it.
-    await use_prefix(
-        bot, member, BOT_CHANNEL_ID, f';ratedvc {IOI_CONTEST.id} <@{OTHER_ID}>'
-    )
+    await use_prefix(bot, member, BOT_CHANNEL_ID, f';ratedvc {IOI_CONTEST.id}')
     rating_changes.assert_not_awaited()
     # This one asks Codeforces, so it counts.
     await use_prefix(bot, member, BOT_CHANNEL_ID, ratedvc)
@@ -660,7 +657,7 @@ async def test_ratedvc_refused_before_it_asks_codeforces_costs_no_wait(
     assert refusals == [
         'There is no rated virtual contest channel yet. Ask an admin to set one.',
         f'Use this command in <#{GENERAL_ID}>, the rated virtual contest channel.',
-        'Name the members who take part, yourself included if you do.',
+        RATED_VC_NAMES_TEXT,
         f'Contest with ID `{UNKNOWN_CONTEST_ID}` not found',
         f"`{IOI_CONTEST.name}` can't be a rated virtual contest: the bot scores "
         'only contests in Codeforces or ICPC format.',
@@ -671,6 +668,36 @@ async def test_ratedvc_refused_before_it_asks_codeforces_costs_no_wait(
         r'You can use `;ratedvc` again in \d+ seconds?\.', cooldown or ''
     )
     rating_changes.assert_awaited_once_with(contest_id=CONTEST.id)
+
+
+@pytest.mark.usefixtures('codeforces', 'contests')
+async def test_ratedvc_with_a_contest_posts_its_sign_up(
+    bot: TLEBot, guild: MagicMock, posted: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rated = [MagicMock() for _ in range(50)]
+    monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=rated))
+    await bot.user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
+    member = make_member(guild, MEMBER_ID)
+
+    await use_prefix(bot, member, BOT_CHANNEL_ID, f';ratedvc {CONTEST.id}')
+
+    posted.assert_awaited_once()
+    view = posted.await_args.kwargs['view']
+    assert [item.label for item in view.children] == ['Join', 'Leave']
+    cog = bot.get_cog('Contests')
+    await cog.cog_unload()  # its sign-up ends with the test
+
+
+async def test_ratedvc_leave_runs_its_subcommand_at_no_cost(
+    bot: TLEBot, guild: MagicMock, posted: AsyncMock
+) -> None:
+    member = make_member(guild, MEMBER_ID)
+
+    # Not taken for a contest id, and without a cooldown.
+    await use_prefix(bot, member, BOT_CHANNEL_ID, ';ratedvc leave')
+    await use_prefix(bot, member, BOT_CHANNEL_ID, ';ratedvc leave')
+
+    assert texts(posted) == [RATED_VC_NOTHING_TO_LEAVE_TEXT] * 2
 
 
 # _nogud: the access rules decide who may use it, and a member without a

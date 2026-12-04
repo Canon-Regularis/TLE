@@ -92,6 +92,7 @@ EXPECTED: tuple[tuple[Who, Where, tuple[str, ...]], ...] = (
             'remind on',
             'remind off',
             'get_ratedvc_channel',
+            'ratedvc leave',
             'vcrating',
             # duels
             'duel',
@@ -291,7 +292,7 @@ def test_every_rule() -> None:
     }
     assert wrong == {}
     assert sorted(set(RULES) - set(expected)) == []
-    assert len(RULES) == len(expected) == 156
+    assert len(RULES) == len(expected) == 157
 
 
 @pytest.mark.parametrize(
@@ -1126,8 +1127,8 @@ def test_the_reader_refuses_what_it_cannot_read(source: str) -> None:
         declared_commands(source)
 
 
-def test_the_cogs_declare_102_tle_and_50_kcpc_commands() -> None:
-    assert len(declared_in(TLE_COG_FILES)) == 102
+def test_the_cogs_declare_103_tle_and_50_kcpc_commands() -> None:
+    assert len(declared_in(TLE_COG_FILES)) == 103
     assert len(declared_in(KCPC_COG_FILES)) == 50
 
 
@@ -1137,8 +1138,8 @@ def test_the_table_has_a_rule_for_exactly_the_declared_commands() -> None:
 
     assert sorted(names - ruled) == [], 'commands without a rule'
     assert sorted(ruled - names) == [], 'rules for no command'
-    assert len(names) == 160
-    assert len(RULES) == 160 - len(TWINS) == 156
+    assert len(names) == 161
+    assert len(RULES) == 161 - len(TWINS) == 157
 
 
 def test_the_kcpc_admin_groups_are_attached_under_kcpc() -> None:

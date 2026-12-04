@@ -1,12 +1,13 @@
 import asyncio
 import contextlib
+import dataclasses
 import datetime as dt
 import functools
 import json
 import logging
 import time
 from collections import defaultdict, namedtuple
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import discord
@@ -42,6 +43,10 @@ _RATED_VC_EXTRA_TIME = 10 * 60  # seconds
 # channel is gone, and after which one still unfinished is warned of.
 _RATED_VC_GRACE_TIME = 60 * 60  # seconds
 _MIN_RATED_CONTESTANTS_FOR_RATED_VC = 50
+# How long a rated virtual contest's sign-up stays open, and how many members
+# may join it: each costs a Codeforces request every 5 minutes while it runs.
+_RATED_VC_SIGNUP_TIME = 5 * 60  # seconds
+_RATED_VC_MAX_MEMBERS = 25
 
 NO_REMINDERS_TEXT = "Contest reminders aren't set up in this server."
 REMINDER_CHANNEL_GONE_TEXT = (
@@ -95,6 +100,40 @@ UNSCORABLE_RATED_VC_TEXT = (
     "{name} can't be a rated virtual contest: the bot scores only contests in "
     'Codeforces or ICPC format.'
 )
+# The sign-up of a rated virtual contest, and why a Join or a Leave is refused.
+RATED_VC_NAMES_TEXT = (
+    'Name nobody: members take part by pressing Join under the sign-up that '
+    '`;ratedvc <contest_id>` posts.'
+)
+RATED_VC_SIGNUP_OPEN_TEXT = (
+    'This server has a sign-up open already: {link}. Start another once it closes.'
+)
+RATED_VC_FULL_TEXT = (
+    'This rated virtual contest is full: it takes at most {limit} members.'
+)
+RATED_VC_CLOSED_TEXT = 'This sign-up has closed.'
+RATED_VC_JOINED_TEXT = 'You have joined already.'
+RATED_VC_CHECKING_TEXT = 'Your Join is still being checked. Try again in a moment.'
+RATED_VC_OTHER_SIGNUP_TEXT = (
+    'You have joined a sign-up in another server. Leave it first.'
+)
+RATED_VC_NO_HANDLE_TEXT = 'Link your Codeforces handle first, with `/link codeforces`.'
+RATED_VC_BUSY_TEXT = 'You are in a rated virtual contest already.'
+RATED_VC_VISITED_TEXT = "You have submitted to {name} already, so you can't take part."
+RATED_VC_CODEFORCES_TEXT = "Codeforces didn't answer. Try again in a moment."
+RATED_VC_NOT_JOINED_TEXT = "You haven't joined this sign-up."
+RATED_VC_ENDED_TEXT = 'This rated virtual contest has ended.'
+RATED_VC_NOT_IN_TEXT = "You aren't in this rated virtual contest."
+RATED_VC_NOTHING_TO_LEAVE_TEXT = (
+    'You are in no sign-up or rated virtual contest of this server.'
+)
+RATED_VC_NOBODY_TEXT = "Nobody joined {name}, so it doesn't start."
+RATED_VC_ALL_BUSY_TEXT = (
+    'Everyone who joined {name} is in another rated virtual contest already, so '
+    "it doesn't start."
+)
+RATED_VC_LEFT_SIGNUP_TEXT = 'You left the sign-up.'
+RATED_VC_LEFT_TEXT = "You left the rated virtual contest: it won't change your rating."
 # The marks after a handle in standings: a virtual contestant, and a member
 # whom the public standings leave out.
 _PARTY_MARKS = {'VIRTUAL': '#', rl.UNLISTED: '*'}
@@ -184,12 +223,144 @@ async def _send_reminder_at(
     await channel.send(role.mention, embed=embed, allowed_mentions=mentions)
 
 
-def _busy_text(ctx: commands.Context, member_ids: Sequence[str]) -> str:
-    """The refusal of a rated virtual contest whose ``member_ids`` are in one."""
-    busy = ', '.join(
-        ctx.guild.get_member(int(member_id)).mention for member_id in member_ids
-    )
-    return f'Already in a rated virtual contest: {busy}.'
+@dataclasses.dataclass(eq=False)
+class _SignUp:
+    """The open sign-up of a rated virtual contest. It is kept in memory only:
+    a restart drops it.
+    """
+
+    guild_id: int
+    # Where it was posted, and where the contest starts.
+    channel: Any
+    contest: Any
+    closes_at: float
+    color: int
+    # The members who joined, with their handles, in the order they joined.
+    joined: dict[int, str] = dataclasses.field(default_factory=dict)
+    # The members whose Join is being checked: each holds a place.
+    checking: set[int] = dataclasses.field(default_factory=set)
+    # The members refused for having submitted to the contest, so that
+    # Codeforces isn't asked again.
+    seen_contest: set[int] = dataclasses.field(default_factory=set)
+    open: bool = True
+    message: discord.Message | None = None
+    view: 'RatedVcSignUpView | None' = None
+    task: 'asyncio.Task[None] | None' = None
+    # Held while the message is edited, so that an edit showing who has joined
+    # can't land after the one that closes it.
+    edit_lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+
+    def holds(self, member_id: int) -> bool:
+        """Whether the member joined, or their Join is being checked."""
+        return member_id in self.joined or member_id in self.checking
+
+
+async def _answer(
+    interaction: discord.Interaction, flow: Awaitable[str], *, deferred: bool
+) -> bool:
+    """Answer a button press privately: what ``flow`` did, or why it was
+    refused. Whether it did anything.
+    """
+    try:
+        text = await flow
+    except ContestCogError as refused:
+        embed = discord_common.embed_alert(refused)
+        done = False
+    else:
+        embed = discord_common.embed_success(text)
+        done = True
+    if deferred:
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    else:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+    return done
+
+
+class RatedVcSignUpView(discord.ui.View):
+    """The Join and Leave buttons of a rated virtual contest's sign-up.
+
+    Join counts as ratedvc, and Leave as ratedvc leave, for the access rules:
+    who may use them, and whether this server switched them off. Channels don't
+    count, as the sign-up was posted where ratedvc is allowed. The buttons
+    don't time out: the cog disables them when the contest starts.
+    """
+
+    def __init__(self, cog: 'Contests', signup: _SignUp) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.signup = signup
+
+    @discord.ui.button(label='Join', style=discord.ButtonStyle.success)
+    async def join_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button[Any]
+    ) -> None:
+        if not await discord_common.button_allowed(interaction, 'ratedvc'):
+            return
+        # Codeforces is asked, which can take longer than an answer may.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if await _answer(
+            interaction,
+            self.cog.join_signup(self.signup, interaction.user.id),
+            deferred=True,
+        ):
+            await self.cog.refresh_signup(self.signup)
+
+    @discord.ui.button(label='Leave', style=discord.ButtonStyle.secondary)
+    async def leave_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button[Any]
+    ) -> None:
+        if not await discord_common.button_allowed(interaction, 'ratedvc leave'):
+            return
+        if await _answer(
+            interaction,
+            self.cog.leave_signup(self.signup, interaction.user.id),
+            deferred=False,
+        ):
+            await self.cog.refresh_signup(self.signup)
+
+
+class RatedVcLeaveView(discord.ui.View):
+    """The Leave button under the start of a rated virtual contest. It counts
+    as ratedvc leave for the access rules, and times out when the contest
+    ends; ;ratedvc leave works after a restart too.
+    """
+
+    def __init__(self, cog: 'Contests', vc_id: int, *, finish_time: float) -> None:
+        super().__init__(timeout=self._left(finish_time))
+        self.cog = cog
+        self.vc_id = vc_id
+        self.finish_time = finish_time
+        self.message: discord.Message | None = None
+
+    @staticmethod
+    def _left(finish_time: float) -> float:
+        return max(finish_time - time.time(), 1.0)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # discord.py restarts the timeout after each press, from what this
+        # sets: the time left, so that it still ends with the contest.
+        self.timeout = self._left(self.finish_time)
+        return True
+
+    @discord.ui.button(label='Leave', style=discord.ButtonStyle.secondary)
+    async def leave_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button[Any]
+    ) -> None:
+        if not await discord_common.button_allowed(interaction, 'ratedvc leave'):
+            return
+        await _answer(
+            interaction,
+            self.cog.leave_rated_vc(self.vc_id, interaction.user.id),
+            deferred=False,
+        )
+
+    async def on_timeout(self) -> None:
+        self.cog.leave_views.discard(self)
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            with contextlib.suppress(discord.HTTPException):
+                await self.message.edit(view=self)
 
 
 class Contests(commands.Cog):
@@ -210,15 +381,22 @@ class Contests(commands.Cog):
         # updated, as its repr, and those warned of for not finishing in time.
         self._rated_vc_errors: dict[int, str] = {}
         self._overdue_rated_vcs: set[int] = set()
+        # The open sign-up of each server, at most one, and the Leave buttons
+        # of the contests that started since the cog loaded.
+        self._signups: dict[int, _SignUp] = {}
+        self.leave_views: set[RatedVcLeaveView] = set()
 
-    async def _get_ongoing_vc_participants(self) -> set[str]:
-        """Returns `member_id` of users who are registered in an ongoing vc."""
-        ongoing_vc_ids = await self.bot.user_db.get_ongoing_rated_vc_ids()
-        ongoing_vc_participants = set()
-        for vc_id in ongoing_vc_ids:
-            vc_participants = set(await self.bot.user_db.get_rated_vc_user_ids(vc_id))
-            ongoing_vc_participants |= vc_participants
-        return ongoing_vc_participants
+    async def cog_unload(self) -> None:
+        for signup in self._signups.values():
+            signup.open = False
+            if signup.task is not None:
+                signup.task.cancel()
+            if signup.view is not None:
+                signup.view.stop()
+        self._signups.clear()
+        for view in self.leave_views:
+            view.stop()
+        self.leave_views.clear()
 
     @commands.Cog.listener()
     @discord_common.once
@@ -898,24 +1076,30 @@ class Contests(commands.Cog):
             ctx=ctx,
         )
 
-    @commands.command(
-        brief='Start a rated virtual contest for the members you name',
-        usage='<contest_id> <members...>',
+    @commands.group(
+        brief='Post a sign-up for a rated virtual contest',
+        usage='<contest_id>',
+        invoke_without_command=True,
         cooldown_after_parsing=True,
+        help=f"""Post a sign-up for a rated virtual contest: a past Codeforces
+        contest, replayed by the members who join. Members take part by pressing
+        Join under it, at most {_RATED_VC_MAX_MEMBERS}, and leave with its Leave
+        button or ;ratedvc leave. After {_RATED_VC_SIGNUP_TIME // 60} minutes it
+        starts for those who joined, and lasts as long as the contest, plus
+        {_RATED_VC_EXTRA_TIME // 60} minutes to start it on Codeforces. It must
+        be a rated contest in Codeforces or ICPC format. Each member who joins
+        needs a Codeforces handle linked here, and no submissions to it. Use it
+        in the rated virtual contest channel, where the standings follow every
+        5 minutes.
+
+        Examples:
+            ;ratedvc 1950
+        """,
     )
     @commands.cooldown(1, 60, commands.BucketType.user)
     async def ratedvc(
-        self, ctx: commands.Context, contest_id: int, *members: discord.Member
+        self, ctx: commands.Context, contest_id: int, *, members: str = ''
     ) -> None:
-        """Replay a past Codeforces contest as a rated virtual contest for the
-        members you name, yourself included if you take part. It must be a
-        rated contest in Codeforces or ICPC format that none of you has
-        submitted to. Use it in the rated virtual contest channel, where the
-        standings follow every 5 minutes.
-
-        Examples:
-            ;ratedvc 1950 @alice @bob
-        """
         ratedvc_channel_id = await self.bot.user_db.get_rated_vc_channel(ctx.guild.id)
         if not ratedvc_channel_id:
             discord_common.undo_cooldown(ctx)
@@ -929,12 +1113,14 @@ class Contests(commands.Cog):
                 f'Use this command in <#{ratedvc_channel_id}>, the rated virtual '
                 'contest channel.'
             )
-        if not members:
+        if members:
+            # Members join by pressing a button: nobody takes part unasked.
             discord_common.undo_cooldown(ctx)
-            raise ContestCogError(
-                'Name the members who take part, yourself included if you do.'
-            )
-        members = tuple(dict.fromkeys(members))  # a member named twice, once
+            raise ContestCogError(RATED_VC_NAMES_TEXT)
+        refusal = self._open_signup_refusal(ctx.guild.id)
+        if refusal is not None:
+            discord_common.undo_cooldown(ctx)
+            raise ContestCogError(refusal)
         contest = self._get_contest(ctx, contest_id)
         if contest.type not in virtual.SCORABLE_TYPES:
             # The bot couldn't score it. Codeforces wasn't asked anything.
@@ -954,52 +1140,286 @@ class Contests(commands.Cog):
                 "it, or its rating changes aren't out yet."
             )
             raise ContestCogError(error)
-
-        ongoing_vc_member_ids = await self._get_ongoing_vc_participants()
-        busy = [
-            str(member.id)
-            for member in members
-            if str(member.id) in ongoing_vc_member_ids
-        ]
-        if busy:
-            raise ContestCogError(_busy_text(ctx, busy))
-
-        handles = await cf_common.members_to_handles(members, ctx.guild.id)
-        visited_contests = await cf_common.get_visited_contests(handles)
-        if contest_id in visited_contests:
-            raise ContestCogError(
-                'Some of these handles have submitted to '
-                f'{markdown.code(contest.name)} already: '
-                f'{markdown.escape(", ".join(handles))}.'
+        # Another may have opened while Codeforces was asked.
+        refusal = self._open_signup_refusal(ctx.guild.id)
+        if refusal is not None:
+            raise ContestCogError(refusal)
+        signup = _SignUp(
+            guild_id=ctx.guild.id,
+            channel=ctx.channel,
+            contest=contest,
+            closes_at=time.time() + _RATED_VC_SIGNUP_TIME,
+            color=discord_common.random_cf_color(),
+        )
+        signup.view = RatedVcSignUpView(self, signup)
+        # Held before the post, so that no other opens meanwhile.
+        self._signups[ctx.guild.id] = signup
+        try:
+            signup.message = await ctx.send(
+                embed=self._signup_embed(signup), view=signup.view
             )
+        except BaseException:
+            del self._signups[ctx.guild.id]
+            signup.view.stop()
+            raise
+        signup.task = asyncio.create_task(self._run_signup(signup))
+
+    @ratedvc.command(name='leave', brief='Leave the rated virtual contest you joined')
+    async def ratedvc_leave(self, ctx: commands.Context) -> None:
+        """Leave this server's sign-up that you joined, or the rated virtual
+        contest of this server that you are in, so that it doesn't change your
+        rating. Once the contest has ended, you can't leave it.
+
+        Examples:
+            ;ratedvc leave
+        """
+        signup = self._signups.get(ctx.guild.id)
+        if signup is not None and signup.holds(ctx.author.id):
+            text = await self.leave_signup(signup, ctx.author.id)
+            await ctx.send(embed=discord_common.embed_success(text))
+            await self.refresh_signup(signup)
+            return
+        vc = await self.bot.user_db.get_ongoing_rated_vc_of(str(ctx.author.id))
+        if vc is None or str(vc.guild_id) != str(ctx.guild.id):
+            raise ContestCogError(RATED_VC_NOTHING_TO_LEAVE_TEXT)
+        text = await self.leave_rated_vc(vc.id, ctx.author.id)
+        await ctx.send(embed=discord_common.embed_success(text))
+
+    def _open_signup_refusal(self, guild_id: int) -> str | None:
+        """Why the server ``guild_id`` can't open a sign-up, or None if it can."""
+        signup = self._signups.get(guild_id)
+        if signup is None:
+            return None
+        link = (
+            signup.channel.mention
+            if signup.message is None
+            else signup.message.jump_url
+        )
+        return RATED_VC_SIGNUP_OPEN_TEXT.format(link=link)
+
+    def _signup_embed(self, signup: _SignUp) -> discord.Embed:
+        contest = signup.contest
+        minutes = (contest.durationSeconds + _RATED_VC_EXTRA_TIME) // 60
+        if signup.open:
+            status = (
+                'Press **Join** to take part. It starts '
+                f'<t:{int(signup.closes_at)}:R> for everyone who joined.'
+            )
+        else:
+            status = 'The sign-up has closed.'
+        rules = (
+            f'You will have {minutes} minutes to finish it. Start it on '
+            'Codeforces as a virtual contest, on your own, within '
+            f'{_RATED_VC_EXTRA_TIME // 60} minutes of the start. You need a '
+            'Codeforces handle linked in this server, and no submissions to it.'
+        )
+        embed = discord.Embed(
+            title=f'Rated virtual contest: {markdown.escape(contest.name)}',
+            description=f'{status}\n\n{rules}',
+            url=contest.url,
+            color=signup.color,
+        )
+        joined = ' '.join(f'<@{member_id}>' for member_id in signup.joined)
+        embed.add_field(
+            name=f'Joined ({len(signup.joined)}/{_RATED_VC_MAX_MEMBERS})',
+            value=joined or 'Nobody yet.',
+            inline=False,
+        )
+        return embed
+
+    async def refresh_signup(self, signup: _SignUp) -> None:
+        """Show who has joined ``signup`` now, unless it has closed."""
+        async with signup.edit_lock:
+            if signup.message is None or not signup.open:
+                return
+            with contextlib.suppress(discord.HTTPException):
+                await signup.message.edit(embed=self._signup_embed(signup))
+
+    async def _show_closed(self, signup: _SignUp) -> None:
+        """Show that ``signup`` has closed, with its buttons disabled."""
+        async with signup.edit_lock:
+            if signup.message is None:
+                return
+            with contextlib.suppress(discord.HTTPException):
+                await signup.message.edit(
+                    embed=self._signup_embed(signup), view=signup.view
+                )
+
+    def _signup_of(self, member_id: int) -> _SignUp | None:
+        """The open sign-up, in any server, that the member holds a place in."""
+        for signup in self._signups.values():
+            if signup.holds(member_id):
+                return signup
+        return None
+
+    async def join_signup(self, signup: _SignUp, member_id: int) -> str:
+        """Add the member to ``signup``, or say why not. Codeforces is asked
+        once, whether they have submitted to the contest.
+        """
+        if not signup.open:
+            raise ContestCogError(RATED_VC_CLOSED_TEXT)
+        if member_id in signup.joined:
+            raise ContestCogError(RATED_VC_JOINED_TEXT)
+        if member_id in signup.checking:
+            raise ContestCogError(RATED_VC_CHECKING_TEXT)
+        if self._signup_of(member_id) is not None:
+            raise ContestCogError(RATED_VC_OTHER_SIGNUP_TEXT)
+        if len(signup.joined) + len(signup.checking) >= _RATED_VC_MAX_MEMBERS:
+            raise ContestCogError(
+                RATED_VC_FULL_TEXT.format(limit=_RATED_VC_MAX_MEMBERS)
+            )
+        name = markdown.code(signup.contest.name)
+        if member_id in signup.seen_contest:
+            raise ContestCogError(RATED_VC_VISITED_TEXT.format(name=name))
+        # Their place is held while they are checked.
+        signup.checking.add(member_id)
+        try:
+            handle = await self.bot.user_db.get_handle(member_id, signup.guild_id)
+            if handle is None:
+                raise ContestCogError(RATED_VC_NO_HANDLE_TEXT)
+            if await self.bot.user_db.get_ongoing_rated_vc_of(str(member_id)):
+                raise ContestCogError(RATED_VC_BUSY_TEXT)
+            try:
+                visited = await cf_common.get_visited_contests([handle])
+            except cf.CodeforcesApiError as error:
+                raise ContestCogError(RATED_VC_CODEFORCES_TEXT) from error
+            if signup.contest.id in visited:
+                signup.seen_contest.add(member_id)
+                raise ContestCogError(RATED_VC_VISITED_TEXT.format(name=name))
+        finally:
+            signup.checking.discard(member_id)
+        # It may have closed while they were checked.
+        if not signup.open:
+            raise ContestCogError(RATED_VC_CLOSED_TEXT)
+        signup.joined[member_id] = handle
+        return f'You joined {name}. It starts <t:{int(signup.closes_at)}:R>.'
+
+    async def leave_signup(self, signup: _SignUp, member_id: int) -> str:
+        """Take the member out of ``signup``, or say why not."""
+        if not signup.open:
+            raise ContestCogError(RATED_VC_CLOSED_TEXT)
+        if member_id in signup.checking:
+            raise ContestCogError(RATED_VC_CHECKING_TEXT)
+        if member_id not in signup.joined:
+            raise ContestCogError(RATED_VC_NOT_JOINED_TEXT)
+        del signup.joined[member_id]
+        return RATED_VC_LEFT_SIGNUP_TEXT
+
+    async def leave_rated_vc(self, vc_id: int, member_id: int) -> str:
+        """Take the member out of the rated virtual contest ``vc_id`` before
+        its end, or say why not. A contest left with nobody finishes, so that
+        no empty standings are posted.
+        """
+        vc = await self.bot.user_db.get_rated_vc(vc_id)
+        if (
+            vc is None
+            or vc.status != db.RatedVC.ONGOING
+            or time.time() >= vc.finish_time
+        ):
+            raise ContestCogError(RATED_VC_ENDED_TEXT)
+        if not await self.bot.user_db.leave_rated_vc(vc_id, str(member_id)):
+            raise ContestCogError(RATED_VC_NOT_IN_TEXT)
+        if not await self.bot.user_db.get_rated_vc_user_ids(vc_id):
+            await self.bot.user_db.finish_rated_vc(vc_id)
+        return RATED_VC_LEFT_TEXT
+
+    async def _run_signup(self, signup: _SignUp) -> None:
+        """Start ``signup``'s contest once the sign-up time has passed."""
+        await asyncio.sleep(_RATED_VC_SIGNUP_TIME)
+        try:
+            await self._start_rated_vc(signup)
+        except Exception:
+            self.logger.warning(
+                f'The rated virtual contest of server {signup.guild_id} failed '
+                'to start.',
+                exc_info=True,
+            )
+
+    async def _start_rated_vc(self, signup: _SignUp) -> None:
+        """Close ``signup``, and start its contest for those who joined. A
+        member who is in another contest by now is left out.
+        """
+        if not signup.open:
+            return
+        signup.open = False
+        if self._signups.get(signup.guild_id) is signup:
+            del self._signups[signup.guild_id]
+        if signup.view is not None:
+            for item in signup.view.children:
+                item.disabled = True
+            signup.view.stop()
+        contest = signup.contest
+        name = markdown.code(contest.name)
+        joined = dict(signup.joined)
+        if not joined:
+            await self._show_closed(signup)
+            await signup.channel.send(
+                embed=discord_common.embed_neutral(
+                    RATED_VC_NOBODY_TEXT.format(name=name)
+                )
+            )
+            return
         start_time = time.time()
         finish_time = start_time + contest.durationSeconds + _RATED_VC_EXTRA_TIME
-        try:
-            await self.bot.user_db.create_rated_vc(
-                contest_id,
-                start_time,
-                finish_time,
-                ctx.guild.id,
-                [member.id for member in members],
+        left_out: list[int] = []
+        vc_id = None
+        while joined:
+            try:
+                vc_id = await self.bot.user_db.create_rated_vc(
+                    contest.id, start_time, finish_time, signup.guild_id, list(joined)
+                )
+                break
+            except db.RatedVcBusyError as error:
+                busy = [int(user_id) for user_id in error.user_ids]
+                if not busy or not set(busy) <= joined.keys():
+                    raise
+                left_out += busy
+                for member_id in busy:
+                    del joined[member_id]
+        # Only now: until the contest is stored, ;ratedvc leave wouldn't find
+        # its members.
+        await self._show_closed(signup)
+        if vc_id is None:
+            await signup.channel.send(
+                embed=discord_common.embed_alert(
+                    RATED_VC_ALL_BUSY_TEXT.format(name=name)
+                )
             )
-        except db.RatedVcBusyError as error:
-            # Another one started for them while Codeforces was asked.
-            raise ContestCogError(_busy_text(ctx, error.user_ids)) from error
-        title = f'Starting {markdown.escape(contest.name)} for:'
-        msg = '\n'.join(
-            markdown.link(handle, cf.PROFILE_BASE_URL + handle) for handle in handles
-        )
+            return
+        lines = [
+            markdown.link(handle, cf.PROFILE_BASE_URL + handle)
+            for handle in joined.values()
+        ]
+        if left_out:
+            mentions = ' '.join(f'<@{member_id}>' for member_id in left_out)
+            lines.append(
+                f'\nLeft out, as they are in another rated virtual contest: {mentions}'
+            )
         embed = discord_common.cf_color_embed(
-            title=title, description=msg, url=contest.url
+            title=f'Starting {markdown.escape(contest.name)} for:',
+            description='\n'.join(lines),
+            url=contest.url,
         )
-        await ctx.send(embed=embed)
+        await signup.channel.send(embed=embed)
         start_text = RATED_VC_START_TEXT.format(minutes=_RATED_VC_EXTRA_TIME // 60)
         embed = discord_common.embed_alert(
             f'You have {int(finish_time - start_time) // 60}'
             f' minutes to finish the contest!\n{start_text}'
         )
         embed.set_footer(text='Good luck, and have fun!')
-        await ctx.send(embed=embed)
+        view = RatedVcLeaveView(self, vc_id, finish_time=finish_time)
+        self.leave_views.add(view)
+        # Only those who joined are pinged.
+        view.message = await signup.channel.send(
+            ' '.join(f'<@{member_id}>' for member_id in joined),
+            embed=embed,
+            view=view,
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False,
+                roles=False,
+                users=[discord.Object(member_id) for member_id in joined],
+            ),
+        )
 
     async def _make_vc_rating_changes_embed(
         self, guild: discord.Guild, contest_id: int, change_by_handle: dict[str, Any]

@@ -1359,6 +1359,29 @@ class UserDbConn:
         )
         return result.rowcount
 
+    async def get_ongoing_rated_vc_of(self, user_id: str) -> Any:
+        """The ongoing rated vc the member is in, in any server, or None. A
+        member is in one at most (see migration 3).
+        """
+        query = """
+            SELECT v.* FROM rated_vc_users AS u JOIN rated_vcs AS v ON v.id = u.vc_id
+            WHERE u.user_id = ? AND v.status = ?
+        """
+        return await self.database.fetchone(query, (user_id, RatedVC.ONGOING))
+
+    async def leave_rated_vc(self, vc_id: int, user_id: str) -> int:
+        """Remove the member from the rated vc ``vc_id`` if it is ongoing; 0 if
+        it isn't, or they aren't in it.
+        """
+        query = """
+            DELETE FROM rated_vc_users
+            WHERE vc_id = ? AND user_id = ? AND vc_id IN (
+                SELECT id FROM rated_vcs WHERE status = ?
+            )
+        """
+        result = await self.database.execute(query, (vc_id, user_id, RatedVC.ONGOING))
+        return result.rowcount
+
     # Access settings
 
     async def get_all_access_settings(self) -> list[tuple[int, str]]:
