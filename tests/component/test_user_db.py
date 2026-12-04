@@ -25,6 +25,7 @@ from tle.util.db.user_db_conn import (
     Gitgud,
     RatedVC,
     RatedVcBusyError,
+    ResultsPost,
     UniqueConstraintFailed,
     UserDbConn,
     Winner,
@@ -1164,6 +1165,84 @@ class TestRatedVcMembers:
         found = await user_db.get_ongoing_rated_vc_of('u1')
         assert (found.id, found.guild_id) == (new, 'guild2')
         assert await user_db.get_ongoing_rated_vc_of('u2') is None
+
+
+class TestRatedVcPosts:
+    async def results_post(self, user_db, vc_id):
+        return (await user_db.get_rated_vc(vc_id)).results_post
+
+    async def test_a_contest_that_runs_has_no_post_state(self, user_db):
+        vc_id = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['u1'])
+
+        assert await self.results_post(user_db, vc_id) is None
+        assert await user_db.get_unposted_rated_vc_ids() == []
+
+    async def test_a_contest_finished_with_its_results_has_them_to_post(self, user_db):
+        posted = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['u1'])
+        await user_db.record_rated_vc_results(posted, {'u1': 10}, post=True)
+        unposted = await user_db.create_rated_vc(43, 2.0, 3.0, 'guild1', ['u1'])
+        await user_db.record_rated_vc_results(unposted, {'u1': 10}, post=False)
+
+        assert await self.results_post(user_db, posted) == ResultsPost.NOT_STARTED
+        assert await self.results_post(user_db, unposted) == ResultsPost.DONE
+        assert await user_db.get_unposted_rated_vc_ids() == [posted]
+
+        await user_db.set_rated_vc_results_post(posted, ResultsPost.STARTED)
+        assert await user_db.get_unposted_rated_vc_ids() == [posted]
+        await user_db.set_rated_vc_results_post(posted, ResultsPost.DONE)
+        assert await user_db.get_unposted_rated_vc_ids() == []
+
+    async def test_a_contest_finished_otherwise_has_nothing_to_post(self, user_db):
+        # Such as one that the last member left.
+        vc_id = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['u1'])
+
+        await user_db.finish_rated_vc(vc_id)
+
+        assert await self.results_post(user_db, vc_id) == ResultsPost.DONE
+        assert await user_db.get_unposted_rated_vc_ids() == []
+
+    async def test_a_post_that_starts_keeps_its_channel_and_parts(self, user_db):
+        vc_id = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['u1'])
+        await user_db.record_rated_vc_results(vc_id, {'u1': 10}, post=True)
+
+        await user_db.start_rated_vc_results_post(
+            vc_id, 1_200_000_000_000_000_001, '[]'
+        )
+
+        vc = await user_db.get_rated_vc(vc_id)
+        assert (vc.results_post, vc.results_channel_id, vc.results_parts) == (
+            ResultsPost.STARTED,
+            '1200000000000000001',
+            '[]',
+        )
+        assert await user_db.get_unposted_rated_vc_ids() == [vc_id]
+
+    async def test_the_standings_message_is_kept(self, user_db):
+        vc_id = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['u1'])
+
+        await user_db.set_rated_vc_standings_message(vc_id, 1_500_000_000_000_000_001)
+
+        vc = await user_db.get_rated_vc(vc_id)
+        assert vc.standings_message_id == '1500000000000000001'
+
+    async def test_the_results_give_each_rating_before_and_after(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'alice')
+        await user_db.set_handle(2, 'guild2', 'bob')  # in another server only
+        first = await user_db.create_rated_vc(42, 0.0, 1.0, 'guild1', ['1'])
+        await user_db.record_rated_vc_results(first, {'1': 100})
+        vc_id = await user_db.create_rated_vc(43, 2.0, 3.0, 'guild1', ['1', '2', '3'])
+        await user_db.record_rated_vc_results(vc_id, {'1': -40, '2': 20, '3': None})
+        # A later contest, finished since, changes nothing.
+        later = await user_db.create_rated_vc(44, 4.0, 5.0, 'guild1', ['1', '2'])
+        await user_db.record_rated_vc_results(later, {'1': 7, '2': 7})
+
+        rows = await user_db.get_rated_vc_results(vc_id)
+
+        # Member 3 took no part, and has no rating from it.
+        assert [tuple(row) for row in rows] == [
+            ('1', 'alice', 1560, 1600),
+            ('2', None, 1520, None),
+        ]
 
 
 class TestHandleRace:

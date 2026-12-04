@@ -417,6 +417,36 @@ async def _keep_challenges_and_draw_offers(db: Database) -> None:
     )
 
 
+async def _keep_the_posts_of_rated_vcs(db: Database) -> None:
+    """Whether each rated vc's results were posted, and which message shows its
+    standings, so that a restart loses neither.
+
+    ``results_post`` is NULL while a rated vc runs, then 0 (not started), 1
+    (started) or 2 (done). A post that starts keeps its parts, as JSON, and its
+    channel, so that a retry sends the same parts to the same channel. Those
+    finished before are done: they are never posted again. The index holds the
+    finished ones not yet posted, for queries that say ``results_post < 2``.
+    """
+    columns = (
+        ('results_post', 'INTEGER'),
+        ('standings_message_id', 'TEXT'),
+        ('results_channel_id', 'TEXT'),
+        ('results_parts', 'TEXT'),
+    )
+    for column, kind in columns:
+        # Unless it is there already: a file's migrations can run again.
+        if not await _has_column(db, 'rated_vcs', column):
+            await db.execute(f'ALTER TABLE rated_vcs ADD COLUMN {column} {kind}')
+    await db.execute(
+        'UPDATE rated_vcs SET results_post = 2'
+        ' WHERE status = 1 AND results_post IS NULL'
+    )
+    await db.execute(
+        'CREATE INDEX IF NOT EXISTS ix_rated_vcs_results_unposted'
+        ' ON rated_vcs (results_post) WHERE results_post < 2'
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
@@ -430,4 +460,5 @@ MIGRATIONS: tuple[Migration, ...] = (
         'keep the expiry of challenges and offers of draws',
         _keep_challenges_and_draw_offers,
     ),
+    Migration(5, 'keep the posts of rated vcs', _keep_the_posts_of_rated_vcs),
 )
