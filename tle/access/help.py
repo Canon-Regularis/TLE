@@ -84,11 +84,7 @@ MAX_SUGGESTIONS = 25
 
 _EVERYONE = frozenset({Who.EVERYONE})
 _COLOUR = 0x198BCC
-# Discord's limits on an embed's texts, and the room kept for a page's footer.
-_DESCRIPTION_LIMIT = 4096
-_FIELD_LIMIT = 1024
-_FIELDS_PER_EMBED = 25
-_EMBED_LIMIT = 6000
+# The room kept for a page's footer.
 _FOOTER_ROOM = 300
 # The most lines of commands on one page of the overview, and the longest name
 # that a reply repeats.
@@ -463,7 +459,9 @@ async def _overview(
         if not entries:
             continue
         lines = [_line(each) for each in entries]
-        for chunk in _chunks(lines, _DESCRIPTION_LIMIT - 500, _LINES_PER_PAGE):
+        for chunk in _chunks(
+            lines, discord_common.DESCRIPTION_LIMIT - 500, _LINES_PER_PAGE
+        ):
             description = f'{note}{category.description}.\n\n{chunk}'
             embeds.append(_embed(category.title, description))
     if public:
@@ -896,20 +894,13 @@ def _pages_of(
     """Embeds of ``fields``, each field's lines in one or more fields: as many
     embeds as Discord's limits need.
     """
-    pages = [_embed(title, _fit(description, _DESCRIPTION_LIMIT) or None)]
-    for name, lines in fields:
-        for index, value in enumerate(_chunks(lines, _FIELD_LIMIT)):
-            field_name = name if index == 0 else f'{name}, continued'
-            page = pages[-1]
-            room = _EMBED_LIMIT - _FOOTER_ROOM - len(page)
-            if (
-                len(page.fields) == _FIELDS_PER_EMBED
-                or len(field_name) + len(value) > room
-            ):
-                page = _embed(f'{title}, continued', None)
-                pages.append(page)
-            page.add_field(name=field_name, value=value, inline=False)
-    return pages
+    first = _embed(title, _fit(description, discord_common.DESCRIPTION_LIMIT) or None)
+    return discord_common.embed_pages(
+        first,
+        fields,
+        lambda: _embed(f'{title}, continued', None),
+        footer_room=_FOOTER_ROOM,
+    )
 
 
 def _numbered(embeds: Sequence[discord.Embed], footer: str | None) -> list[Page]:
@@ -927,28 +918,8 @@ def _numbered(embeds: Sequence[discord.Embed], footer: str | None) -> list[Page]
     return pages
 
 
-def _chunks(lines: Iterable[str], limit: int, most: int | None = None) -> list[str]:
-    """``lines`` joined in chunks of at most ``limit`` characters, and of at
-    most ``most`` lines; a line too long alone is cut short.
-    """
-    chunks: list[str] = []
-    current: list[str] = []
-    size = 0
-    for line in lines:
-        fitted = _fit(line, limit)
-        full = most is not None and len(current) == most
-        if current and (full or size + 1 + len(fitted) > limit):
-            chunks.append('\n'.join(current))
-            current, size = [], 0
-        size += len(fitted) + (1 if current else 0)
-        current.append(fitted)
-    if current:
-        chunks.append('\n'.join(current))
-    return chunks
-
-
-def _fit(text: str, limit: int) -> str:
-    return text if len(text) <= limit else f'{text[: limit - 1]}…'
+_chunks = discord_common.chunks
+_fit = discord_common.fit
 
 
 _code = markdown.code

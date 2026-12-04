@@ -13,7 +13,7 @@ from tle.kcpc.core.migrations import open_database
 from tle.util import codeforces_api as cf
 from tle.util.db import user_migrations
 
-_DEFAULT_VC_RATING = 1500
+DEFAULT_VC_RATING = 1500
 # How long a challenge to a duel waits to be accepted, in seconds.
 DUEL_EXPIRY_TIME = 5 * 60
 
@@ -49,6 +49,16 @@ class DuelType(IntEnum):
 class RatedVC(IntEnum):
     ONGOING = 0
     FINISHED = 1
+
+
+class ResultsPost(IntEnum):
+    """How far the post of a finished rated vc's results got. A rated vc that
+    runs has none (NULL).
+    """
+
+    NOT_STARTED = 0
+    STARTED = 1
+    DONE = 2
 
 
 class UserDbError(commands.CommandError):
@@ -1216,9 +1226,70 @@ class UserDbConn:
         users = await self.database.fetchall(query, (vc_id,))
         return [user.user_id for user in users]
 
-    async def finish_rated_vc(self, vc_id: int) -> None:
-        query = 'UPDATE rated_vcs SET status = ? WHERE id = ? '
-        await self.database.execute(query, (RatedVC.FINISHED, vc_id))
+    async def finish_rated_vc(
+        self, vc_id: int, *, results_post: ResultsPost = ResultsPost.DONE
+    ) -> None:
+        """Mark rated vc ``vc_id`` finished, with its results posted unless
+        ``results_post`` says otherwise.
+        """
+        query = 'UPDATE rated_vcs SET status = ?, results_post = ? WHERE id = ? '
+        await self.database.execute(query, (RatedVC.FINISHED, results_post, vc_id))
+
+    async def get_unposted_rated_vc_ids(self) -> list[int]:
+        """The finished rated vcs whose results aren't posted yet."""
+        # Said as the index of migration 5 says it, or SQLite won't use it;
+        # sorted here, as ORDER BY id would read the whole table.
+        query = 'SELECT id FROM rated_vcs WHERE results_post < 2'
+        return sorted(row.id for row in await self.database.fetchall(query))
+
+    async def start_rated_vc_results_post(
+        self, vc_id: int, channel_id: int, parts: str
+    ) -> None:
+        """Mark the post of rated vc ``vc_id``'s results started, in the channel
+        ``channel_id``, with its ``parts`` as JSON, for a retry to send again.
+        """
+        query = """
+            UPDATE rated_vcs
+            SET results_post = ?, results_channel_id = ?, results_parts = ?
+            WHERE id = ?
+        """
+        await self.database.execute(
+            query, (ResultsPost.STARTED, str(channel_id), parts, vc_id)
+        )
+
+    async def set_rated_vc_results_post(self, vc_id: int, state: ResultsPost) -> None:
+        query = 'UPDATE rated_vcs SET results_post = ? WHERE id = ?'
+        await self.database.execute(query, (state, vc_id))
+
+    async def set_rated_vc_standings_message(self, vc_id: int, message_id: int) -> None:
+        query = 'UPDATE rated_vcs SET standings_message_id = ? WHERE id = ?'
+        await self.database.execute(query, (str(message_id), vc_id))
+
+    async def get_rated_vc_results(self, vc_id: int) -> list[Any]:
+        """Each rated member of rated vc ``vc_id``, by id: their handle in its
+        server (None if they have none there), the rating it gave them, and
+        their rating before it (None before their first).
+
+        The rating before is that of their latest rated vc before this one,
+        so that a later one, finished since, doesn't change it.
+        """
+        query = """
+            SELECT
+                u.user_id,
+                h.handle,
+                u.rating AS new_rating,
+                (SELECT r.rating FROM rated_vc_users AS r
+                 WHERE r.user_id = u.user_id AND r.rating IS NOT NULL
+                     AND r.vc_id < u.vc_id
+                 ORDER BY r.vc_id DESC LIMIT 1) AS old_rating
+            FROM rated_vc_users AS u
+            JOIN rated_vcs AS v ON v.id = u.vc_id
+            LEFT JOIN user_handle AS h
+                ON h.user_id = u.user_id AND h.guild_id = v.guild_id
+            WHERE u.vc_id = ? AND u.rating IS NOT NULL
+            ORDER BY u.user_id
+        """
+        return await self.database.fetchall(query, (vc_id,))
 
     async def update_vc_rating(self, vc_id: int, user_id: str, rating: int) -> None:
         query = """
@@ -1229,11 +1300,12 @@ class UserDbConn:
         await self.database.execute(query, (vc_id, user_id, rating))
 
     async def record_rated_vc_results(
-        self, vc_id: int, deltas: Mapping[str, int | None]
+        self, vc_id: int, deltas: Mapping[str, int | None], *, post: bool = True
     ) -> dict[str, tuple[int, int]]:
         """Finish rated vc ``vc_id``, in one transaction: each member in
         ``deltas`` gets their new rating, those whose delta is None, who didn't
-        take part, are removed from it, and it is marked finished.
+        take part, are removed from it, and it is marked finished, with its
+        results to post if ``post``.
 
         The members are those it has now: one taken out since ``deltas`` was
         reckoned stays out, and one already rated for it, by a finish tried
@@ -1270,7 +1342,7 @@ class UserDbConn:
                     removed.append((vc_id, user_id))
                     continue
                 # This vc's own rating is still NULL, so isn't the latest.
-                old = _DEFAULT_VC_RATING if member.latest is None else member.latest
+                old = DEFAULT_VC_RATING if member.latest is None else member.latest
                 changes[user_id] = (old, old + delta)
             await db.executemany(
                 'DELETE FROM rated_vc_users WHERE vc_id = ? AND user_id = ?', removed
@@ -1282,7 +1354,10 @@ class UserDbConn:
             # (Some Pythons give -1 for an executemany of nothing.)
             if changes and rated != len(changes):
                 raise RuntimeError(f'Expected to rate {len(changes)}, rated {rated}')
-            await self.finish_rated_vc(vc_id)
+            await self.finish_rated_vc(
+                vc_id,
+                results_post=ResultsPost.NOT_STARTED if post else ResultsPost.DONE,
+            )
         return changes
 
     async def get_vc_ratings_for_guild(
@@ -1317,7 +1392,7 @@ class UserDbConn:
         rating = row.rating
         if rating is None:
             if default_if_not_exist:
-                return _DEFAULT_VC_RATING
+                return DEFAULT_VC_RATING
             return None
         return rating
 

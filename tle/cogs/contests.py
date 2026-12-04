@@ -5,8 +5,9 @@ import datetime as dt
 import functools
 import json
 import logging
+import re
 import time
-from collections import defaultdict, namedtuple
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
@@ -43,6 +44,14 @@ _RATED_VC_EXTRA_TIME = 10 * 60  # seconds
 # channel is gone, and after which one still unfinished is warned of.
 _RATED_VC_GRACE_TIME = 60 * 60  # seconds
 _MIN_RATED_CONTESTANTS_FOR_RATED_VC = 50
+# The characters kept free in a message of rated virtual contest results or
+# standings, for its footer or a note.
+_RESULTS_FOOTER_ROOM = 100
+# The most messages read in a rated virtual contest's channel, to find
+# which parts of its results are there, and from how long before its end, as
+# the bot's clock and Discord's may differ.
+_RESULTS_HISTORY_LIMIT = 1000
+_RESULTS_HISTORY_MARGIN = 10 * 60  # seconds
 # How long a rated virtual contest's sign-up stays open, and how many members
 # may join it: each costs a Codeforces request every 5 minutes while it runs.
 _RATED_VC_SIGNUP_TIME = 5 * 60  # seconds
@@ -134,6 +143,15 @@ RATED_VC_ALL_BUSY_TEXT = (
 )
 RATED_VC_LEFT_SIGNUP_TEXT = 'You left the sign-up.'
 RATED_VC_LEFT_TEXT = "You left the rated virtual contest: it won't change your rating."
+# The footer of each message of a rated virtual contest's results, by which a
+# retry finds the parts already posted.
+RATED_VC_RESULTS_FOOTER = (
+    'Rated virtual contest #{vc_id} \N{MIDDLE DOT} part {part}/{parts}'
+)
+_RESULTS_FOOTER_RE = re.compile(
+    r'Rated virtual contest #(?P<vc_id>\d+) \N{MIDDLE DOT} part (?P<part>\d+)/\d+'
+)
+RATED_VC_JUDGING_TEXT = 'Some submissions are still being judged.'
 # The marks after a handle in standings: a virtual contestant, and a member
 # whom the public standings leave out.
 _PARTY_MARKS = {'VIRTUAL': '#', rl.UNLISTED: '*'}
@@ -381,6 +399,10 @@ class Contests(commands.Cog):
         # updated, as its repr, and those warned of for not finishing in time.
         self._rated_vc_errors: dict[int, str] = {}
         self._overdue_rated_vcs: set[int] = set()
+        # The rated virtual contests whose results are late, and those whose
+        # channel couldn't be read, each warned of once.
+        self._late_results: set[int] = set()
+        self._unreadable_vc_channels: set[int] = set()
         # The open sign-up of each server, at most one, and the Leave buttons
         # of the contests that started since the cog loaded.
         self._signups: dict[int, _SignUp] = {}
@@ -916,28 +938,81 @@ class Contests(commands.Cog):
             embed.set_footer(text=RANKLIST_LISTED_NOTE)
         return embed
 
-    @staticmethod
-    def _make_contest_embed_for_vc_ranklist(
+    def _make_vc_standings_embeds(
+        self,
+        vc: Any,
         ranklist: Any,
-        vc_start_time: float | None = None,
-        vc_end_time: float | None = None,
-    ) -> discord.Embed:
+        handles: list[str],
+        *,
+        now: float,
+        judging: bool,
+        final: bool,
+    ) -> list[discord.Embed]:
+        """The standings of the rated virtual contest ``vc``, for one message: a
+        heading, then a page of rows per embed. Pages that Discord's limits
+        leave no room for are left out, and the heading says so.
+        """
         contest = ranklist.contest
-        embed = discord_common.cf_color_embed(
-            title=markdown.escape(contest.name), url=contest.url
+        heading = discord.Embed(title=markdown.escape(contest.name), url=contest.url)
+        heading.set_author(
+            name='Final standings' if final else 'Virtual contest standings'
         )
-        embed.set_author(name='Virtual contest standings')
-        now = time.time()
-        if vc_start_time and vc_end_time:
+        if not final:
             en = '\N{EN SPACE}'
-            elapsed = cf_common.pretty_time_format(now - vc_start_time, shorten=True)
+            elapsed = cf_common.pretty_time_format(now - vc.start_time, shorten=True)
             remaining = cf_common.pretty_time_format(
-                max(0, vc_end_time - now), shorten=True
+                max(0, vc.finish_time - now), shorten=True
             )
             msg = f'{elapsed} elapsed{en}|{en}{remaining} remaining'
-            embed.add_field(name='Tick tock', value=msg, inline=False)
-        embed.set_footer(text=VC_RANKLIST_NOTE)
-        return embed
+            heading.add_field(name='Tick tock', value=msg, inline=False)
+        rows = self._standing_rows(ranklist, handles, virtual_only=True)
+        notes = []
+        if judging:
+            notes.append(RATED_VC_JUDGING_TEXT)
+        if not rows:
+            notes.append(
+                'None of these handles are in the standings of '
+                f'{markdown.code(contest.name)}.'
+            )
+        heading.description = '\n'.join(notes) or None
+        heading.set_footer(text=f'{VC_RANKLIST_NOTE}\nUpdated')
+        heading.timestamp = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+        pages = [
+            discord.Embed(description=content)
+            for content, _ in self._standings_pages(contest, ranklist, rows)
+        ]
+        embeds = [heading, *pages]
+        room = discord_common.EMBED_LIMIT - _RESULTS_FOOTER_ROOM
+        while len(embeds) > 1 and (
+            len(embeds) > discord_common.EMBEDS_PER_MESSAGE
+            or sum(len(embed) for embed in embeds) > room
+        ):
+            embeds.pop()
+        shown = len(embeds) - 1
+        if shown < len(pages):
+            heading.add_field(
+                name='Shown',
+                value=f'The top {shown * _STANDINGS_PER_PAGE} of {len(rows)}.',
+                inline=False,
+            )
+        discord_common.set_same_cf_color(embeds)
+        return embeds
+
+    async def _show_vc_standings(
+        self, vc: Any, channel: Any, embeds: list[discord.Embed]
+    ) -> None:
+        """Show ``embeds`` in the standings message of the rated virtual contest
+        ``vc``: the one posted before, edited, or else a new one.
+        """
+        if vc.standings_message_id is not None:
+            message = channel.get_partial_message(int(vc.standings_message_id))
+            try:
+                await message.edit(content=None, embeds=embeds)
+                return
+            except discord.NotFound:
+                pass  # deleted: post it again
+        message = await channel.send(embeds=embeds)
+        await self.bot.user_db.set_rated_vc_standings_message(vc.id, message.id)
 
     # The cooldowns of ranklist, ratedvc and vcrating count a use only once the
     # command's arguments are parsed, and a refusal that comes before any
@@ -1014,65 +1089,61 @@ class Contests(commands.Cog):
                 contest.id, fetch_changes=True, rated_only=show_official
             )
 
+    @staticmethod
+    def _standing_rows(
+        ranklist: Any, handles: list[str], *, virtual_only: bool
+    ) -> list[tuple[str, Any]]:
+        """The rows of ``handles`` in ``ranklist``, each with its handle as the
+        ranklist spells it; with ``virtual_only``, virtual participations only.
+        """
+        rows = []
+        for handle in handles:
+            try:
+                standing = ranklist.get_standing_row(handle)
+            except rl.HandleNotPresentError:
+                continue
+            # Database has correct handle ignoring case, update to it
+            handle = rl.Ranklist.get_ranklist_lookup_key(standing)
+            if virtual_only and standing.party.participantType != 'VIRTUAL':
+                continue
+            rows.append((handle, standing))
+        # By rank, and a better score first among equal ranks, such as an
+        # unrated row's and the rated row below it in an Educational round.
+        rows.sort(key=lambda data: (data[1].rank, -data[1].points, data[1].penalty))
+        return rows
+
+    def _standings_pages(
+        self, contest: Any, ranklist: Any, rows: list[tuple[str, Any]]
+    ) -> list[tuple[str, None]]:
+        if not rows:
+            return []
+        deltas = None
+        if ranklist.is_rated:
+            deltas = [ranklist.get_delta(handle) for handle, _ in rows]
+        problem_indices = [problem.index for problem in ranklist.problems]
+        return self._make_standings_pages(contest, problem_indices, rows, deltas)
+
     async def _show_ranklist(
         self,
         channel: discord.TextChannel,
         contest_id: int,
         handles: list[str],
         ranklist: Any,
-        vc: bool = False,
-        delete_after: float | None = None,
         ctx: commands.Context | None = None,
     ) -> None:
         contest = self.bot.cf_cache.contest_cache.get_contest(contest_id)
         if ranklist is None:
             raise ContestCogError('No ranklist to show')
-
-        handle_standings = []
-        for handle in handles:
-            try:
-                standing = ranklist.get_standing_row(handle)
-            except rl.HandleNotPresentError:
-                continue
-
-            # Database has correct handle ignoring case, update to it
-            handle = rl.Ranklist.get_ranklist_lookup_key(standing)
-            if vc and standing.party.participantType != 'VIRTUAL':
-                continue
-            handle_standings.append((handle, standing))
-
-        if not handle_standings:
-            error = (
+        rows = self._standing_rows(ranklist, handles, virtual_only=False)
+        if not rows:
+            raise ContestCogError(
                 'None of these handles are in the standings of '
                 f'{markdown.code(contest.name)}.'
             )
-            if vc:
-                await channel.send(
-                    embed=discord_common.embed_alert(error), delete_after=delete_after
-                )
-                return
-            raise ContestCogError(error)
-
-        # By rank, and a better score first among equal ranks, such as an
-        # unrated row's and the rated row below it in an Educational round.
-        handle_standings.sort(
-            key=lambda data: (data[1].rank, -data[1].points, data[1].penalty)
-        )
-        deltas = None
-        if ranklist.is_rated:
-            deltas = [
-                ranklist.get_delta(handle) for handle, standing in handle_standings
-            ]
-
-        problem_indices = [problem.index for problem in ranklist.problems]
-        pages = self._make_standings_pages(
-            contest, problem_indices, handle_standings, deltas
-        )
         await paginator.paginate(
             channel,
-            pages,
+            self._standings_pages(contest, ranklist, rows),
             wait_time=_STANDINGS_PAGINATE_WAIT_TIME,
-            delete_after=delete_after,
             ctx=ctx,
         )
 
@@ -1321,7 +1392,23 @@ class Contests(commands.Cog):
             raise ContestCogError(RATED_VC_NOT_IN_TEXT)
         if not await self.bot.user_db.get_rated_vc_user_ids(vc_id):
             await self.bot.user_db.finish_rated_vc(vc_id)
+            await self._remove_vc_standings(vc_id)
         return RATED_VC_LEFT_TEXT
+
+    async def _remove_vc_standings(self, vc_id: int) -> None:
+        """Delete the standings message of the rated virtual contest ``vc_id``,
+        which ended with nobody in it, so that no stale standings stay.
+        """
+        vc = await self.bot.user_db.get_rated_vc(vc_id)
+        if vc.standings_message_id is None:
+            return
+        channel_id = await self.bot.user_db.get_rated_vc_channel(vc.guild_id)
+        channel = None if channel_id is None else self.bot.get_channel(int(channel_id))
+        if channel is None:
+            return
+        # Leaving matters more than tidying up.
+        with contextlib.suppress(discord.HTTPException):
+            await channel.get_partial_message(int(vc.standings_message_id)).delete()
 
     async def _run_signup(self, signup: _SignUp) -> None:
         """Start ``signup``'s contest once the sign-up time has passed."""
@@ -1421,62 +1508,194 @@ class Contests(commands.Cog):
             ),
         )
 
-    async def _make_vc_rating_changes_embed(
-        self, guild: discord.Guild, contest_id: int, change_by_handle: dict[str, Any]
-    ) -> discord.Embed:
-        """Make an embed containing a list of rank changes and rating changes for ratedvc participants."""  # noqa: E501
-        contest = self.bot.cf_cache.contest_cache.get_contest(contest_id)
-        user_id_handle_pairs = await self.bot.user_db.get_handles_for_guild(guild.id)
-        member_handle_pairs = [
-            (guild.get_member(int(user_id)), handle)
-            for user_id, handle in user_id_handle_pairs
-        ]
-        member_change_pairs = [
-            (member, change_by_handle[handle])
-            for member, handle in member_handle_pairs
-            if member is not None and handle in change_by_handle
-        ]
+    async def _make_vc_results_parts(
+        self, vc: Any, guild: discord.Guild, rows: Sequence[Any]
+    ) -> list[list[discord.Embed]]:
+        """The results of the rated virtual contest ``vc``, from ``rows`` of
+        get_rated_vc_results: its members' rank changes and rating changes, in
+        as many messages as Discord's limits need, each a list of embeds whose
+        last one's footer names the contest and the part.
 
-        member_change_pairs.sort(key=lambda pair: pair[1].newRating, reverse=True)
+        Members who left the server, or have no handle in it, are left out.
+        The order is fixed, so that a retry makes the same parts.
+        """
+        try:
+            contest = self.bot.cf_cache.contest_cache.get_contest(vc.contest_id)
+            name, url = contest.name, contest.url
+        except ContestNotFound:
+            name = f'Contest {vc.contest_id}'
+            url = f'{cf.CONTEST_BASE_URL}{vc.contest_id}'
+        changes = []
+        for row in rows:
+            member = guild.get_member(int(row.user_id))
+            if member is None or row.handle is None:
+                continue
+            old = db.DEFAULT_VC_RATING if row.old_rating is None else row.old_rating
+            first = row.old_rating is None
+            changes.append((member, row.handle, old, row.new_rating, first))
+
         rank_to_role = {role.name: role for role in guild.roles}
 
-        def rating_to_displayable_rank(rating: int) -> str:
+        def displayable_rank(rating: int) -> str:
             rank = cf.rating2rank(rating).title
             role = rank_to_role.get(rank)
             return role.mention if role else rank
 
-        rank_changes_str = []
-        for member, change in member_change_pairs:
-            if len(await self.bot.user_db.get_vc_rating_history(member.id)) == 1:
-                # If this is the user's first rated contest.
-                old_role = 'Unrated'
-            else:
-                old_role = rating_to_displayable_rank(change.oldRating)
-            new_role = rating_to_displayable_rank(change.newRating)
-            if new_role != old_role:
-                rank_change_str = f'{member.mention} {markdown.link(change.handle, cf.PROFILE_BASE_URL + change.handle)}: {old_role} \N{LONG RIGHTWARDS ARROW} {new_role}'  # noqa: E501
-                rank_changes_str.append(rank_change_str)
+        def who(member: discord.Member, handle: str) -> str:
+            link = markdown.link(handle, cf.PROFILE_BASE_URL + handle)
+            return f'{member.mention} {link}'
 
-        member_change_pairs.sort(
-            key=lambda pair: pair[1].newRating - pair[1].oldRating, reverse=True
-        )
-        rating_changes_str = []
-        for member, change in member_change_pairs:
-            delta = change.newRating - change.oldRating
-            rating_change_str = f'{member.mention} {markdown.link(change.handle, cf.PROFILE_BASE_URL + change.handle)}: {change.oldRating} \N{HORIZONTAL BAR} **{delta:+}** \N{LONG RIGHTWARDS ARROW} {change.newRating}'  # noqa: E501
-            rating_changes_str.append(rating_change_str)
+        arrow = '\N{LONG RIGHTWARDS ARROW}'
+        rank_lines = []
+        for member, handle, old, new, first in sorted(
+            changes, key=lambda change: (-change[3], change[1], change[0].id)
+        ):
+            old_rank = 'Unrated' if first else displayable_rank(old)
+            new_rank = displayable_rank(new)
+            if new_rank != old_rank:
+                rank_lines.append(
+                    f'{who(member, handle)}: {old_rank} {arrow} {new_rank}'
+                )
+        rating_lines = []
+        for member, handle, old, new, _ in sorted(
+            changes, key=lambda change: (change[2] - change[3], change[1], change[0].id)
+        ):
+            rating_lines.append(
+                f'{who(member, handle)}: {old} \N{HORIZONTAL BAR} '
+                f'**{new - old:+}** {arrow} {new}'
+            )
 
-        desc = '\n'.join(rank_changes_str) or 'No rank changes'
-        embed = discord_common.cf_color_embed(
-            title=markdown.escape(contest.name), url=contest.url, description=desc
+        title = markdown.escape(name)
+        first_embed = discord.Embed(title=title, url=url)
+        first_embed.set_author(name='Virtual contest results')
+        pages = discord_common.embed_pages(
+            first_embed,
+            [
+                ('Rank changes', rank_lines or ['No rank changes']),
+                ('Rating changes', rating_lines or ['No rating changes']),
+            ],
+            lambda: discord.Embed(title=f'{title}, continued', url=url),
+            footer_room=_RESULTS_FOOTER_ROOM,
         )
-        embed.set_author(name='Virtual contest results')
-        embed.add_field(
-            name='Rating changes',
-            value='\n'.join(rating_changes_str) or 'No rating changes',
-            inline=False,
+        discord_common.set_same_cf_color(pages)
+        parts = discord_common.embed_batches(
+            pages, characters=discord_common.EMBED_LIMIT - _RESULTS_FOOTER_ROOM
         )
-        return embed
+        for number, part in enumerate(parts, start=1):
+            part[-1].set_footer(
+                text=RATED_VC_RESULTS_FOOTER.format(
+                    vc_id=vc.id, part=number, parts=len(parts)
+                )
+            )
+        return parts
+
+    async def _posted_result_parts(
+        self, vc: Any, channel: Any, count: int
+    ) -> set[int] | None:
+        """The parts, of ``count``, of the results of the rated virtual contest
+        ``vc`` that the bot has posted in ``channel`` since about the contest's
+        end, by number; None if too many messages came since to tell.
+        """
+        after = dt.datetime.fromtimestamp(
+            vc.finish_time - _RESULTS_HISTORY_MARGIN, dt.timezone.utc
+        )
+        found: set[int] = set()
+        seen = 0
+        async for message in channel.history(
+            limit=_RESULTS_HISTORY_LIMIT + 1, after=after
+        ):
+            seen += 1
+            if seen > _RESULTS_HISTORY_LIMIT:
+                return None
+            if message.author.id != self.bot.user.id:
+                continue
+            for embed in message.embeds:
+                match = _RESULTS_FOOTER_RE.fullmatch(embed.footer.text or '')
+                if match is not None and int(match['vc_id']) == vc.id:
+                    found.add(int(match['part']))
+            if len(found) >= count:
+                break  # the oldest come first: all are there
+        return found
+
+    async def _post_rated_vc_results(self, vc_id: int, channel: Any) -> None:
+        """Post the results of the finished rated virtual contest ``vc_id`` in
+        ``channel``, unless they are posted already.
+
+        Before its first message, the post is marked started, with its parts
+        and its channel; after its last, it is marked done. A post that was
+        started sends the same parts again, only those it can't find in the
+        channel. If the channel can't be read, it sends nothing and waits; if
+        too many messages came since to tell, it gives up. So no part is ever
+        posted twice.
+        """
+        vc = await self.bot.user_db.get_rated_vc(vc_id)
+        posted: set[int] = set()
+        if vc.results_post == db.ResultsPost.NOT_STARTED:
+            rows = await self.bot.user_db.get_rated_vc_results(vc_id)
+            parts = await self._make_vc_results_parts(vc, channel.guild, rows)
+            saved = json.dumps([[embed.to_dict() for embed in part] for part in parts])
+            await self.bot.user_db.start_rated_vc_results_post(vc_id, channel.id, saved)
+        elif vc.results_post == db.ResultsPost.STARTED:
+            parts = [
+                [discord.Embed.from_dict(embed) for embed in part]
+                for part in json.loads(vc.results_parts)
+            ]
+            try:
+                found = await self._posted_result_parts(vc, channel, len(parts))
+            except discord.HTTPException as error:
+                self._unreadable_results(vc_id, repr(error))
+                return
+            if found is None:
+                self.logger.warning(
+                    f'The results of rated virtual contest {vc_id} are given up: '
+                    f'more than {_RESULTS_HISTORY_LIMIT} messages came after its '
+                    'end, too many to see which parts are there.'
+                )
+                await self.bot.user_db.set_rated_vc_results_post(
+                    vc_id, db.ResultsPost.DONE
+                )
+                return
+            self._unreadable_vc_channels.discard(vc_id)
+            posted = found
+        else:
+            return
+        for number, part in enumerate(parts, start=1):
+            if number not in posted:
+                await channel.send(embeds=part)
+        await self.bot.user_db.set_rated_vc_results_post(vc_id, db.ResultsPost.DONE)
+
+    def _unreadable_results(self, vc_id: int, reason: str) -> None:
+        """Warn, once, that the results of ``vc_id`` wait for its channel to be
+        readable.
+        """
+        self._rated_vc_errors[vc_id] = reason
+        if vc_id in self._unreadable_vc_channels:
+            return
+        self._unreadable_vc_channels.add(vc_id)
+        self.logger.warning(
+            f"The results of rated virtual contest {vc_id} aren't posted again "
+            "until the bot can read its channel's messages, to see which parts "
+            f'are there: {reason}'
+        )
+
+    async def _retry_rated_vc_results(self, vc_id: int) -> None:
+        """Post the results of the finished rated virtual contest ``vc_id``: in
+        the channel where the post started, or if it hasn't, or that channel is
+        gone with its messages, in its server's rated virtual contest channel;
+        without one, wait.
+        """
+        vc = await self.bot.user_db.get_rated_vc(vc_id)
+        channel = None
+        if vc.results_channel_id is not None:
+            channel = self.bot.get_channel(int(vc.results_channel_id))
+        if channel is None:
+            channel_id = await self.bot.user_db.get_rated_vc_channel(vc.guild_id)
+            if channel_id is not None:
+                channel = self.bot.get_channel(int(channel_id))
+        if channel is None:
+            self.logger.info(f'Rated virtual contest {vc_id} has no channel yet.')
+            return
+        await self._post_rated_vc_results(vc_id, channel)
 
     async def _find_vc_participations(
         self, vc: Any, handles: Sequence[str | None]
@@ -1531,9 +1750,9 @@ class Contests(commands.Cog):
             return None
 
     async def _watch_rated_vc(self, vc_id: int) -> None:
-        """Post the standings of the rated virtual contest ``vc_id``, or once it
-        has ended and its submissions are judged, finish it: save its members'
-        new ratings, then post them.
+        """Show the standings of the rated virtual contest ``vc_id``, or once it
+        has ended and its submissions are judged, finish it: show the final
+        standings, save its members' new ratings, then post them.
 
         If its channel is gone, it waits for it until _RATED_VC_GRACE_TIME after
         the end, then finishes without a post.
@@ -1564,53 +1783,38 @@ class Contests(commands.Cog):
         )
         handles_shown = list(handle_to_member_id)
 
-        running_subs_flag = any(
+        judging = any(
             participation.pending for participation in participations.values()
         )
         if channel is None:
             # Gone for good: it finishes all the same once every submission
             # is judged, as its members can't start another meanwhile.
-            if not running_subs_flag:
-                await self._finish_rated_vc(vc_id, ranklist, handles, member_ids)
+            if not judging:
+                await self._finish_rated_vc(
+                    vc_id, ranklist, handles, member_ids, post=False
+                )
                 self.logger.warning(
                     f'Rated virtual contest {vc_id} finished without a post: its '
                     'channel is gone.'
                 )
             return
-        if running_subs_flag:
-            msg = 'Some submissions are still being judged'
-            await channel.send(
-                embed=discord_common.embed_alert(msg),
-                delete_after=_WATCHING_RATED_VC_WAIT_TIME,
-            )
-        if now < vc.finish_time or running_subs_flag:
-            # Display current standings
-            await channel.send(
-                embed=self._make_contest_embed_for_vc_ranklist(
-                    ranklist, vc.start_time, vc.finish_time
-                ),
-                delete_after=_WATCHING_RATED_VC_WAIT_TIME,
-            )
-            await self._show_ranklist(
-                channel,
-                vc.contest_id,
-                handles_shown,
-                ranklist=ranklist,
-                vc=True,
-                delete_after=_WATCHING_RATED_VC_WAIT_TIME,
-            )
+        over = now >= vc.finish_time and not judging
+        embeds = self._make_vc_standings_embeds(
+            vc, ranklist, handles_shown, now=now, judging=judging, final=over
+        )
+        if not over:
+            await self._show_vc_standings(vc, channel, embeds)
             return
-        rating_change_by_handle = await self._finish_rated_vc(
-            vc_id, ranklist, handles, member_ids
-        )
-        await channel.send(
-            embed=await self._make_vc_rating_changes_embed(
-                channel.guild, vc.contest_id, rating_change_by_handle
+        try:
+            await self._show_vc_standings(vc, channel, embeds)
+        except discord.HTTPException as error:
+            # Only shown: the ratings and their post matter more.
+            self.logger.warning(
+                f'The final standings of rated virtual contest {vc_id} were not '
+                f'shown. {error!r}'
             )
-        )
-        await self._show_ranklist(
-            channel, vc.contest_id, handles_shown, ranklist=ranklist, vc=True
-        )
+        await self._finish_rated_vc(vc_id, ranklist, handles, member_ids, post=True)
+        await self._post_rated_vc_results(vc_id, channel)
 
     async def _finish_rated_vc(
         self,
@@ -1618,82 +1822,93 @@ class Contests(commands.Cog):
         ranklist: rl.Ranklist,
         handles: Sequence[str | None],
         member_ids: Sequence[str],
-    ) -> dict[str, Any]:
+        *,
+        post: bool,
+    ) -> None:
         """Finish the rated virtual contest ``vc_id``, in one transaction: save
         the new ratings that its members, with ``handles``, earned in
-        ``ranklist``, and take out those who took no part. Returns the rating
-        changes saved, by handle.
+        ``ranklist``, take out those who took no part, and mark its results to
+        post if ``post``.
 
         Members whose rating an earlier finish saved keep it, as a change
-        counts once, and are left out of what it returns.
+        counts once.
         """
         deltas = {
             member_id: self._get_vc_delta(ranklist, handle)
             for handle, member_id in zip(handles, member_ids, strict=True)
         }
-        saved = await self.bot.user_db.record_rated_vc_results(vc_id, deltas)
-        RatingChange = namedtuple('RatingChange', 'handle oldRating newRating')
-        return {
-            handle: RatingChange(handle, *saved[member_id])
-            for handle, member_id in zip(handles, member_ids, strict=True)
-            if member_id in saved
-        }
+        await self.bot.user_db.record_rated_vc_results(vc_id, deltas, post=post)
 
     @tasks.task_spec(
         name='WatchRatedVCs',
         waiter=tasks.Waiter.fixed_delay(_WATCHING_RATED_VC_WAIT_TIME),
     )
     async def _watch_rated_vcs_task(self, _: Any) -> None:
-        ongoing_rated_vcs = await self.bot.user_db.get_ongoing_rated_vc_ids()
-        if ongoing_rated_vcs is None:
-            return
-        # Forget the contests that have finished.
-        ongoing = set(ongoing_rated_vcs)
+        # Both read first: a contest that finishes in this tick, and whose
+        # results fail to post, is tried again in the next.
+        ongoing = await self.bot.user_db.get_ongoing_rated_vc_ids()
+        unposted = await self.bot.user_db.get_unposted_rated_vc_ids()
+        # Forget the contests that are done.
+        kept = set(ongoing) | set(unposted)
         self._rated_vc_errors = {
             vc_id: error
             for vc_id, error in self._rated_vc_errors.items()
-            if vc_id in ongoing
+            if vc_id in kept
         }
-        self._overdue_rated_vcs &= ongoing
-        for rated_vc_id in ongoing_rated_vcs:
-            # One contest's failure mustn't hold the others back. Codeforces
-            # fails now and then, and the next tick tries again.
-            try:
-                await self._watch_rated_vc(rated_vc_id)
-            except cf.CodeforcesApiError as error:
-                self._rated_vc_errors[rated_vc_id] = repr(error)
-                self.logger.info(
-                    f'Rated virtual contest {rated_vc_id} not updated. {error!r}'
-                )
-            except Exception as error:
-                self._rated_vc_errors[rated_vc_id] = repr(error)
-                self.logger.warning(
-                    f'Rated virtual contest {rated_vc_id} not updated. {error!r}',
-                    exc_info=True,
-                )
-            else:
-                self._rated_vc_errors.pop(rated_vc_id, None)
-            await self._warn_if_overdue(rated_vc_id)
+        self._overdue_rated_vcs &= kept
+        self._late_results &= kept
+        self._unreadable_vc_channels &= kept
+        for vc_id in ongoing:
+            await self._run_rated_vc_step(vc_id, self._watch_rated_vc)
+        for vc_id in unposted:
+            await self._run_rated_vc_step(vc_id, self._retry_rated_vc_results)
+
+    async def _run_rated_vc_step(
+        self, vc_id: int, step: Callable[[int], Awaitable[None]]
+    ) -> None:
+        """Run ``step`` for the rated virtual contest ``vc_id``, keeping the
+        error that stops it, then warn if the contest is late.
+
+        One contest's failure mustn't hold the others back: Codeforces and
+        Discord fail now and then, and the next tick tries again.
+        """
+        try:
+            await step(vc_id)
+        except (cf.CodeforcesApiError, discord.HTTPException) as error:
+            self._rated_vc_errors[vc_id] = repr(error)
+            self.logger.info(f'Rated virtual contest {vc_id} not updated. {error!r}')
+        except Exception as error:
+            self._rated_vc_errors[vc_id] = repr(error)
+            self.logger.warning(
+                f'Rated virtual contest {vc_id} not updated. {error!r}',
+                exc_info=True,
+            )
+        else:
+            if vc_id not in self._unreadable_vc_channels:
+                self._rated_vc_errors.pop(vc_id, None)
+        await self._warn_if_overdue(vc_id)
 
     async def _warn_if_overdue(self, vc_id: int) -> None:
         """Warn, once, if the rated virtual contest ``vc_id`` hasn't finished
-        _RATED_VC_GRACE_TIME after its end, naming the error that last stopped
-        it, if one did.
+        _RATED_VC_GRACE_TIME after its end, or once if its results aren't
+        posted by then, naming the error that last stopped it, if one did.
         """
-        if vc_id in self._overdue_rated_vcs:
-            return
         vc = await self.bot.user_db.get_rated_vc(vc_id)
-        if (
-            vc.status != db.RatedVC.ONGOING
-            or time.time() < vc.finish_time + _RATED_VC_GRACE_TIME
-        ):
+        if time.time() < vc.finish_time + _RATED_VC_GRACE_TIME:
             return
-        self._overdue_rated_vcs.add(vc_id)
+        if vc.status == db.RatedVC.ONGOING:
+            warned, what = self._overdue_rated_vcs, 'has not finished'
+        elif vc.results_post in (db.ResultsPost.NOT_STARTED, db.ResultsPost.STARTED):
+            warned, what = self._late_results, 'has not posted its results'
+        else:
+            return
+        if vc_id in warned:
+            return
+        warned.add(vc_id)
         error = self._rated_vc_errors.get(vc_id)
         last = '' if error is None else f'; the last error: {error}'
         self.logger.warning(
-            f'Rated virtual contest {vc_id} has not finished an hour after its '
-            f'end{last}'
+            f'Rated virtual contest {vc_id} {what} an hour after its end{last}'
         )
 
     @commands.hybrid_command(brief='Take a member out of their rated virtual contest')

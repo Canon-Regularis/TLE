@@ -164,6 +164,19 @@ the member's place while it checks them, with one Codeforces request, so the lim
 25 holds while checks run. When the sign-up time has passed, a task stores the contest
 for those who joined, leaving out anyone in another contest by then.
 
+Each rated virtual contest keeps its standings message's ID and the state of its
+results post in `user.db` (migration 5). The watcher edits that message on each tick,
+and posts it again if it was deleted; a contest that everyone left deletes it. At the
+end it shows the final standings, saves the ratings with the post state "not
+started", then builds the parts from `user.db` and marks the post "started", keeping
+the parts (as JSON) and the channel. It sends each part and marks the post "done".
+Each part's footer names the contest and the part. A retry, on a later tick or after
+a restart, sends the kept parts to the kept channel, only those it can't find among
+the bot's messages there since 10 minutes before the end. So members who leave, or
+handles that change, between attempts can't move a line from one part to another.
+If it can't read the channel, it sends nothing and tries again later; if more than
+1000 messages came since, it gives up with a warning rather than risk a double post.
+
 ### Background work
 
 | | TLE: `tle/util/tasks.py` | KCPC: `core/scheduler.py` |
@@ -277,7 +290,8 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
 - **No duel index starts with `status`.** Without statistics, SQLite would pick it for
   a member's duels and read most of the table. A query matches the expression index
   on handles only as `UPPER(handle)`, and the index of pending duels only when the
-  status asked for is 0.
+  status asked for is 0. The index of rated vcs whose results aren't posted serves
+  only `results_post < 2`, written as is, and with no `ORDER BY id`.
 
 discord.py:
 
@@ -296,6 +310,8 @@ discord.py:
 - An optional channel on `;` reads unknown text as no channel. Use a converter.
 - `send_help` sends nothing without a help command. `TLEContext` replaces it.
 - Setting `bot.tree.interaction_check` hides the check of `AccessTree`.
+- A post that may pass Discord's limits fails whole. Split it with
+  `discord_common.embed_pages` and `embed_batches`.
 
 ### Texts
 
@@ -355,7 +371,7 @@ open.
 | Remove the globals of `codeforces_common` | `tle/util` | The import cycle is the obstacle |
 | Turn on the mypy codes that are off | `pyproject.toml` | One module at a time |
 | Add a health check | `Dockerfile` | Needs a sign of life first; the only HTTP server is optional |
-| Keep rated virtual contests working when a member leaves or a contest disappears | `tle/cogs/contests.py` | Left from #22: the results post leaves out members who left, and a contest gone from the cache stalls its watcher |
+| Keep rated virtual contests working when a member leaves or a contest disappears | `tle/cogs/contests.py` | Left from #22: the results post leaves out members who left, and a contest gone from the cache stalls its watcher (its results post doesn't need it) |
 | Look up the rest without reading whole tables | `tle/util/db/user_db_conn.py`, `tle/cogs` | Left from #21: the duel lookups by status, gudgitters, and the lookups per member in rated vcs, `;vcrating` and `;duel profile`. Also `ANALYZE`, which changes every plan |
 | Keep `logs/`, and copy the backups off the machine | `docker-compose.yaml` | The daily copies are on the same disk as the databases |
 | Let members delete their data | `tle/util/db`, `tle/kcpc/core` | `/unlink atcoder` removes only that link |

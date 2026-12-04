@@ -5,7 +5,6 @@ import datetime as dt
 import html
 import io
 import logging
-from collections.abc import Sequence
 from typing import Any, Literal
 
 import cairo
@@ -40,10 +39,6 @@ _PAGINATE_WAIT_TIME = 5 * 60  # 5 minutes
 _TOP_DELTAS_COUNT = 10
 _MAX_RATING_CHANGES_PER_EMBED = 15
 _UPDATE_HANDLE_STATUS_INTERVAL = 6 * 60 * 60  # 6 hours
-# Discord's limits on one message's embeds: how many, and how many characters
-# in all.
-_EMBEDS_PER_MESSAGE = 10
-_EMBED_CHARACTERS_PER_MESSAGE = 6000
 
 # What the options that take a choice accept, by command and option, for a
 # value that is missing or isn't one of them. discord.py's own reply names the
@@ -277,28 +272,6 @@ def _make_pages(
 def _linked_handle_line(platform: str, handle: str, url: str) -> str:
     """'**Platform:** handle', the handle linked to its profile."""
     return f'**{platform}:** {markdown.link(handle, url)}'
-
-
-def _embed_batches(embeds: Sequence[discord.Embed]) -> list[list[discord.Embed]]:
-    """``embeds`` in order, in batches that each fit in one message.
-
-    A batch grows only while it holds at most 10 embeds of at most 6000
-    characters in all, Discord's limits on one message.
-    """
-    batches: list[list[discord.Embed]] = []
-    size = 0
-    for embed in embeds:
-        if (
-            batches
-            and len(batches[-1]) < _EMBEDS_PER_MESSAGE
-            and size + len(embed) <= _EMBED_CHARACTERS_PER_MESSAGE
-        ):
-            batches[-1].append(embed)
-            size += len(embed)
-        else:
-            batches.append([embed])
-            size = len(embed)
-    return batches
 
 
 class Handles(commands.Cog):
@@ -1189,7 +1162,7 @@ class Handles(commands.Cog):
             ctx.guild, contest, change_by_handle
         )
         # As answers to the command, in as few messages as Discord allows.
-        for batch in _embed_batches(rankup_embeds):
+        for batch in discord_common.embed_batches(rankup_embeds):
             await ctx.send(embeds=batch)
 
     @commands.hybrid_command(

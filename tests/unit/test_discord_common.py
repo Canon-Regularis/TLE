@@ -863,3 +863,85 @@ async def test_a_bot_without_an_access_service_allows_every_button() -> None:
     interaction = cast(discord.Interaction, SimpleNamespace(client=SimpleNamespace()))
 
     assert await discord_common.button_allowed(interaction, 'duel accept') is True
+
+
+# Discord's limits
+
+
+def long_embed(characters: int) -> discord.Embed:
+    return discord.Embed(description='x' * characters)
+
+
+def test_embed_batches_hold_at_most_10_embeds() -> None:
+    embeds = [long_embed(10) for _ in range(25)]
+
+    batches = discord_common.embed_batches(embeds)
+
+    assert [len(batch) for batch in batches] == [10, 10, 5]
+    assert [embed for batch in batches for embed in batch] == embeds
+
+
+def test_embed_batches_hold_at_most_6000_characters() -> None:
+    embeds = [long_embed(1000) for _ in range(7)] + [long_embed(5000), long_embed(1)]
+
+    batches = discord_common.embed_batches(embeds)
+
+    # 6000 characters fit exactly; the next embed starts a new message.
+    assert [len(batch) for batch in batches] == [6, 2, 1]
+    assert [sum(len(embed) for embed in batch) for batch in batches] == [
+        6000,
+        6000,
+        1,
+    ]
+    assert [embed for batch in batches for embed in batch] == embeds
+
+
+def test_embed_batches_can_keep_room_free() -> None:
+    embeds = [long_embed(1000) for _ in range(6)]
+
+    batches = discord_common.embed_batches(embeds, characters=5900)
+
+    assert [len(batch) for batch in batches] == [5, 1]
+
+
+def test_no_embeds_make_no_batches() -> None:
+    assert discord_common.embed_batches([]) == []
+
+
+def test_chunks_join_lines_up_to_the_limit_and_cut_a_line_too_long() -> None:
+    assert discord_common.chunks(['ab', 'cd', 'ef'], 5) == ['ab\ncd', 'ef']
+    assert discord_common.chunks(['a', 'b', 'c'], 100, most=2) == ['a\nb', 'c']
+    assert discord_common.chunks(['abcdef'], 4) == ['abc…']
+    assert discord_common.chunks([], 10) == []
+
+
+def test_embed_pages_split_fields_within_discord_s_limits() -> None:
+    lines = [f'line {number:03} ' + 'x' * 90 for number in range(300)]
+
+    pages = discord_common.embed_pages(
+        discord.Embed(title='Results'),
+        [('Rating changes', lines)],
+        lambda: discord.Embed(title='Results, continued'),
+        footer_room=100,
+    )
+
+    assert len(pages) > 1
+    assert [page.title for page in pages[1:]] == ['Results, continued'] * (
+        len(pages) - 1
+    )
+    for page in pages:
+        assert len(page.fields) <= discord_common.FIELDS_PER_EMBED
+        assert len(page) <= discord_common.EMBED_LIMIT - 100
+        assert all(
+            len(str(field.value)) <= discord_common.FIELD_LIMIT for field in page.fields
+        )
+    names = [field.name for page in pages for field in page.fields]
+    assert names[0] == 'Rating changes'
+    assert set(names[1:]) == {'Rating changes, continued'}
+    shown = [
+        line
+        for page in pages
+        for field in page.fields
+        for line in str(field.value).split('\n')
+    ]
+    assert shown == lines

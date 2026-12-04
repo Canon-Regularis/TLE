@@ -644,7 +644,11 @@ E2E-06: Rated virtual contest
   - user1 and user2 press Join -> each listed; user1 presses Leave, then Join again
   - After 5 minutes -> starts for user1 and user2, pinging only them
   - user2 presses Leave under the start -> out of the contest
-  - Complete contest
+  - Every 5 minutes -> one standings message, edited, with the time of the update
+  - Delete the standings message -> posted again at the next update
+  - Complete contest -> final standings in that message, then the results
+  - With 12 or more members -> results split over fields or messages, none missing
+  - Take away Send Messages before the end, give it back -> the results follow, once
   - ;vcratings -> updated for user1 only
 ```
 
