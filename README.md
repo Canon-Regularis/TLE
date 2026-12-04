@@ -63,14 +63,26 @@ everything.
   contestants no longer appear, and `+official` leaves out the contestants
   that an Educational round doesn't rate. A ranklist's footer says which
   ranks it shows.
-- **Rated virtual contests.** `;ratedvc` works only in its channel, which
-  must be a bot channel that members can read, so not the staff channel;
-  `/set_ratedvc_channel` and `/access show` warn when it isn't. The bot
-  scores each member from their own virtual submissions, by Codeforces'
-  rules, so it takes only contests in Codeforces or ICPC format. Members
-  start the contest on Codeforces as a virtual contest, on their own, within
-  10 minutes of `;ratedvc`; what they submit after the time it gives them
-  doesn't count. The standings that the bot posts rank them among the
+- **Rated virtual contests.** `;ratedvc <contest_id>` works only in its
+  channel, which must be a bot channel that members can read, so not the
+  staff channel; `/set_ratedvc_channel` and `/access show` warn when it
+  isn't. It posts a sign-up, one at a time in a server: nobody takes part
+  without pressing its Join button, and at most 25 members can join. Join
+  asks Codeforces whether the member has submitted to the contest. After 5
+  minutes the contest starts for those who joined, and pings only them. A
+  member leaves with the Leave button under the sign-up or under the start,
+  or with `;ratedvc leave`, until the contest ends; when the last one leaves,
+  the contest ends. The buttons follow who may use `ratedvc` (Join) and
+  `ratedvc leave` (Leave), and whether this server switched them off. A
+  restart drops an open sign-up, so post it again; contests that have
+  started go on, but the Leave button under their start stops working, so
+  leave with `;ratedvc leave`. Moderators take a member out with
+  `;_unregistervc`.
+  The bot scores each member from their own virtual submissions, by
+  Codeforces' rules, so it takes only contests in Codeforces or ICPC format.
+  Members start the contest on Codeforces as a virtual contest, on their
+  own, within 10 minutes of its start; what they submit after the time it
+  gives them doesn't count. The standings that the bot posts rank them among the
   contestants that Codeforces lists, and their rating changes are predicted
   among everyone Codeforces rated in the contest, at the official rank that
   their score would have earned.
@@ -593,7 +605,7 @@ April 2026, Codeforces refused those versions' requests for standings, so
 the bot lacks the problems of contests held alongside another, such as the
 divisions of a round, or missing from Codeforces' problem list, that ended
 more than 14 days before the update. Without them, `;vc` can recommend such
-a contest to a member who took part in it, `;ratedvc` accepts it, and
+a contest to a member who took part in it, `;ratedvc` lets them join it, and
 `;fullsolve` and `;plot extreme` leave it out.
 
 ---

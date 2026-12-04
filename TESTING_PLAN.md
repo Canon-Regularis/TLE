@@ -640,9 +640,12 @@ E2E-05: Contest reminders
   - Verify reminder sent before contest
 
 E2E-06: Rated virtual contest
-  - ;ratedvc <contest_id> @user1 @user2
+  - ;ratedvc <contest_id> -> sign-up with Join and Leave, nobody in it
+  - user1 and user2 press Join -> each listed; user1 presses Leave, then Join again
+  - After 5 minutes -> starts for user1 and user2, pinging only them
+  - user2 presses Leave under the start -> out of the contest
   - Complete contest
-  - ;vcratings -> updated
+  - ;vcratings -> updated for user1 only
 ```
 
 ---

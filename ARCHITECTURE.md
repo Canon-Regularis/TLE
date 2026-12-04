@@ -157,6 +157,13 @@ shared by every server, so a duel command looks up everything that can be missin
 members, handles and the problem, before it writes, and shows someone who isn't a
 member by the handle they linked in the server, else by their ID.
 
+A rated virtual contest's sign-up lives in the contests cog's memory, one open per
+server, so a restart drops it; a contest that has started is in `user.db`, and after a
+restart its Leave button is gone, but `;ratedvc leave` works. Join holds
+the member's place while it checks them, with one Codeforces request, so the limit of
+25 holds while checks run. When the sign-up time has passed, a task stores the contest
+for those who joined, leaving out anyone in another contest by then.
+
 ### Background work
 
 | | TLE: `tle/util/tasks.py` | KCPC: `core/scheduler.py` |
@@ -264,7 +271,8 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
 - **Event waits are one-shot.** An event sent while its task is running is missed.
 - **`tasks`, `codeforces_common` and `cache` import each other.** Import `tasks`
   lazily in `discord_common`.
-- **A view must call `component_allowed`.** No test enforces it.
+- **A button must call `discord_common.button_allowed`** with its command's
+  qualified name, which needs an access rule. No test enforces it.
 - **`allowed_mentions` blocks role and @everyone pings** unless a message allows them.
 - **No duel index starts with `status`.** Without statistics, SQLite would pick it for
   a member's duels and read most of the table. A query matches the expression index
