@@ -202,18 +202,6 @@ def _problem_embed(bot: commands.Bot, problem: cf.Problem) -> discord.Embed:
 Send = Callable[..., Awaitable[Any]]
 
 
-async def _button_allowed(interaction: discord.Interaction, command: str) -> bool:
-    """Whether the access rules let the member press a button of ``command``,
-    such as 'duel accept'; if not, the access service has told them why.
-
-    A bot without an access service lets every press through.
-    """
-    access = getattr(interaction.client, 'access', None)
-    if access is None:
-        return True
-    return bool(await access.component_allowed(interaction, command))
-
-
 class DuelChallengeView(discord.ui.View):
     """The Accept, Decline and Withdraw buttons of a challenge to a duel.
 
@@ -265,7 +253,7 @@ class DuelChallengeView(discord.ui.View):
     async def accept_button(
         self, interaction: discord.Interaction, button: discord.ui.Button[Any]
     ) -> None:
-        if not await _button_allowed(interaction, 'duel accept'):
+        if not await discord_common.button_allowed(interaction, 'duel accept'):
             return
         if interaction.user.id != self.challengee_id:
             await interaction.response.send_message(
@@ -291,7 +279,7 @@ class DuelChallengeView(discord.ui.View):
     async def decline_button(
         self, interaction: discord.Interaction, button: discord.ui.Button[Any]
     ) -> None:
-        if not await _button_allowed(interaction, 'duel decline'):
+        if not await discord_common.button_allowed(interaction, 'duel decline'):
             return
         if interaction.user.id != self.challengee_id:
             await interaction.response.send_message(
@@ -316,7 +304,7 @@ class DuelChallengeView(discord.ui.View):
     async def withdraw_button(
         self, interaction: discord.Interaction, button: discord.ui.Button[Any]
     ) -> None:
-        if not await _button_allowed(interaction, 'duel withdraw'):
+        if not await discord_common.button_allowed(interaction, 'duel withdraw'):
             return
         if interaction.user.id != self.challenger_id:
             await interaction.response.send_message(

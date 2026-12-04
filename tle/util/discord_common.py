@@ -245,6 +245,18 @@ def _unmanageable_problem(role: discord.Role, me: discord.Member) -> str | None:
     return None
 
 
+async def button_allowed(interaction: discord.Interaction, command: str) -> bool:
+    """Whether the access rules let the member press a button of ``command``,
+    such as 'duel accept'; if not, the access service has told them why.
+
+    A bot without an access service lets every press through.
+    """
+    access = getattr(interaction.client, 'access', None)
+    if access is None:
+        return True
+    return bool(await access.component_allowed(interaction, command))
+
+
 def _interaction(ctx: commands.Context[Any]) -> discord.Interaction | None:
     """The interaction of a slash command's context; None for a prefix one."""
     # getattr: not every stand-in for a context has the attribute.

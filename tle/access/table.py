@@ -48,6 +48,8 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'remind off': Rule(Who.EVERYONE, Where.BOT),
         'ranklist': Rule(Who.EVERYONE, Where.BOT_ONLY),
         'ratedvc': Rule(Who.EVERYONE, Where.BOT_ONLY),
+        # Leaving involves only yourself.
+        'ratedvc leave': Rule(Who.EVERYONE, Where.BOT),
         '_unregistervc': Rule(Who.MODERATOR, Where.BOT),
         'set_ratedvc_channel': Rule(Who.ADMIN, Where.ANYWHERE),
         'get_ratedvc_channel': Rule(Who.EVERYONE, Where.BOT),

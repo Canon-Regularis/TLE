@@ -207,6 +207,18 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
         None,
     ),
     (
+        'get_ongoing_rated_vc_of',
+        lambda db: db.get_ongoing_rated_vc_of('1'),
+        'ix_rated_vc_users_user_id_vc_id',
+        None,
+    ),
+    (
+        'leave_rated_vc',
+        lambda db: db.leave_rated_vc(1, '1'),
+        'sqlite_autoindex_rated_vc_users_1',
+        None,
+    ),
+    (
         'get_vc_ratings_for_guild',
         lambda db: db.get_vc_ratings_for_guild(1),
         'ix_rated_vc_users_user_id_vc_id',
