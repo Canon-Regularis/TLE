@@ -82,10 +82,19 @@ everything.
   Codeforces' rules, so it takes only contests in Codeforces or ICPC format.
   Members start the contest on Codeforces as a virtual contest, on their
   own, within 10 minutes of its start; what they submit after the time it
-  gives them doesn't count. The standings that the bot posts rank them among the
-  contestants that Codeforces lists, and their rating changes are predicted
-  among everyone Codeforces rated in the contest, at the official rank that
-  their score would have earned.
+  gives them doesn't count. The bot keeps one standings message for each
+  contest and edits it every 5 minutes, with the time of the update, instead
+  of posting new ones; if someone deletes it, the next update posts it again.
+  The standings rank members among the contestants that Codeforces lists,
+  and their rating changes are predicted among everyone Codeforces rated in
+  the contest, at the official rank that their score would have earned. At
+  the end the message shows the final standings, and the results follow in
+  as many messages as they need, each marked `part 1/2` and so on. If the
+  results can't be posted, the bot tries again every 5 minutes, after a
+  restart too, in the channel where it started, and never posts a part
+  twice: to check, it needs Read Message History there. If more than 1000
+  messages come before it can check, it gives up and logs a warning. When
+  everyone leaves a contest, its standings message is deleted.
 - **Duels.** `/duel recent` and `/duel ongoing` show only duels between
   members of this server. The Accept, Decline and Withdraw buttons under a
   challenge follow who may use `duel accept`, `duel decline` and
