@@ -12,6 +12,7 @@ ranklist cache's standings faked.
 """
 
 import asyncio
+import datetime as dt
 import itertools
 import json
 import logging
@@ -56,6 +57,7 @@ from tle.cogs.contests import (
     RATED_VC_NOT_JOINED_TEXT,
     RATED_VC_NO_HANDLE_TEXT,
     RATED_VC_OTHER_SIGNUP_TEXT,
+    RATED_VC_RESULTS_FOOTER,
     RATED_VC_SIGNUP_OPEN_TEXT,
     RATED_VC_START_TEXT,
     RATED_VC_VISITED_TEXT,
@@ -82,7 +84,7 @@ from tle.util.codeforces_api import (
     RatingChange,
     Submission,
 )
-from tle.util.db.user_db_conn import UserDbConn
+from tle.util.db.user_db_conn import ResultsPost, UserDbConn
 from tle.util.discord_common import NOT_IN_A_THREAD_MESSAGE
 from tle.util.ranklist import Ranklist, virtual
 
@@ -2281,19 +2283,110 @@ def vc_member(member_id: int) -> MagicMock:
     return member
 
 
+BOT_USER_ID = 1_400_000_000_000_000_999
+MESSAGE_IDS = itertools.count(1_600_000_000_000_000_001)
+
+
+def http_error(status: int = 500) -> discord.HTTPException:
+    response = MagicMock(status=status, reason='Failed')
+    if status == 403:
+        return discord.Forbidden(response, 'Missing Access')
+    if status == 404:
+        return discord.NotFound(response, 'Unknown Message')
+    return discord.HTTPException(response, 'Failed')
+
+
+def posted_message(embeds: list[discord.Embed], author_id: int = BOT_USER_ID) -> Any:
+    return SimpleNamespace(
+        id=next(MESSAGE_IDS), author=SimpleNamespace(id=author_id), embeds=embeds
+    )
+
+
+class VcChannel:
+    """What the bot does in the rated virtual contest channel: each message
+    sent, which is also the channel's history, each edit, and each read.
+    """
+
+    def __init__(self) -> None:
+        self.messages: list[Any] = []
+        self.edits: list[tuple[int, list[discord.Embed]]] = []
+        self.deleted: set[int] = set()
+        self.removed: list[int] = []
+        # Raised by the sends to come, in order; None sends.
+        self.send_errors: list[Exception | None] = []
+        self.history_error: Exception | None = None
+        self.reads: list[dt.datetime] = []
+
+    async def send(
+        self, content: str | None = None, *, embeds: list[discord.Embed], **_: Any
+    ) -> Any:
+        assert content is None
+        error = self.send_errors.pop(0) if self.send_errors else None
+        if error is not None:
+            raise error
+        message = posted_message(list(embeds))
+        self.messages.append(message)
+        return message
+
+    def get_partial_message(self, message_id: int) -> Any:
+        async def edit(*, content: str | None, embeds: list[discord.Embed]) -> None:
+            assert content is None
+            if message_id in self.deleted:
+                raise http_error(404)
+            self.edits.append((message_id, list(embeds)))
+
+        async def delete() -> None:
+            self.removed.append(message_id)
+
+        return SimpleNamespace(id=message_id, edit=edit, delete=delete)
+
+    def history(self, *, limit: int, after: dt.datetime) -> Any:
+        self.reads.append(after)
+
+        async def messages() -> Any:
+            if self.history_error is not None:
+                raise self.history_error
+            for message in self.messages[:limit]:
+                yield message
+
+        return messages()
+
+
 @pytest.fixture
 def vc_channel(bot: MagicMock, guild: MagicMock) -> MagicMock:
-    """The rated virtual contest channel, which the bot finds; posts in it are
-    recorded.
+    """The rated virtual contest channel, which the bot finds; what the bot
+    does in it is kept in its ``fake``, a VcChannel.
     """
     channel = make_channel(BOT_CHANNEL_ID)
     channel.guild = guild
+    guild.roles = []
+    fake = VcChannel()
+    channel.fake = fake
+    channel.send = AsyncMock(side_effect=fake.send)
+    channel.get_partial_message = fake.get_partial_message
+    channel.history = fake.history
     members = {
         member_id: vc_member(member_id) for member_id in (MEMBER_ID, OTHER_ID, THIRD_ID)
     }
     guild.get_member.side_effect = members.get
     bot.get_channel.side_effect = {BOT_CHANNEL_ID: channel}.get
+    bot.user = SimpleNamespace(id=BOT_USER_ID)
     return channel
+
+
+def standings_rows(embeds: list[discord.Embed]) -> list[list[str]]:
+    """The rows of the standings in ``embeds``, a standings message."""
+    return [row for embed in embeds[1:] for row in data_lines(str(embed.description))]
+
+
+def results_of(messages: list[Any]) -> list[Any]:
+    """The messages of rated virtual contest results among ``messages``."""
+    return [
+        message
+        for message in messages
+        if message.embeds[0].author.name == 'Virtual contest results'
+        or (message.embeds[0].title or '').endswith(', continued')
+    ]
 
 
 async def start_vc(user_db: UserDbConn, handles: Mapping[int, str | None]) -> int:
@@ -2355,9 +2448,15 @@ async def test_while_a_rated_virtual_contest_runs_its_standings_are_posted(
     assert sorted(submissions.requests) == ['alice', 'bob']
     [scored] = vc_standings.scored
     assert list(scored) == ['alice']
-    embed_post, standings_post = vc_channel.send.await_args_list
-    assert embed_post.kwargs['embed'].footer.text == VC_RANKLIST_NOTE
-    assert data_lines(standings_post.args[0]) == [['1', 'alice:#', '1', '+0']]
+    # One message: a heading, then the rows.
+    [message] = vc_channel.fake.messages
+    heading = message.embeds[0]
+    assert heading.author.name == 'Virtual contest standings'
+    assert heading.footer.text == f'{VC_RANKLIST_NOTE}\nUpdated'
+    assert heading.timestamp == dt.datetime.fromtimestamp(clock.now, dt.timezone.utc)
+    assert standings_rows(message.embeds) == [['1', 'alice:#', '1', '+0']]
+    assert 'delete_after' not in vc_channel.send.await_args.kwargs
+    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == str(message.id)
     assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]
 
 
@@ -2382,13 +2481,22 @@ async def test_at_its_end_a_rated_virtual_contest_saves_and_posts_the_ratings(
     assert await vc_rating(user_db, MEMBER_ID) == 1540
     # Those who took no part leave it, so that it doesn't rate them.
     assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
-    results, standings_post = vc_channel.send.await_args_list
-    embed = results.kwargs['embed']
+    # The standings, then the results below them.
+    standings, results = vc_channel.fake.messages
+    assert standings.embeds[0].author.name == 'Final standings'
+    assert standings_rows(standings.embeds) == [['1', 'alice:#', '1', '+40']]
+    [embed] = results.embeds
     assert embed.author.name == 'Virtual contest results'
+    rating_changes = embed.fields[1]
+    assert rating_changes.name == 'Rating changes'
     assert '1500 \N{HORIZONTAL BAR} **+40** \N{LONG RIGHTWARDS ARROW} 1540' in (
-        embed.fields[0].value
+        str(rating_changes.value)
     )
-    assert data_lines(standings_post.args[0]) == [['1', 'alice:#', '1', '+40']]
+    assert embed.footer.text == RATED_VC_RESULTS_FOOTER.format(
+        vc_id=vc_id, part=1, parts=1
+    )
+    vc = await user_db.get_rated_vc(vc_id)
+    assert vc.results_post == ResultsPost.DONE
 
 
 @pytest.mark.parametrize(
@@ -2447,11 +2555,11 @@ async def test_a_submission_still_being_judged_keeps_the_contest_open(
 
     await tick(cog)
 
-    alert, _, standings_post = vc_channel.send.await_args_list
-    assert alert.kwargs['embed'].description == (
-        'Some submissions are still being judged'
-    )
-    assert 'alice:#' in standings_post.args[0]
+    # Said in the standings, not in a message of its own.
+    [message] = vc_channel.fake.messages
+    assert message.embeds[0].description == 'Some submissions are still being judged.'
+    assert message.embeds[0].author.name == 'Virtual contest standings'
+    assert standings_rows(message.embeds)[0][1] == 'alice:#'
     assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]
     assert await vc_rating(user_db, MEMBER_ID) is None
 
@@ -2721,4 +2829,629 @@ async def test_one_contest_s_failure_does_not_hold_the_others_back(
             True,
         ),
     ]
-    assert 'carol:#' in vc_channel.send.await_args.args[0]
+    [message] = vc_channel.fake.messages
+    assert standings_rows(message.embeds)[0][1] == 'carol:#'
+
+
+# Rated virtual contests: one standings message, and results posted once
+
+
+async def test_the_standings_message_is_edited_on_each_tick(
+    cog: Contests,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    submissions.by_handle['alice'] = [virtual_submission('alice', 10)]
+    clock.now = VC_START + 30 * 60
+    await tick(cog)
+    [message] = vc_channel.fake.messages
+
+    clock.now += 5 * 60
+    submissions.by_handle['alice'].insert(0, virtual_submission('alice', 34))
+    await tick(cog)
+
+    # No new message: the first is edited, and says when.
+    assert vc_channel.fake.messages == [message]
+    [(edited, embeds)] = vc_channel.fake.edits
+    assert edited == message.id
+    assert embeds[0].timestamp == dt.datetime.fromtimestamp(clock.now, dt.timezone.utc)
+    assert standings_rows(embeds) == [['1', 'alice:#', '2', '+0']]
+    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == str(message.id)
+
+
+async def test_a_deleted_standings_message_is_posted_again(
+    cog: Contests,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_START + 30 * 60
+    await tick(cog)
+    [first] = vc_channel.fake.messages
+    vc_channel.fake.deleted.add(first.id)
+
+    await tick(cog)
+
+    [_, second] = vc_channel.fake.messages
+    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == str(second.id)
+    await tick(cog)
+    assert len(vc_channel.fake.messages) == 2
+    assert [edited for edited, _ in vc_channel.fake.edits] == [second.id]
+
+
+def vc_people(guild: MagicMock, count: int) -> dict[int, str]:
+    """``count`` members of the server, by id, with long handles."""
+    handles = {
+        MEMBER_ID + number: f'member{number:02}withalongname' for number in range(count)
+    }
+    members = {member_id: vc_member(member_id) for member_id in handles}
+    guild.get_member.side_effect = members.get
+    return handles
+
+
+async def finish_vc(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    count: int,
+) -> tuple[int, dict[int, str]]:
+    """A rated virtual contest of ``count`` members, each with a different
+    rating change, that ends; its id and the members' handles.
+    """
+    handles = vc_people(guild, count)
+    vc_id = await start_vc(user_db, handles)
+    for number, handle in enumerate(handles.values()):
+        submissions.by_handle[handle] = [virtual_submission(handle, 10)]
+        vc_standings.deltas[handle] = (number * 137) % 900 - 450
+    clock.now = VC_FINISH + 60
+    await tick(cog)
+    return vc_id, handles
+
+
+def check_within_discord_limits(message: Any) -> None:
+    assert len(message.embeds) <= 10
+    assert sum(len(embed) for embed in message.embeds) <= 6000
+    for embed in message.embeds:
+        assert len(embed.fields) <= 25
+        assert len(embed.description or '') <= 4096
+        assert all(len(str(field.value)) <= 1024 for field in embed.fields)
+
+
+@pytest.mark.parametrize('count', [5, 10, 25, 30])
+async def test_the_results_of_any_number_of_members_are_all_posted(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+    count: int,
+) -> None:
+    vc_id, handles = await finish_vc(
+        cog, user_db, guild, clock, submissions, vc_standings, count
+    )
+
+    standings, *results = vc_channel.fake.messages
+    assert results_of(vc_channel.fake.messages) == results
+    for message in [standings, *results]:
+        check_within_discord_limits(message)
+    # Each part says which it is, in its last embed.
+    assert [message.embeds[-1].footer.text for message in results] == [
+        RATED_VC_RESULTS_FOOTER.format(vc_id=vc_id, part=part, parts=len(results))
+        for part in range(1, len(results) + 1)
+    ]
+    rating_lines = [
+        line
+        for message in results
+        for embed in message.embeds
+        for field in embed.fields
+        if str(field.name).startswith('Rating changes')
+        for line in str(field.value).splitlines()
+    ]
+    # Every member's rating change, once.
+    assert len(rating_lines) == count
+    for handle in handles.values():
+        assert sum(f'[{handle}]' in line for line in rating_lines) == 1
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+    if count >= 25:
+        assert len(results) > 1
+
+
+async def test_the_final_standings_are_shown_before_the_ratings_are_saved(
+    cog: Contests,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    submissions.by_handle['alice'] = [virtual_submission('alice', 10)]
+    vc_standings.deltas['alice'] = 40
+    clock.now = VC_START + 30 * 60
+    await tick(cog)
+    saved_by_then: list[int | None] = []
+    get_partial_message = vc_channel.fake.get_partial_message
+
+    def watched(message_id: int) -> Any:
+        message = get_partial_message(message_id)
+        edit = message.edit
+
+        async def edit_then_note(**kwargs: Any) -> None:
+            await edit(**kwargs)
+            saved_by_then.append(await vc_rating(user_db, MEMBER_ID))
+
+        message.edit = edit_then_note
+        return message
+
+    vc_channel.get_partial_message = watched
+    clock.now = VC_FINISH + 60
+
+    await tick(cog)
+
+    assert saved_by_then == [None]
+    assert await vc_rating(user_db, MEMBER_ID) == 1540
+    assert vc_channel.fake.edits[-1][1][0].author.name == 'Final standings'
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def restart(bot: MagicMock) -> Contests:
+    """The cog as a restart loads it, on the same user.db."""
+    return Contests(bot)
+
+
+async def test_a_failed_results_post_is_tried_again_after_a_restart(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    submissions.by_handle['alice'] = [virtual_submission('alice', 10)]
+    vc_standings.deltas['alice'] = 40
+    clock.now = VC_FINISH + 60
+    # The standings are shown; the results fail.
+    vc_channel.fake.send_errors = [None, http_error()]
+    await tick(cog)
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.STARTED
+    assert results_of(vc_channel.fake.messages) == []
+    assert await vc_rating(user_db, MEMBER_ID) == 1540
+    submissions.requests.clear()
+
+    await tick(await restart(bot))
+
+    [results] = results_of(vc_channel.fake.messages)
+    assert results.embeds[-1].footer.text == RATED_VC_RESULTS_FOOTER.format(
+        vc_id=vc_id, part=1, parts=1
+    )
+    # From user.db alone: Codeforces isn't asked again.
+    assert submissions.requests == []
+    # From 10 minutes before the end, as clocks may differ.
+    assert vc_channel.fake.reads == [
+        dt.datetime.fromtimestamp(VC_FINISH - 10 * 60, dt.timezone.utc)
+    ]
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+    await tick(cog)
+    assert len(results_of(vc_channel.fake.messages)) == 1
+
+
+async def test_a_part_already_posted_is_never_posted_again(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    # The standings and the first part are sent; the second fails.
+    vc_channel.fake.send_errors = [None, None, http_error()]
+    vc_id, _ = await finish_vc(
+        cog, user_db, guild, clock, submissions, vc_standings, 30
+    )
+    [first] = results_of(vc_channel.fake.messages)
+    footer = first.embeds[-1].footer.text
+    assert footer == RATED_VC_RESULTS_FOOTER.format(vc_id=vc_id, part=1, parts=2)
+    # Lookalikes: part 2 by someone else, and by the bot for another contest.
+    lookalike = discord.Embed().set_footer(
+        text=RATED_VC_RESULTS_FOOTER.format(vc_id=vc_id, part=2, parts=2)
+    )
+    other = discord.Embed().set_footer(
+        text=RATED_VC_RESULTS_FOOTER.format(vc_id=vc_id + 1, part=2, parts=2)
+    )
+    vc_channel.fake.messages += [
+        posted_message([lookalike], author_id=MEMBER_ID),
+        posted_message([other]),
+    ]
+    sent_before = vc_channel.send.await_count
+
+    await tick(await restart(bot))
+
+    [second] = vc_channel.send.await_args_list[sent_before:]
+    assert second.kwargs['embeds'][-1].footer.text == (
+        RATED_VC_RESULTS_FOOTER.format(vc_id=vc_id, part=2, parts=2)
+    )
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_results_wait_while_the_channel_cannot_be_read(
+    cog: Contests,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_FINISH + 60
+    vc_channel.fake.send_errors = [None, http_error()]
+    await tick(cog)
+    vc_channel.fake.history_error = http_error(403)
+    caplog.set_level(logging.WARNING, logger='Contests')
+
+    await tick(cog)
+    await tick(cog)
+
+    # Nothing is resent unseen, and it is said once.
+    assert results_of(vc_channel.fake.messages) == []
+    [(level, text, _)] = logged(caplog)
+    assert level == logging.WARNING
+    assert text.startswith(
+        f"The results of rated virtual contest {vc_id} aren't posted again until"
+    )
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.STARTED
+
+    vc_channel.fake.history_error = None
+    await tick(cog)
+
+    assert len(results_of(vc_channel.fake.messages)) == 1
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_results_all_posted_before_a_crash_are_only_marked_done(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_FINISH + 60
+    # The bot stops after the last part, before the post is marked done.
+    mark = user_db.set_rated_vc_results_post
+
+    async def stops(vc_id: int, state: ResultsPost) -> None:
+        raise RuntimeError('stopped')
+
+    monkeypatch.setattr(user_db, 'set_rated_vc_results_post', stops)
+    await tick(cog)
+    monkeypatch.setattr(user_db, 'set_rated_vc_results_post', mark)
+    assert len(results_of(vc_channel.fake.messages)) == 1
+    sent_before = vc_channel.send.await_count
+
+    await tick(await restart(bot))
+
+    assert vc_channel.send.await_count == sent_before
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_results_not_started_are_posted_without_reading_the_channel(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_FINISH + 60
+    # The ratings are saved, then the bot stops before posting anything.
+    await user_db.record_rated_vc_results(vc_id, {str(MEMBER_ID): 40}, post=True)
+
+    await tick(await restart(bot))
+
+    assert len(results_of(vc_channel.fake.messages)) == 1
+    assert vc_channel.fake.reads == []
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_a_post_that_fails_as_the_contest_ends_is_tried_on_the_next_tick(
+    cog: Contests,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_FINISH + 60
+    vc_channel.fake.send_errors = [None, http_error()]
+
+    await tick(cog)
+    assert vc_channel.send.await_count == 2  # tried once, this tick
+
+    await tick(cog)
+
+    assert len(results_of(vc_channel.fake.messages)) == 1
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_a_contest_its_members_all_left_posts_no_results(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_START + 30 * 60
+    await cog.leave_rated_vc(vc_id, MEMBER_ID)
+
+    await tick(cog)
+
+    assert vc_channel.fake.messages == []
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_results_left_unposted_for_an_hour_are_warned_of_once(
+    cog: Contests,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_FINISH + 60
+    error = http_error()
+    vc_channel.fake.send_errors = [None, error, error, error, error]
+    await tick(cog)
+    caplog.set_level(logging.WARNING, logger='Contests')
+
+    for minutes in (30, 61, 66):
+        clock.now = VC_FINISH + minutes * 60
+        await tick(cog)
+
+    assert logged(caplog) == [
+        (
+            logging.WARNING,
+            f'Rated virtual contest {vc_id} has not posted its results an hour '
+            f'after its end; the last error: {error!r}',
+            False,
+        )
+    ]
+
+
+def test_standings_too_long_for_one_message_are_cut_with_a_note(
+    cog: Contests, clock: Clock
+) -> None:
+    handles = [f'member_{number:03}_with_a_long_name' for number in range(200)]
+    contest = make_contest('FINISHED')
+    rows = [
+        RanklistRow(
+            party=Party(
+                contestId=CONTEST_ID,
+                members=[Member(handle=handle)],
+                participantType='VIRTUAL',
+                teamId=None,
+                teamName=None,
+                ghost=False,
+                room=None,
+                startTimeSeconds=VC_START,
+            ),
+            rank=rank,
+            points=0.0,
+            penalty=0,
+            problemResults=[],
+        )
+        for rank, handle in enumerate(handles, start=1)
+    ]
+    ranklist = Ranklist(contest, [watermelon(contest)], rows, 0.0, is_rated=False)
+    vc = SimpleNamespace(id=1, start_time=VC_START, finish_time=VC_FINISH)
+
+    embeds = cog._make_vc_standings_embeds(
+        vc, ranklist, handles, now=VC_START, judging=False, final=False
+    )
+
+    assert 1 < len(embeds) <= 10
+    assert sum(len(embed) for embed in embeds) <= 6000
+    shown = len(standings_rows(embeds))
+    assert shown < 200
+    assert embeds[0].fields[-1].value == f'The top {shown} of 200.'
+
+
+def rating_lines_of(messages: list[Any]) -> list[str]:
+    return [
+        line
+        for message in messages
+        for embed in message.embeds
+        for field in embed.fields
+        if str(field.name).startswith('Rating changes')
+        for line in str(field.value).splitlines()
+    ]
+
+
+async def test_a_retry_sends_the_parts_as_they_were_whatever_changed_since(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    # The standings and part 1 are sent; part 2 fails.
+    vc_channel.fake.send_errors = [None, None, http_error()]
+    _, handles = await finish_vc(
+        cog, user_db, guild, clock, submissions, vc_standings, 30
+    )
+    # Then the first member listed leaves the server, and the rest move up.
+    [first] = results_of(vc_channel.fake.messages)
+    first_line = rating_lines_of([first])[0]
+    [gone] = [
+        member_id
+        for member_id, handle in handles.items()
+        if f'[{handle}]' in first_line
+    ]
+    members = {
+        member_id: vc_member(member_id) for member_id in handles if member_id != gone
+    }
+    guild.get_member.side_effect = members.get
+
+    await tick(await restart(bot))
+
+    # Every rating change once: none lost, none twice.
+    lines = rating_lines_of(results_of(vc_channel.fake.messages))
+    assert len(lines) == 30
+    for handle in handles.values():
+        assert sum(f'[{handle}]' in line for line in lines) == 1
+
+
+async def test_a_retry_posts_where_the_post_started(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_channel.fake.send_errors = [None, None, http_error()]
+    vc_id, _ = await finish_vc(
+        cog, user_db, guild, clock, submissions, vc_standings, 30
+    )
+    # An admin moves the rated virtual contest channel meanwhile.
+    elsewhere = make_channel(GENERAL_ID)
+    elsewhere.send = AsyncMock()
+    bot.get_channel.side_effect = {
+        BOT_CHANNEL_ID: vc_channel,
+        GENERAL_ID: elsewhere,
+    }.get
+    await user_db.set_rated_vc_channel(GUILD_ID, GENERAL_ID)
+
+    await tick(await restart(bot))
+
+    elsewhere.send.assert_not_awaited()
+    footers = [
+        message.embeds[-1].footer.text
+        for message in results_of(vc_channel.fake.messages)
+    ]
+    assert footers == [
+        RATED_VC_RESULTS_FOOTER.format(vc_id=vc_id, part=part, parts=2)
+        for part in (1, 2)
+    ]
+
+
+async def test_a_retry_stops_reading_once_every_part_is_found(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_FINISH + 60
+    mark = user_db.set_rated_vc_results_post
+
+    async def stops(vc_id: int, state: ResultsPost) -> None:
+        raise RuntimeError('stopped')
+
+    monkeypatch.setattr(user_db, 'set_rated_vc_results_post', stops)
+    await tick(cog)
+    monkeypatch.setattr(user_db, 'set_rated_vc_results_post', mark)
+    # A busy channel since.
+    vc_channel.fake.messages += [
+        posted_message([discord.Embed(description='chat')], author_id=MEMBER_ID)
+        for _ in range(1500)
+    ]
+    sent_before = vc_channel.send.await_count
+    caplog.set_level(logging.WARNING, logger='Contests')
+    caplog.clear()
+
+    await tick(await restart(bot))
+
+    # Found among the first messages read: nothing is given up.
+    assert logged(caplog) == []
+    assert vc_channel.send.await_count == sent_before
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_a_retry_gives_up_when_too_many_messages_came_since(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_FINISH + 60
+    vc_channel.fake.send_errors = [None, http_error()]
+    await tick(cog)
+    vc_channel.fake.messages += [
+        posted_message([discord.Embed(description='chat')], author_id=MEMBER_ID)
+        for _ in range(1500)
+    ]
+    caplog.set_level(logging.WARNING, logger='Contests')
+
+    await tick(await restart(bot))
+
+    # It can't tell, so it sends nothing, says so, and stops trying.
+    assert results_of(vc_channel.fake.messages) == []
+    [(level, text, _)] = logged(caplog)
+    assert level == logging.WARNING
+    assert text.startswith(f'The results of rated virtual contest {vc_id} are given up')
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_the_standings_of_a_contest_everyone_left_are_removed(
+    cog: Contests,
+    user_db: UserDbConn,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    clock.now = VC_START + 30 * 60
+    await tick(cog)
+    [standings] = vc_channel.fake.messages
+
+    await cog.leave_rated_vc(vc_id, MEMBER_ID)
+    assert vc_channel.fake.removed == []
+    await cog.leave_rated_vc(vc_id, OTHER_ID)
+
+    assert vc_channel.fake.removed == [standings.id]
+    await tick(cog)
+    assert vc_channel.fake.messages == [standings]
