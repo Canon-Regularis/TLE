@@ -844,3 +844,22 @@ async def test_presence_changes_nothing_when_no_member_can_be_shown(
     await task.func(None)  # raises nothing
 
     bot.change_presence.assert_awaited_once()  # only the first, 'your commands'
+
+
+async def test_a_button_is_allowed_by_the_access_rules_of_its_command() -> None:
+    access = SimpleNamespace(component_allowed=AsyncMock(return_value=False))
+    interaction = cast(
+        discord.Interaction, SimpleNamespace(client=SimpleNamespace(access=access))
+    )
+
+    assert await discord_common.button_allowed(interaction, 'duel accept') is False
+    access.component_allowed.assert_awaited_once_with(interaction, 'duel accept')
+
+    access.component_allowed.return_value = True
+    assert await discord_common.button_allowed(interaction, 'ratedvc') is True
+
+
+async def test_a_bot_without_an_access_service_allows_every_button() -> None:
+    interaction = cast(discord.Interaction, SimpleNamespace(client=SimpleNamespace()))
+
+    assert await discord_common.button_allowed(interaction, 'duel accept') is True
