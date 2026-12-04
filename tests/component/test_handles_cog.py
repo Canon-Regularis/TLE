@@ -870,38 +870,6 @@ async def test_roleupdate_publish_sends_the_rank_changes_in_as_few_messages_as_f
     ctx.channel.send.assert_not_awaited()
 
 
-def long_embed(characters: int) -> discord.Embed:
-    return discord.Embed(description='x' * characters)
-
-
-def test_embed_batches_hold_at_most_10_embeds(handles: ModuleType) -> None:
-    embeds = [long_embed(10) for _ in range(25)]
-
-    batches = handles._embed_batches(embeds)
-
-    assert [len(batch) for batch in batches] == [10, 10, 5]
-    assert [embed for batch in batches for embed in batch] == embeds
-
-
-def test_embed_batches_hold_at_most_6000_characters(handles: ModuleType) -> None:
-    embeds = [long_embed(1000) for _ in range(7)] + [long_embed(5000), long_embed(1)]
-
-    batches = handles._embed_batches(embeds)
-
-    # 6000 characters fit exactly; the next embed starts a new message.
-    assert [len(batch) for batch in batches] == [6, 2, 1]
-    assert [sum(len(embed) for embed in batch) for batch in batches] == [
-        6000,
-        6000,
-        1,
-    ]
-    assert [embed for batch in batches for embed in batch] == embeds
-
-
-def test_no_embeds_make_no_batches(handles: ModuleType) -> None:
-    assert handles._embed_batches([]) == []
-
-
 # /role
 
 

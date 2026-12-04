@@ -4,7 +4,7 @@ import logging
 import math
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 import discord
@@ -111,6 +111,93 @@ class RefusalThrottle:
 # For the refusals of prefix commands, which the channel sees. Slash refusals
 # are private, and each gets its reply.
 refusal_throttle = RefusalThrottle(REFUSAL_THROTTLE_SECONDS)
+
+# Discord's limits: on an embed's description and on a field's value, on an
+# embed's fields, on the characters of a message's embeds in all, and on a
+# message's embeds.
+DESCRIPTION_LIMIT = 4096
+FIELD_LIMIT = 1024
+FIELDS_PER_EMBED = 25
+EMBED_LIMIT = 6000
+EMBEDS_PER_MESSAGE = 10
+
+
+def fit(text: str, limit: int) -> str:
+    """``text``, cut short to ``limit`` characters if it is longer."""
+    return text if len(text) <= limit else f'{text[: limit - 1]}…'
+
+
+def chunks(lines: Iterable[str], limit: int, most: int | None = None) -> list[str]:
+    """``lines`` joined in chunks of at most ``limit`` characters, and of at
+    most ``most`` lines; a line too long alone is cut short.
+    """
+    found: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        fitted = fit(line, limit)
+        full = most is not None and len(current) == most
+        if current and (full or size + 1 + len(fitted) > limit):
+            found.append('\n'.join(current))
+            current, size = [], 0
+        size += len(fitted) + (1 if current else 0)
+        current.append(fitted)
+    if current:
+        found.append('\n'.join(current))
+    return found
+
+
+def embed_pages(
+    first: discord.Embed,
+    fields: Iterable[tuple[str, list[str]]],
+    more: Callable[[], discord.Embed],
+    *,
+    footer_room: int = 300,
+) -> list[discord.Embed]:
+    """``first``, and as many embeds made by ``more`` as ``fields`` need.
+
+    Each field's lines go in one or more fields of at most 1024 characters,
+    named '<name>, continued' after the first. An embed takes fields while it
+    has fewer than 25 and keeps ``footer_room`` of its 6000 characters free.
+    """
+    pages = [first]
+    for name, lines in fields:
+        for index, value in enumerate(chunks(lines, FIELD_LIMIT)):
+            field_name = name if index == 0 else f'{name}, continued'
+            page = pages[-1]
+            room = EMBED_LIMIT - footer_room - len(page)
+            if (
+                len(page.fields) == FIELDS_PER_EMBED
+                or len(field_name) + len(value) > room
+            ):
+                page = more()
+                pages.append(page)
+            page.add_field(name=field_name, value=value, inline=False)
+    return pages
+
+
+def embed_batches(
+    embeds: Sequence[discord.Embed], characters: int = EMBED_LIMIT
+) -> list[list[discord.Embed]]:
+    """``embeds`` in order, in batches that each fit in one message.
+
+    A batch grows only while it holds at most 10 embeds of at most
+    ``characters`` in all; 6000 is Discord's limit on one message.
+    """
+    batches: list[list[discord.Embed]] = []
+    size = 0
+    for embed in embeds:
+        if (
+            batches
+            and len(batches[-1]) < EMBEDS_PER_MESSAGE
+            and size + len(embed) <= characters
+        ):
+            batches[-1].append(embed)
+            size += len(embed)
+        else:
+            batches.append([embed])
+            size = len(embed)
+    return batches
 
 
 def embed_neutral(desc: object, color: int | None = None) -> discord.Embed:
