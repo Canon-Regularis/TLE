@@ -946,10 +946,11 @@ async def _resolve_handles(handles: Iterable[str]) -> dict[str, User]:
         while handle_chunk:
             try:
                 cf_users = await user.info(handles=handle_chunk)
-                # No failure, all handles resolve to users,
-                for handle, cf_user in zip(handle_chunk, cf_users, strict=False):
-                    if cf_user is not None:
-                        resolved_handles[handle] = cf_user
+                # No failure: each handle asked for, in order, resolves to a
+                # user, under its new handle if it was renamed. An answer of
+                # another length can't be matched, so it raises.
+                for handle, cf_user in zip(handle_chunk, cf_users, strict=True):
+                    resolved_handles[handle] = cf_user
                 break
             except HandleNotFoundError as e:
                 # Handle not found, drop it. A typo or a deleted account is no
