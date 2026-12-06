@@ -184,18 +184,32 @@ class FakeCodeforces:
         return found
 
 
+def _role(guild: MagicMock, role_id: int, name: str, position: int = 1) -> discord.Role:
+    return discord.Role(
+        guild=guild,
+        state=MagicMock(),
+        data={'id': role_id, 'name': name, 'position': position, 'permissions': '0'},
+    )
+
+
 class Server:
     """A mocked guild with a role for each Codeforces rank, and its members."""
 
     def __init__(self, guild_id: int) -> None:
         self.guild = MagicMock(spec=discord.Guild, id=guild_id)
         self.guild.name = 'Test Server'
-        self.roles: dict[str, MagicMock] = {}
-        for rank in cf.RATED_RANKS:
-            role = MagicMock(spec=discord.Role)
-            role.name = rank.title
-            self.roles[rank.title] = role
+        # Real roles, below the bot's, which may manage them: the bot checks
+        # each role before it gives it.
+        self.guild.me = MagicMock(spec=discord.Member)
+        self.guild.me.top_role = _role(self.guild, guild_id + 999, 'TLE', 100)
+        self.guild.me.guild_permissions = discord.Permissions(manage_roles=True)
+        self.roles: dict[str, discord.Role] = {}
+        for number, rank in enumerate(cf.RATED_RANKS, start=1):
+            self.roles[rank.title] = _role(self.guild, guild_id + number, rank.title)
         self.guild.roles = list(self.roles.values())
+        self.guild.get_role.side_effect = lambda role_id: next(
+            (role for role in self.guild.roles if role.id == role_id), None
+        )
         self.members: dict[int, MagicMock] = {}
         self.guild.get_member.side_effect = self.members.get
 
@@ -816,7 +830,10 @@ async def test_link_codeforces_refuses_an_account_without_a_rank_role_here(
         await run(bot, 'link codeforces', ctx, 'fakecoder')
 
     # As TLE refuses it, but before the member has edited their profile.
-    assert str(raised.value) == 'Role for rank `Expert` not present in the server.'
+    assert str(raised.value) == (
+        'This server has no role for rank Expert: create one named `Expert`, or '
+        'ask an admin to choose one with `/access role expert`.'
+    )
     ctx.send.assert_not_awaited()
     assert await repo.get_challenge(GUILD, MEMBER, 'codeforces') is None
     # An unrated account needs no rank role.
@@ -1404,10 +1421,11 @@ async def test_a_codeforces_link_is_completed_if_discord_refuses_the_rank_roles(
     embed = followup(interaction)
     assert embed.colour == discord.Colour(ALERT_COLOR)
     assert embed.description == (
-        r'Your Codeforces account Fake\_Coder is linked, but Discord '
-        "didn't let me change your rank roles. Ask an admin to check that I "
-        'have the Manage Roles permission and that my highest role is above '
-        'the rank roles.'
+        r'Your Codeforces account Fake\_Coder is linked, but I '
+        "couldn't give you "
+        "your rank role: Discord didn't let me: I need the Manage Roles "
+        'permission, and my highest role must be above it. Ask an admin to fix '
+        'the role.'
     )
     # The handle is linked all the same, so the link is completed.
     assert await user_db.get_handle(MEMBER, GUILD) == 'Fake_Coder'

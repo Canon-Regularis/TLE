@@ -5,6 +5,7 @@ is mocked, and Codeforces patched.
 """
 
 import asyncio
+import itertools
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,11 +15,11 @@ from discord.ext import commands
 
 from tle.kcpc.bot.codeforces_links import (
     RankRoleRefused,
-    check_rank_role,
     guild_handles,
     handle_holder,
     link,
     linked_handle,
+    rank_role_check,
 )
 from tle.kcpc.core.errors import ExternalServiceError, KcpcDisabledError, KcpcUserError
 from tle.util import codeforces_api as cf
@@ -51,10 +52,29 @@ def codeforces_user(rating: int | None) -> cf.User:
     )
 
 
-def make_role(name: str) -> MagicMock:
-    role = MagicMock(spec=discord.Role, name=name)  # the mock's name, for its repr
-    role.name = name
-    return role
+ROLE_IDS = itertools.count(1_400_000_000_000_000_001)
+
+
+def make_role(
+    guild: MagicMock,
+    name: str,
+    *,
+    position: int = 1,
+    permissions: discord.Permissions | None = None,
+) -> discord.Role:
+    """A real role in ``guild``, so that the bot's checks of it run as in a
+    server.
+    """
+    return discord.Role(
+        guild=guild,
+        state=MagicMock(),
+        data={
+            'id': next(ROLE_IDS),
+            'name': name,
+            'position': position,
+            'permissions': str((permissions or discord.Permissions.none()).value),
+        },
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -73,16 +93,27 @@ def bot(user_db: UserDbConn) -> MagicMock:
 
 
 @pytest.fixture
-def roles() -> dict[str, MagicMock]:
-    """The guild's rank roles, by name."""
-    return {rank.title: make_role(rank.title) for rank in cf.RATED_RANKS}
+def guild() -> MagicMock:
+    """A server where the bot's highest role is above every other, and it may
+    manage roles; rank roles are added by ``roles``.
+    """
+    guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
+    guild.roles = []
+    guild.me = MagicMock(spec=discord.Member)
+    guild.me.top_role = make_role(guild, 'TLE', position=100)
+    guild.me.guild_permissions = discord.Permissions(manage_roles=True)
+    guild.get_role.side_effect = lambda role_id: next(
+        (role for role in guild.roles if role.id == role_id), None
+    )
+    return guild
 
 
 @pytest.fixture
-def guild(roles: dict[str, MagicMock]) -> MagicMock:
-    guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
+def roles(guild: MagicMock) -> dict[str, discord.Role]:
+    """The guild's rank roles, by name."""
+    roles = {rank.title: make_role(guild, rank.title) for rank in cf.RATED_RANKS}
     guild.roles = list(roles.values())
-    return guild
+    return roles
 
 
 @pytest.fixture
@@ -158,30 +189,58 @@ class TestHandleHolder:
         assert await handle_holder(bot, OTHER_GUILD_ID, HANDLE) is None
 
 
-class TestCheckRankRole:
-    def test_passes_if_the_guild_has_the_rank_role(self, guild: MagicMock) -> None:
-        check_rank_role(guild, 1700)
+MISSING_EXPERT = (
+    'This server has no role for rank Expert: create one named `Expert`, or ask '
+    'an admin to choose one with `/access role expert`.'
+)
 
-    def test_an_unrated_account_needs_no_role(self, guild: MagicMock) -> None:
+
+@pytest.mark.usefixtures('roles')
+class TestRankRoleCheck:
+    async def test_passes_if_the_guild_has_the_rank_role(
+        self, bot: MagicMock, guild: MagicMock
+    ) -> None:
+        check = await rank_role_check(bot, guild)
+
+        check(1700)
+
+    async def test_an_unrated_account_needs_no_role(
+        self, bot: MagicMock, guild: MagicMock
+    ) -> None:
         guild.roles = []
+        check = await rank_role_check(bot, guild)
 
-        check_rank_role(guild, None)
+        check(None)
 
-    def test_a_missing_rank_role_is_the_user_error_link_raises(
-        self, guild: MagicMock
+    async def test_a_missing_rank_role_is_the_user_error_link_raises(
+        self, bot: MagicMock, guild: MagicMock
     ) -> None:
         guild.roles = [role for role in guild.roles if role.name != 'Expert']
+        check = await rank_role_check(bot, guild)
 
         with pytest.raises(KcpcUserError) as excinfo:
-            check_rank_role(guild, 1700)
+            check(1700)
 
         assert type(excinfo.value) is KcpcUserError
+        assert str(excinfo.value) == MISSING_EXPERT
+        check(1900)  # Candidate Master's role is still there
+
+    async def test_a_rank_role_the_bot_must_not_give_is_refused(
+        self, bot: MagicMock, guild: MagicMock, roles: dict[str, discord.Role]
+    ) -> None:
+        roles['Expert']._permissions = discord.Permissions(kick_members=True).value
+        check = await rank_role_check(bot, guild)
+
+        with pytest.raises(KcpcUserError) as excinfo:
+            check(1700)
+
         assert str(excinfo.value) == (
-            'Role for rank `Expert` not present in the server.'
+            "I can't give the role for rank `Expert`: it grants Kick Members. Ask "
+            'an admin to fix it, or to choose another with `/access role expert`.'
         )
-        check_rank_role(guild, 1900)  # Candidate Master's role is still there
 
 
+@pytest.mark.usefixtures('roles')
 class TestLink:
     async def test_links_the_canonical_handle_for_tle_with_the_rank_role(
         self,
@@ -230,9 +289,7 @@ class TestLink:
         with pytest.raises(KcpcUserError) as excinfo:
             await link(bot, guild, member, HANDLE)
 
-        assert str(excinfo.value) == (
-            'Role for rank `Expert` not present in the server.'
-        )
+        assert str(excinfo.value) == MISSING_EXPERT
         assert await linked_handle(bot, GUILD_ID, MEMBER_ID) is None
         assert await user_db.fetch_cf_user(HANDLE) is None
         member.add_roles.assert_not_awaited()
@@ -248,32 +305,48 @@ class TestLink:
             MagicMock(status=403, reason='Forbidden'), 'Missing Permissions'
         )
         member.add_roles.side_effect = refusal
-        caplog.set_level(logging.INFO, logger='tle.kcpc.bot.codeforces_links')
+        caplog.set_level(logging.INFO, logger='tle.util.handle_linking')
 
         with pytest.raises(RankRoleRefused) as excinfo:
             await link(bot, guild, member, HANDLE)
 
         # A user error, so KCPC shows the member its message.
         assert isinstance(excinfo.value, KcpcUserError)
-        assert str(excinfo.value) == (
-            r'Your Codeforces account Fake\_Coder is linked, but Discord '
-            "didn't let me change your rank roles. Ask an admin to check that I "
-            'have the Manage Roles permission and that my highest role is above '
-            'the rank roles.'
+        refused = (
+            "Discord didn't let me: I need the Manage Roles permission, and my "
+            'highest role must be above it'
         )
-        assert excinfo.value.__cause__ is refusal
+        assert str(excinfo.value) == (
+            r'Your Codeforces account Fake\_Coder is linked, but I '
+            f"couldn't give you your rank role: {refused}. Ask an admin to fix "
+            'the role.'
+        )
         # Discord refused after the handle was stored, and it stays linked.
         assert await linked_handle(bot, GUILD_ID, MEMBER_ID) == HANDLE
         (record,) = [
             record
             for record in caplog.records
-            if record.name == 'tle.kcpc.bot.codeforces_links'
+            if record.name == 'tle.util.handle_linking'
         ]
         assert record.levelno == logging.INFO
         assert record.getMessage() == (
-            f'Discord refused to change the rank roles of member {MEMBER_ID} '
-            f'in guild {GUILD_ID}: Missing Permissions'
+            f'Member {MEMBER_ID} linked to {HANDLE} in server {GUILD_ID}, without '
+            f'their rank role: {refused}'
         )
+
+    async def test_any_discord_failure_with_the_roles_keeps_the_link(
+        self, bot: MagicMock, guild: MagicMock, member: MagicMock
+    ) -> None:
+        member.remove_roles.side_effect = discord.HTTPException(
+            MagicMock(status=503, reason='Unavailable'), 'down'
+        )
+        member.roles = [guild.roles[0]]  # a Newbie role, to take away
+
+        with pytest.raises(RankRoleRefused) as excinfo:
+            await link(bot, guild, member, HANDLE)
+
+        assert 'Discord failed (503 down)' in str(excinfo.value)
+        assert await linked_handle(bot, GUILD_ID, MEMBER_ID) == HANDLE
 
     async def test_an_unrated_account_links_without_a_rank_role(
         self,

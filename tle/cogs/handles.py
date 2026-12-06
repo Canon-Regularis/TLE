@@ -17,6 +17,7 @@ from discord.ext import commands
 from tle import constants
 from tle.util import (
     ansi,
+    bot_roles,
     codeforces_api as cf,
     codeforces_common as cf_common,
     discord_common,
@@ -52,15 +53,15 @@ _CHOICES = {
     ('role', 'action'): 'Choose `give` to take the role, or `remove` to drop it.',
     ('role', 'which'): 'Choose `duel` or `vc`.',
 }
-# The roles that /role hands out, by the choice that names them: the role's
-# name, and what members get it for. Replies say what it is for, never its
-# name.
-_PING_ROLES = {
-    'duel': ('Duelist', 'duel pings'),
-    'vc': ('Virtual Contestant', 'virtual contest pings'),
-}
+# The roles that /role hands out, by the choice that names them. Replies say
+# what each is for, never its name.
+_PING_ROLES = {'duel': bot_roles.DUEL, 'vc': bot_roles.VC}
 # The trusted role, as replies name it: by what it is, never by its name or id.
 _NO_TRUSTED_ROLE = 'This server has no trusted role, so nobody can be made trusted.'
+_SHARED_TRUSTED_ROLE = (
+    "Several roles here have the trusted role's name, so I give none. Ask the "
+    "bot's owner to set TLE_TRUSTED to the role's ID."
+)
 # Why the trusted role can't be given, when Discord refuses it.
 _TRUSTED_ROLE_REFUSED = (
     "I can't give the trusted role: it must be below my highest role, and I "
@@ -277,7 +278,7 @@ class _Reason:
     """
 
     text: str
-    kind: Literal['handle', 'rank_role', 'refused', 'discord']
+    kind: Literal['handle', 'rank_role', 'shared', 'unsuitable', 'refused', 'discord']
     rank: str | None = None
 
 
@@ -308,6 +309,38 @@ class RankRoleReport:
         )
 
 
+def _rank_role_problem(
+    guild: discord.Guild,
+    roles: dict[str, discord.Role | bot_roles.RoleChoiceError],
+    rank: cf.Rank,
+) -> _Reason | None:
+    """Why no member of ``guild`` can get the role for ``rank`` now, or None."""
+    if rank == cf.UNRATED_RANK:
+        return None
+    title = rank.title
+    role = roles[title]
+    if isinstance(role, bot_roles.RoleChoiceError):
+        if role.kind == 'missing':
+            return _Reason(f'no role for rank {title}', 'rank_role', title)
+        if role.kind == 'taken' and role.other is not None:
+            return _Reason(
+                f'the role named {title} is the role for {role.other.label}',
+                'shared',
+                title,
+            )
+        return _Reason(
+            f'{role.count} roles are named after rank {title}', 'shared', title
+        )
+    problem = discord_common.chosen_role_problem(role, guild.me)
+    if problem is not None:
+        return _Reason(
+            f"the role for rank {title} can't be given: {problem.text}",
+            'unsuitable',
+            title,
+        )
+    return None
+
+
 def _members(count: int) -> str:
     return f'{count} member' if count == 1 else f'{count} members'
 
@@ -320,7 +353,7 @@ def _not_updated_text(report: RankRoleReport) -> str:
     ranks = set()
     for reason, count in report.not_updated.items():
         by_kind[reason.kind] += count
-        if reason.rank is not None:
+        if reason.rank is not None and reason.kind == 'rank_role':
             ranks.add(reason.rank)
     lines = [
         f'Updated the rank role of {report.updated} of {_members(report.total)}'
@@ -332,6 +365,20 @@ def _not_updated_text(report: RankRoleReport) -> str:
             f'- {_members(by_kind["rank_role"])} whose rank has no role here: '
             f'{missing}. Add a role named after each rank, then try again.'
         )
+    for kind, what in (
+        ('shared', 'whose rank role has a name several roles share'),
+        ('unsuitable', "whose rank role I can't give"),
+    ):
+        if by_kind[kind]:
+            named = ', '.join(
+                markdown.code(reason.rank)
+                for reason in report.not_updated
+                if reason.kind == kind and reason.rank is not None
+            )
+            lines.append(
+                f'- {_members(by_kind[kind])} {what}: {named}. See `/access show`, '
+                'and choose a role with `/access role`.'
+            )
     if by_kind['refused']:
         lines.append(
             f'- {_members(by_kind["refused"])} that Discord refused: my highest '
@@ -618,20 +665,22 @@ class Handles(commands.Cog):
     async def update_member_rank_role(
         self,
         member: discord.Member,
-        role_to_assign: discord.Role | None,
+        rank: cf.Rank,
         *,
         reason: str,
+        roles: dict[str, discord.Role | bot_roles.RoleChoiceError] | None = None,
     ) -> None:
-        """Sets the `member` to only have the rank role of `role_to_assign`.
+        """Give `member` the role for `rank` in place of any other rank role.
 
         See `handle_linking.update_member_rank_role`.
         """
         await handle_linking.update_member_rank_role(
             member,
-            role_to_assign,
+            rank,
             reason=reason,
             user_db=self.bot.user_db,
             log=self.logger,
+            roles=roles,
         )
 
     @handle.command(brief='Link a member to a Codeforces handle', aliases=['link'])
@@ -652,16 +701,24 @@ class Handles(commands.Cog):
         async with ctx.typing():
             # CF API returns correct handle ignoring case, update to it
             (user,) = await cf.user.info(handles=[handle])
-            await self._set(ctx, member, user)
-        embed = _make_profile_embed(member, user, mode='set')
-        await ctx.send(embed=embed)
+            result = await self._set(ctx, member, user)
+        embeds = [_make_profile_embed(member, user, mode='set')]
+        if result.role_problem is not None:
+            embeds.append(
+                discord_common.embed_alert(
+                    f"{member.mention} is linked, but I couldn't give them their "
+                    f'rank role: {result.role_problem}. Fix it, then use '
+                    '`/roleupdate now`.'
+                )
+            )
+        await ctx.send(embeds=embeds)
 
     async def _set_from_oauth(
         self, guild: discord.Guild, member: discord.Member, user: cf.User
-    ) -> None:
+    ) -> handle_linking.LinkResult:
         """Link `member` to `user`; see `handle_linking.link_handle`."""
         try:
-            await handle_linking.link_handle(
+            return await handle_linking.link_handle(
                 self.bot.user_db, guild, member, user, log=self.logger
             )
         except handle_linking.HandleTakenError as e:
@@ -671,8 +728,8 @@ class Handles(commands.Cog):
 
     async def _set(
         self, ctx: commands.Context, member: discord.Member, user: cf.User
-    ) -> None:
-        await self._set_from_oauth(ctx.guild, member, user)
+    ) -> handle_linking.LinkResult:
+        return await self._set_from_oauth(ctx.guild, member, user)
 
     @handle.command(brief='Sign in to Codeforces to link your account')
     async def identify(self, ctx: commands.Context) -> None:
@@ -808,7 +865,7 @@ class Handles(commands.Cog):
         # A member who left the server (TLE keeps their handle) has no roles here.
         if member is not None:
             await self.update_member_rank_role(
-                member, role_to_assign=None, reason='Handle unlinked'
+                member, cf.UNRATED_RANK, reason='Handle unlinked'
             )
         embed = discord_common.embed_success(f'Unlinked {markdown.code(handle)}.')
         await ctx.send(embed=embed)
@@ -910,8 +967,13 @@ class Handles(commands.Cog):
             if not cf_user:
                 failed.append(handle)
             else:
-                await self._set(ctx, member, cf_user)
-                fixed.append((handle, cf_user.handle))
+                result = await self._set(ctx, member, cf_user)
+                note = (
+                    ''
+                    if result.role_problem is None
+                    else f' (rank role not given: {result.role_problem})'
+                )
+                fixed.append((handle, cf_user.handle + note))
 
         # Return summary embed
         lines = []
@@ -1067,25 +1129,33 @@ class Handles(commands.Cog):
                 f'{guild.name} ({guild.id}) not updated: {reason.text}'
             )
 
+        # One choice of the rank roles for the whole server.
+        roles = await bot_roles.rank_roles(guild, self.bot.user_db, adopt=True)
         for handle, member in member_by_handle.items():
             user = users.get(handle)
             if user is None:
                 not_updated(member, handle, _Reason('handle not found', 'handle'))
                 continue
-            try:
-                role = handle_linking.role_for_rank(guild, user.rank)
-            except handle_linking.HandleLinkError:
-                rank = user.rank.title
-                not_updated(
-                    member,
-                    handle,
-                    _Reason(f'no role for rank {rank}', 'rank_role', rank),
-                )
+            problem = _rank_role_problem(guild, roles, user.rank)
+            if problem is not None:
+                not_updated(member, handle, problem)
                 continue
             try:
                 await self.update_member_rank_role(
-                    member, role, reason='Codeforces rank update'
+                    member, user.rank, reason='Codeforces rank update', roles=roles
                 )
+            except discord_common.RoleRefused as e:
+                # Discord's own words, when it refused.
+                cause = e.__cause__
+                detail = (
+                    cause.text
+                    if isinstance(cause, discord.HTTPException)
+                    else e.problem.text
+                )
+                not_updated(
+                    member, handle, _Reason(f'refused by Discord ({detail})', 'refused')
+                )
+                continue
             except discord.Forbidden as e:
                 not_updated(
                     member, handle, _Reason(f'refused by Discord ({e.text})', 'refused')
@@ -1131,12 +1201,11 @@ class Handles(commands.Cog):
             )
 
         member_change_pairs.sort(key=lambda pair: pair[1].newRating, reverse=True)
-        rank_to_role = {role.name: role for role in guild.roles}
+        # The roles that rank updates give: the same choice everywhere.
+        roles = await bot_roles.rank_roles(guild, self.bot.user_db, adopt=False)
 
         def rating_to_displayable_rank(rating: int) -> str:
-            rank = cf.rating2rank(rating).title
-            role = rank_to_role.get(rank)
-            return role.mention if role else rank
+            return bot_roles.rank_mention(roles, cf.rating2rank(rating).title)
 
         rank_changes_str = []
         for member, change in member_change_pairs:
@@ -1373,25 +1442,34 @@ class Handles(commands.Cog):
             raise HandleCogError(_CHOICES['role', 'action'])
         if which not in _PING_ROLES:
             raise HandleCogError(_CHOICES['role', 'which'])
-        role_name, pings = _PING_ROLES[which]
-        role = discord.utils.get(ctx.guild.roles, name=role_name)
-        if role is None:
-            raise HandleCogError(f'This server has no role for {pings}.')
+        spec = _PING_ROLES[which]
+        pings = spec.label
+        try:
+            role = await bot_roles.choose_role(ctx.guild, spec, self.bot.user_db)
+        except bot_roles.RoleChoiceError as e:
+            if e.kind == 'missing':
+                raise HandleCogError(f'This server has no role for {pings}.')
+            raise HandleCogError(str(e))
         has_it = role in ctx.author.roles
         if action == 'give':
             if has_it:
                 text = f'You already have the role for {pings}.'
                 await ctx.send(embed=discord_common.embed_neutral(text))
                 return
-            # The role is whichever has that name, so it may be one that must
-            # not be handed out to whoever asks, such as a staff role.
-            problem = discord_common.self_assignable_problem(role, ctx.guild.me)
-            if problem is not None:
-                raise HandleCogError(
-                    f"I can't give you the role for {pings}: {problem}. Ask an "
-                    'admin to fix the role.'
+            # The role may be one that must not be handed out to whoever asks,
+            # such as a staff role: give_role checks it.
+            try:
+                await discord_common.give_role(
+                    ctx.author,
+                    role,
+                    reason=f'Member asked for {pings}',
+                    self_service=True,
                 )
-            await ctx.author.add_roles(role, reason=f'Member asked for {pings}')
+            except discord_common.RoleRefused as e:
+                raise HandleCogError(
+                    f"I can't give you the role for {pings}: {e.problem.text}. Ask "
+                    'an admin to fix the role.'
+                )
             text = f'You now have the role for {pings}.'
         else:
             if not has_it:
@@ -1427,7 +1505,6 @@ class Handles(commands.Cog):
             ;handle refer @alice
         """
         guild = ctx.guild
-        trusted_role_name = constants.TLE_TRUSTED
         purgatory_role_name = constants.TLE_PURGATORY
 
         if target_user == ctx.author:
@@ -1442,7 +1519,7 @@ class Handles(commands.Cog):
                 f"Role '{purgatory_role_name}'"
                 f' not found in guild {guild.name} ({guild.id}).'
             )
-        elif purgatory_role in target_user.roles:
+        elif discord_common.has_role(target_user, purgatory_role_name):
             await ctx.send(
                 embed=discord_common.embed_alert(
                     f"{target_user.mention} is in purgatory, so they can't be made "
@@ -1451,10 +1528,7 @@ class Handles(commands.Cog):
             )
             return
 
-        # Find the Trusted role
-        trusted_role = discord_common.get_role(guild, trusted_role_name)
-        if trusted_role is None:
-            raise HandleCogError(_NO_TRUSTED_ROLE)
+        trusted_role = self._trusted_role(guild)
 
         # Check if target user already has the role
         if trusted_role in target_user.roles:
@@ -1467,11 +1541,13 @@ class Handles(commands.Cog):
 
         # Grant the Trusted role
         try:
-            await target_user.add_roles(
-                trusted_role, reason=f'Referred by {ctx.author.name} ({ctx.author.id})'
+            await discord_common.give_role(
+                target_user,
+                trusted_role,
+                reason=f'Referred by {ctx.author.name} ({ctx.author.id})',
             )
-        except discord.Forbidden:
-            raise HandleCogError(_TRUSTED_ROLE_REFUSED)
+        except discord_common.RoleRefused as e:
+            raise HandleCogError(_trusted_refused(e.problem))
         except discord.HTTPException as e:
             self.logger.warning(
                 f'Could not make {target_user.id} trusted in guild {guild.id}: {e}'
@@ -1495,9 +1571,7 @@ class Handles(commands.Cog):
         trusted_role_name = constants.TLE_TRUSTED
         purgatory_role_name = constants.TLE_PURGATORY
 
-        trusted_role = discord_common.get_role(guild, trusted_role_name)
-        if trusted_role is None:
-            raise HandleCogError(_NO_TRUSTED_ROLE)
+        trusted_role = self._trusted_role(guild)
 
         purgatory_role = discord_common.get_role(guild, purgatory_role_name)
         # If Purgatory role doesn't exist, we assume no one has it.
@@ -1534,7 +1608,9 @@ class Handles(commands.Cog):
                     content=f'Checked {i} of {len(members_to_process)} members…'
                 )
 
-            if purgatory_role is not None and purgatory_role in member.roles:
+            if purgatory_role is not None and discord_common.has_role(
+                member, purgatory_role_name
+            ):
                 # User has purgatory role so is not eligible, skip
                 skipped_purgatory += 1
                 continue
@@ -1560,21 +1636,22 @@ class Handles(commands.Cog):
 
             # Eligible for Trusted role, try to grant it
             try:
-                await member.add_roles(
+                await discord_common.give_role(
+                    member,
                     trusted_role,
                     reason='Grandfather clause: Joined before 2025-04-21 and not in Purgatory',  # noqa: E501
                 )
                 added_count += 1
                 # Short delay to avoid hitting rate limits on large servers
                 await asyncio.sleep(0.1)
-            except discord.Forbidden:
+            except discord_common.RoleRefused as e:
                 await ctx.send(
                     embed=discord_common.embed_alert(
-                        f'{_TRUSTED_ROLE_REFUSED} I stopped there. Made trusted so '
-                        f'far: {added_count}.'
+                        f'{_trusted_refused(e.problem)} I stopped there. Made '
+                        f'trusted so far: {added_count}.'
                     )
                 )
-                return  # Stop processing if permissions are missing
+                return  # Stop processing if the role can't be given
             except discord.HTTPException as e:
                 self.logger.warning(
                     f'Failed to assign {trusted_role_name} role to'
@@ -1593,6 +1670,27 @@ class Handles(commands.Cog):
             summary_message += f'- In purgatory: {skipped_purgatory}\n'
 
         await status_message.edit(content=summary_message)
+
+    @staticmethod
+    def _trusted_role(guild: discord.Guild) -> discord.Role:
+        """The trusted role, which TLE_TRUSTED names; if there is none, or
+        several share its name, HandleCogError says so.
+        """
+        role = discord_common.only_role(guild, constants.TLE_TRUSTED)
+        if role is not None:
+            return role
+        if discord_common.shares_its_name(guild, constants.TLE_TRUSTED):
+            raise HandleCogError(_SHARED_TRUSTED_ROLE)
+        raise HandleCogError(_NO_TRUSTED_ROLE)
+
+
+def _trusted_refused(problem: discord_common.RoleProblem) -> str:
+    """Why the trusted role can't be given, with what to do about it."""
+    if problem.kind == 'discord':
+        return _TRUSTED_ROLE_REFUSED
+    return (
+        f"I can't give the trusted role: {problem.text}. Ask an admin to fix the role."
+    )
 
 
 async def setup(bot: commands.Bot) -> None:

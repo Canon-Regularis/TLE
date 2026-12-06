@@ -3455,3 +3455,28 @@ async def test_the_standings_of_a_contest_everyone_left_are_removed(
     assert vc_channel.fake.removed == [standings.id]
     await tick(cog)
     assert vc_channel.fake.messages == [standings]
+
+
+async def test_the_results_mention_the_rank_role_the_server_chose(
+    cog: Contests, bot: MagicMock, user_db: UserDbConn, guild: MagicMock
+) -> None:
+    # Two roles named Expert: the results mention the one rank updates give.
+    first = make_role(guild, 1_300_000_000_000_000_101, 'Expert')
+    chosen = make_role(guild, 1_300_000_000_000_000_102, 'Expert')
+    guild.roles = [first, chosen]
+    guild.get_role.side_effect = {role.id: role for role in guild.roles}.get
+    await user_db.set_bot_role(GUILD_ID, 'rank:expert', chosen.id)
+    guild.get_member.side_effect = {MEMBER_ID: vc_member(MEMBER_ID)}.get
+    bot.cf_cache.contest_cache.get_contest.return_value = make_contest('FINISHED')
+    vc = SimpleNamespace(id=1, contest_id=CONTEST_ID)
+    rows = [
+        SimpleNamespace(
+            user_id=str(MEMBER_ID), handle='alice', old_rating=None, new_rating=1700
+        )
+    ]
+
+    [[embed]] = await cog._make_vc_results_parts(vc, guild, rows)
+
+    rank_changes = str(embed.fields[0].value)
+    assert chosen.mention in rank_changes
+    assert first.mention not in rank_changes

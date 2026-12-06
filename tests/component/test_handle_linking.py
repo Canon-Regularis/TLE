@@ -8,6 +8,7 @@ patched, so no test reaches it.
 import asyncio
 import datetime as dt
 import html
+import itertools
 import logging
 import sqlite3
 from types import ModuleType
@@ -72,10 +73,35 @@ def rating_change(new_rating: int, when: dt.datetime) -> cf.RatingChange:
     )
 
 
-def make_role(name: str) -> MagicMock:
-    role = MagicMock(spec=discord.Role, name=name)  # the mock's name, for its repr
-    role.name = name
-    return role
+ROLE_IDS = itertools.count(1_300_000_000_000_000_100)
+# The rank Expert's role has no name but this, when a test says so.
+MISSING_EXPERT = (
+    'This server has no role for rank Expert: create one named `Expert`, or ask '
+    'an admin to choose one with `/access role expert`.'
+)
+
+
+def make_role(
+    guild: MagicMock,
+    name: str,
+    *,
+    role_id: int | None = None,
+    position: int = 1,
+    permissions: discord.Permissions | None = None,
+) -> discord.Role:
+    """A real role in ``guild``, so that the bot's checks of it run as in a
+    server.
+    """
+    return discord.Role(
+        guild=guild,
+        state=MagicMock(),
+        data={
+            'id': next(ROLE_IDS) if role_id is None else role_id,
+            'name': name,
+            'position': position,
+            'permissions': str((permissions or discord.Permissions.none()).value),
+        },
+    )
 
 
 def make_member(
@@ -143,19 +169,28 @@ def rating_history(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 
 
 @pytest.fixture
-def roles() -> dict[str, MagicMock]:
-    """The guild's roles by name: one per rank, TLE's own, and an unrelated one."""
+def guild() -> MagicMock:
+    """A server whose roles are one per rank, TLE's own, and an unrelated one,
+    all below the bot's highest role; the bot may manage roles.
+    """
+    guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
+    guild.name = 'Test Server'
+    guild.me = MagicMock(spec=discord.Member)
+    guild.me.top_role = make_role(guild, 'TLE', position=100)
+    guild.me.guild_permissions = discord.Permissions(manage_roles=True)
     names = [rank.title for rank in cf.RATED_RANKS]
     names += ['Trusted', 'Purgatory', 'Workshops']
-    return {name: make_role(name) for name in names}
+    guild.roles = [make_role(guild, name) for name in names]
+    guild.get_role.side_effect = lambda role_id: next(
+        (role for role in guild.roles if role.id == role_id), None
+    )
+    return guild
 
 
 @pytest.fixture
-def guild(roles: dict[str, MagicMock]) -> MagicMock:
-    guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
-    guild.name = 'Test Server'
-    guild.roles = list(roles.values())
-    return guild
+def roles(guild: MagicMock) -> dict[str, discord.Role]:
+    """The guild's roles by name."""
+    return {role.name: role for role in guild.roles}
 
 
 @pytest.fixture
@@ -168,28 +203,57 @@ def log() -> logging.Logger:
     return logging.getLogger(LOGGER_NAME)
 
 
-class TestRankRoleFor:
-    def test_an_unrated_user_has_no_role(self, guild: MagicMock) -> None:
+class TestRankRole:
+    async def test_an_unrated_user_has_no_role(
+        self, guild: MagicMock, user_db: UserDbConn
+    ) -> None:
         guild.roles = []
-        assert handle_linking.rank_role_for(guild, codeforces_user(None)) is None
+        assert await handle_linking.rank_role(guild, cf.UNRATED_RANK, user_db) is None
 
     @pytest.mark.parametrize(
         ('rating', 'title'),
         [(1199, 'Newbie'), (1700, 'Expert'), (3000, 'Legendary Grandmaster')],
     )
-    def test_a_rated_user_has_the_role_named_after_the_rank(
-        self, guild: MagicMock, roles: dict[str, MagicMock], rating: int, title: str
+    async def test_a_rated_user_has_the_role_named_after_the_rank(
+        self,
+        guild: MagicMock,
+        roles: dict[str, discord.Role],
+        user_db: UserDbConn,
+        rating: int,
+        title: str,
     ) -> None:
-        role = handle_linking.rank_role_for(guild, codeforces_user(rating))
-        assert role is roles[title]
+        rank = cf.rating2rank(rating)
+        assert await handle_linking.rank_role(guild, rank, user_db) is roles[title]
 
-    def test_a_missing_role_is_an_error(self, guild: MagicMock) -> None:
+    async def test_a_missing_role_is_an_error(
+        self, guild: MagicMock, user_db: UserDbConn
+    ) -> None:
         remove_guild_role(guild, 'Expert')
         with pytest.raises(HandleLinkError) as excinfo:
-            handle_linking.rank_role_for(guild, codeforces_user(EXPERT))
+            await handle_linking.rank_role(guild, cf.rating2rank(EXPERT), user_db)
         # A sentence, as OAuth's reply quotes it within one of its own.
+        assert str(excinfo.value) == MISSING_EXPERT
+
+    async def test_a_name_two_roles_share_is_an_error(
+        self, guild: MagicMock, user_db: UserDbConn
+    ) -> None:
+        guild.roles = [*guild.roles, make_role(guild, 'Expert', position=2)]
+        with pytest.raises(HandleLinkError) as excinfo:
+            await handle_linking.rank_role(guild, cf.rating2rank(EXPERT), user_db)
         assert str(excinfo.value) == (
-            'Role for rank `Expert` not present in the server.'
+            '2 roles here are named `Expert`, so I give none for rank Expert. Ask '
+            'an admin to choose one with `/access role expert`.'
+        )
+
+    async def test_a_role_the_bot_must_not_give_is_an_error(
+        self, guild: MagicMock, roles: dict[str, discord.Role], user_db: UserDbConn
+    ) -> None:
+        roles['Expert']._permissions = discord.Permissions(ban_members=True).value
+        with pytest.raises(HandleLinkError) as excinfo:
+            await handle_linking.rank_role(guild, cf.rating2rank(EXPERT), user_db)
+        assert str(excinfo.value) == (
+            "I can't give the role for rank `Expert`: it grants Ban Members. Ask an "
+            'admin to fix it, or to choose another with `/access role expert`.'
         )
 
 
@@ -223,7 +287,7 @@ class TestLinkHandle:
         member = make_member(guild, roles['Pupil'])
         remove_guild_role(guild, 'Expert')
 
-        with pytest.raises(HandleLinkError, match='Role for rank `Expert`'):
+        with pytest.raises(HandleLinkError, match='no role for rank Expert'):
             await handle_linking.link_handle(
                 user_db, guild, member, codeforces_user(EXPERT)
             )
@@ -264,7 +328,7 @@ class TestLinkHandle:
 
         # One is linked; the other is told why not, and keeps their roles.
         linked, refused = results
-        assert linked is None
+        assert linked == handle_linking.LinkResult()
         assert isinstance(refused, HandleTakenError)
         assert str(refused) == (
             f'The handle `{HANDLE}` is already associated with another user.'
@@ -325,7 +389,7 @@ class TestUpdateMemberRankRole:
         )
 
         await handle_linking.update_member_rank_role(
-            member, roles['Expert'], reason='Rank update', user_db=user_db
+            member, cf.rating2rank(EXPERT), reason='Rank update', user_db=user_db
         )
 
         # Below Candidate Master, Purgatory stays.
@@ -346,7 +410,7 @@ class TestUpdateMemberRankRole:
         member = make_member(guild, roles['Expert'], roles['Purgatory'])
 
         await handle_linking.update_member_rank_role(
-            member, roles['Candidate Master'], reason='Rank update', user_db=user_db
+            member, cf.rating2rank(1900), reason='Rank update', user_db=user_db
         )
 
         assert member.roles == [roles['Candidate Master']]
@@ -362,7 +426,7 @@ class TestUpdateMemberRankRole:
         member = make_member(guild, roles['Master'], roles['Purgatory'])
 
         await handle_linking.update_member_rank_role(
-            member, None, reason='Handle unlinked', user_db=user_db
+            member, cf.UNRATED_RANK, reason='Handle unlinked', user_db=user_db
         )
 
         assert member.roles == [roles['Purgatory']]
@@ -375,7 +439,7 @@ class TestUpdateMemberRankRole:
         member = make_member(guild, roles['Expert'])
 
         await handle_linking.update_member_rank_role(
-            member, roles['Expert'], reason='Rank update', user_db=user_db
+            member, cf.rating2rank(EXPERT), reason='Rank update', user_db=user_db
         )
 
         member.add_roles.assert_not_awaited()
@@ -437,9 +501,8 @@ class TestMaybeAddTrustedRole:
         rating_history: AsyncMock,
     ) -> None:
         # TLE_TRUSTED holds the role's id, and the role has another name.
-        veterans = make_role('Veterans')
+        veterans = make_role(guild, 'Veterans', role_id=TRUSTED_ROLE_ID)
         guild.roles = [*guild.roles, veterans]
-        guild.get_role.side_effect = {TRUSTED_ROLE_ID: veterans}.get
         monkeypatch.setattr(constants, 'TLE_TRUSTED', TRUSTED_ROLE_ID)
         rating_history.return_value = [
             rating_change(1900, TRUSTED_CUTOFF - dt.timedelta(days=1))
@@ -585,8 +648,9 @@ class TestMaybeAddTrustedRole:
         [
             (
                 discord.Forbidden(MagicMock(status=403, reason='Forbidden'), 'no'),
-                'WARN: Missing permissions to add Trusted role to Test Member'
-                ' in Test Server',
+                "WARN: Can't add Trusted role to Test Member in Test Server:"
+                " Discord didn't let me: I need the Manage Roles permission, and"
+                ' my highest role must be above it',
             ),
             (
                 discord.HTTPException(MagicMock(status=500, reason='Error'), 'oops'),
@@ -657,16 +721,17 @@ class TestHandlesCog:
         update = AsyncMock()
         monkeypatch.setattr(handle_linking, 'update_member_rank_role', update)
 
-        await cog.update_member_rank_role(
-            member, roles['Expert'], reason='Codeforces rank update'
-        )
+        rank = cf.rating2rank(EXPERT)
+
+        await cog.update_member_rank_role(member, rank, reason='Codeforces rank update')
 
         update.assert_awaited_once_with(
             member,
-            roles['Expert'],
+            rank,
             reason='Codeforces rank update',
             user_db=cog.bot.user_db,
             log=cog.logger,
+            roles=None,
         )
 
     async def test_the_trusted_check_delegates_with_the_cogs_logger(
@@ -773,7 +838,7 @@ class TestHandlesCog:
         user_info.assert_awaited_once_with(handles=['fake_coder'])
         assert await handle_of(user_db) == HANDLE
         assert member.roles == [roles['Expert']]
-        embed = ctx.send.await_args.kwargs['embed']
+        [embed] = ctx.send.await_args.kwargs['embeds']
         assert embed.description == (
             f'Handle for {member.mention} successfully set to'
             f' **[{SHOWN_HANDLE}](https://codeforces.com/profile/{HANDLE})**'
@@ -793,9 +858,7 @@ class TestHandlesCog:
         with pytest.raises(handles.HandleCogError) as excinfo:
             await cog.set.callback(cog, ctx, member, 'fake_coder')
 
-        assert str(excinfo.value) == (
-            'Role for rank `Expert` not present in the server.'
-        )
+        assert str(excinfo.value) == MISSING_EXPERT
         assert await handle_of(user_db) is None
         assert await user_db.fetch_cf_user(HANDLE) is None
         ctx.send.assert_not_awaited()
@@ -983,7 +1046,7 @@ class TestOAuthCallback:
     @pytest.mark.parametrize(
         ('cause', 'reason'),
         [
-            ('no rank role', 'Role for rank `Expert` not present in the server.'),
+            ('no rank role', MISSING_EXPERT),
             (
                 'handle taken',
                 f'The handle `{HANDLE}` is already associated with another user.',
@@ -1271,3 +1334,230 @@ class TestOAuthCallback:
         assert 'Authorization denied: &lt;script&gt;alert(1)&lt;/script&gt;' in (
             response.text
         )
+
+
+class TestOneChoiceOfEachRole:
+    """With two roles of one name, an admin's choice is the role everywhere."""
+
+    @pytest.fixture
+    async def chosen(
+        self, guild: MagicMock, roles: dict[str, discord.Role], user_db: UserDbConn
+    ) -> discord.Role:
+        second = make_role(guild, 'Expert', position=2)
+        guild.roles = [*guild.roles, second]
+        await user_db.set_bot_role(GUILD_ID, 'rank:expert', second.id)
+        return second
+
+    async def test_linking_gives_the_chosen_role(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        member: MagicMock,
+        chosen: discord.Role,
+    ) -> None:
+        result = await handle_linking.link_handle(
+            user_db, guild, member, codeforces_user(EXPERT)
+        )
+
+        assert result == handle_linking.LinkResult()
+        assert member.roles == [chosen]
+
+    async def test_a_rank_update_gives_the_chosen_role_and_takes_the_other(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        roles: dict[str, discord.Role],
+        chosen: discord.Role,
+    ) -> None:
+        # The other Expert, from before a role was chosen.
+        member = make_member(guild, roles['Expert'])
+
+        await handle_linking.update_member_rank_role(
+            member, cf.rating2rank(EXPERT), reason='Rank update', user_db=user_db
+        )
+
+        assert member.roles == [chosen]
+
+    async def test_rank_changes_mention_the_chosen_role(
+        self, cog: Any, guild: MagicMock, chosen: discord.Role, user_db: UserDbConn
+    ) -> None:
+        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        guild.get_member.side_effect = {MEMBER_ID: make_member(guild)}.get
+        cog.bot.cf_cache = MagicMock()
+        contest = cf.Contest(2000, 'Round 2000', 0, 7200, 'CF', 'FINISHED', None)
+        # From Specialist up to Expert.
+        change = rating_change(EXPERT, TRUSTED_CUTOFF)._replace(oldRating=1550)
+
+        embeds = await cog._make_rankup_embeds(guild, contest, {HANDLE: change})
+
+        assert chosen.mention in str(embeds[1].description)
+
+
+class TestRankRoleRemoval:
+    async def test_a_staff_role_named_after_a_rank_is_never_taken_away(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        roles: dict[str, discord.Role],
+    ) -> None:
+        # The moderators' role is named Expert, and another is the rank's.
+        monkeypatch.setattr(constants, 'TLE_MODERATOR', 'Expert')
+        moderators = roles['Expert']
+        experts = make_role(guild, 'Experts')
+        guild.roles = [*guild.roles, experts]
+        await user_db.set_bot_role(GUILD_ID, 'rank:expert', experts.id)
+        member = make_member(guild, moderators, roles['Pupil'])
+
+        await handle_linking.update_member_rank_role(
+            member, cf.rating2rank(1800), reason='Rank update', user_db=user_db
+        )
+
+        assert member.roles == [moderators, experts]
+
+    async def test_purgatory_follows_the_rank_not_the_role_s_name(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        roles: dict[str, discord.Role],
+    ) -> None:
+        # Candidate Master's role is chosen, and named after a lower rank.
+        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        renamed = make_role(guild, 'Expert')
+        guild.roles = [*guild.roles, renamed]
+        await user_db.set_bot_role(GUILD_ID, 'rank:candidate-master', renamed.id)
+        member = make_member(guild, roles['Purgatory'])
+
+        await handle_linking.update_member_rank_role(
+            member, cf.rating2rank(1900), reason='Rank update', user_db=user_db
+        )
+
+        assert member.roles == [renamed]
+
+
+class TestLinkedWithoutARole:
+    """A link that was saved says so, with the role's problem named."""
+
+    @pytest.mark.parametrize(
+        ('error', 'problem'),
+        [
+            (
+                discord.Forbidden(MagicMock(status=403, reason='Forbidden'), 'no'),
+                "Discord didn't let me: I need the Manage Roles permission, and my "
+                'highest role must be above it',
+            ),
+            (
+                discord.HTTPException(MagicMock(status=503, reason='Down'), 'down'),
+                'Discord failed (503 down)',
+            ),
+        ],
+        ids=['refused', 'failed'],
+    )
+    async def test_link_handle_keeps_the_link_and_names_the_problem(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        member: MagicMock,
+        error: discord.HTTPException,
+        problem: str,
+    ) -> None:
+        member.add_roles.side_effect = error
+
+        result = await handle_linking.link_handle(
+            user_db, guild, member, codeforces_user()
+        )
+
+        assert result == handle_linking.LinkResult(problem)
+        assert await handle_of(user_db) == HANDLE
+
+    async def test_handle_set_says_the_handle_is_linked_and_why_no_role(
+        self, cog: Any, ctx: MagicMock, member: MagicMock, user_db: UserDbConn
+    ) -> None:
+        member.add_roles.side_effect = discord.Forbidden(
+            MagicMock(status=403, reason='Forbidden'), 'no'
+        )
+
+        await cog.set.callback(cog, ctx, member, 'fake_coder')
+
+        profile, alert = ctx.send.await_args.kwargs['embeds']
+        assert 'successfully set' in str(profile.description)
+        assert alert.description == (
+            f"{member.mention} is linked, but I couldn't give them their rank role: "
+            "Discord didn't let me: I need the Manage Roles permission, and my "
+            'highest role must be above it. Fix it, then use `/roleupdate now`.'
+        )
+        assert await handle_of(user_db) == HANDLE
+
+    @pytest.mark.usefixtures('token_exchange')
+    async def test_oauth_says_the_account_is_linked_and_why_no_role(
+        self, bot: MagicMock, member: MagicMock, user_db: UserDbConn
+    ) -> None:
+        member.add_roles.side_effect = discord.Forbidden(
+            MagicMock(status=403, reason='Forbidden'), 'no'
+        )
+
+        response = await oauth_callback(bot)
+
+        problem = (
+            "Discord didn't let me: I need the Manage Roles permission, and my "
+            'highest role must be above it'
+        )
+        note = oauth.LINKED_ROLE_PROBLEM_TEXT.format(problem=problem)
+        told = [
+            call.kwargs['embed'].description for call in member.send.await_args_list
+        ]
+        assert told == [LINKED, note]
+        assert html.escape(note) in str(response.text)
+        assert 'try' not in str(response.text).lower()
+        assert await handle_of(user_db) == HANDLE
+
+
+class TestRoleRemovalIsChecked:
+    async def test_a_chosen_role_that_became_a_staff_role_is_never_taken_away(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        roles: dict[str, discord.Role],
+    ) -> None:
+        # Expert's role was chosen, then made the moderators' role.
+        await user_db.set_bot_role(GUILD_ID, 'rank:expert', roles['Expert'].id)
+        monkeypatch.setattr(constants, 'TLE_MODERATOR', roles['Expert'].id)
+        member = make_member(guild, roles['Expert'])
+
+        await handle_linking.update_member_rank_role(
+            member, cf.UNRATED_RANK, reason='Handle unlinked', user_db=user_db
+        )
+
+        assert member.roles == [roles['Expert']]
+        member.remove_roles.assert_not_awaited()
+
+    async def test_a_rank_role_with_a_moderation_permission_is_never_taken_away(
+        self, user_db: UserDbConn, guild: MagicMock, roles: dict[str, discord.Role]
+    ) -> None:
+        roles['Master']._permissions = discord.Permissions(manage_messages=True).value
+        member = make_member(guild, roles['Master'], roles['Pupil'])
+
+        await handle_linking.update_member_rank_role(
+            member, cf.UNRATED_RANK, reason='Handle unlinked', user_db=user_db
+        )
+
+        assert member.roles == [roles['Master']]
+
+    async def test_discord_refusing_to_take_a_role_is_named_as_a_refusal(
+        self, user_db: UserDbConn, guild: MagicMock, roles: dict[str, discord.Role]
+    ) -> None:
+        member = make_member(guild, roles['Pupil'])
+        member.remove_roles.side_effect = discord.Forbidden(
+            MagicMock(status=403, reason='Forbidden'), 'no'
+        )
+
+        result = await handle_linking.link_handle(
+            user_db, guild, member, codeforces_user()
+        )
+
+        assert result == handle_linking.LinkResult(
+            "Discord didn't let me: I need the Manage Roles permission, and my "
+            'highest role must be above it'
+        )
+        assert await handle_of(user_db) == HANDLE

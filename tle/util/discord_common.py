@@ -1,11 +1,12 @@
 import asyncio
+import dataclasses
 import functools
 import logging
 import math
 import random
 import time
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord.ext import commands
@@ -276,6 +277,164 @@ def _tle_roles() -> list[str | int]:
     return [role for role in roles if role is not None]
 
 
+def only_role(guild: discord.Guild, role_identifier: str | int) -> discord.Role | None:
+    """The role that ``role_identifier`` names, to give: by ID, or by name if
+    exactly one role has it; never @everyone. None if there is none, or the
+    name is shared, as the bot can't tell which is meant.
+    """
+    if isinstance(role_identifier, int):
+        role = guild.get_role(role_identifier)
+    else:
+        named = [role for role in guild.roles if role.name == role_identifier]
+        role = named[0] if len(named) == 1 else None
+    if role is None or role.id == guild.id:
+        return None
+    return role
+
+
+def shares_its_name(guild: discord.Guild, role_identifier: str | int) -> bool:
+    """Whether ``role_identifier`` is a name that several roles have."""
+    return (
+        isinstance(role_identifier, str)
+        and sum(role.name == role_identifier for role in guild.roles) > 1
+    )
+
+
+# The permissions that moderate the server or act for it: a role the bot gives
+# must grant none of them.
+MODERATION = discord.Permissions(
+    administrator=True,
+    manage_guild=True,
+    manage_roles=True,
+    manage_channels=True,
+    manage_messages=True,
+    manage_webhooks=True,
+    manage_nicknames=True,
+    manage_events=True,
+    manage_threads=True,
+    kick_members=True,
+    ban_members=True,
+    moderate_members=True,
+    mention_everyone=True,
+    view_audit_log=True,
+    mute_members=True,
+    deafen_members=True,
+    move_members=True,
+    manage_expressions=True,
+)
+
+
+def permission_names(names: Iterable[str]) -> str:
+    """Permissions as Discord names them: ``['embed_links']`` as 'Embed Links'."""
+    return ', '.join(name.replace('_', ' ').title() for name in names)
+
+
+@dataclasses.dataclass(frozen=True)
+class RoleProblem:
+    """Why the bot won't or can't give a role: ``text``, a short clause such
+    as 'it is managed by Discord or an integration', and its ``kind``, for the
+    fix to suggest.
+    """
+
+    kind: Literal['everyone', 'managed', 'above', 'staff', 'permissions', 'discord']
+    text: str
+
+
+# Why a role wasn't given or taken away, when Discord refused.
+REFUSED_BY_DISCORD = (
+    "Discord didn't let me: I need the Manage Roles permission, and my highest "
+    'role must be above it'
+)
+
+
+class RoleRefused(Exception):
+    """The bot didn't give ``role``, for ``problem``."""
+
+    def __init__(self, role: discord.Role, problem: RoleProblem) -> None:
+        super().__init__(problem.text)
+        self.role = role
+        self.problem = problem
+
+
+def _staff_roles() -> list[str | int]:
+    """TLE's roles that decide what members may do, but the trusted role,
+    which the bot gives.
+    """
+    roles: list[str | int | None] = [
+        constants.TLE_ADMIN,
+        constants.TLE_MODERATOR,
+        constants.TLE_PURGATORY,
+        constants.TLE_DEVELOPER,
+    ]
+    return [role for role in roles if role is not None]
+
+
+def grantable_problem(role: discord.Role, me: discord.Member) -> RoleProblem | None:
+    """Why the bot must not give ``role``, or None if it may.
+
+    ``me`` is the bot in the role's server. Refused are @everyone, roles
+    managed by Discord or an integration, roles at or above the bot's highest
+    role, TLE's admin, moderator, purgatory and developer roles, and roles
+    that grant a moderation permission (``MODERATION``).
+    """
+    if role.id == role.guild.id:
+        return RoleProblem('everyone', 'everyone has it already')
+    if role.managed:
+        return RoleProblem('managed', 'it is managed by Discord or an integration')
+    if role >= me.top_role:
+        return RoleProblem('above', 'it is not below my highest role')
+    if any(_is_role(role, staff) for staff in _staff_roles()):
+        return RoleProblem('staff', 'the bot uses it to decide what members may do')
+    granted = [
+        name for name, value in role.permissions if value and getattr(MODERATION, name)
+    ]
+    if granted:
+        return RoleProblem('permissions', f'it grants {permission_names(granted)}')
+    return None
+
+
+async def give_role(
+    member: discord.Member,
+    role: discord.Role,
+    *,
+    reason: str,
+    self_service: bool = False,
+) -> None:
+    """Give ``member`` ``role``: the one way the bot gives a role.
+
+    Raises ``RoleRefused``, naming the problem, if the bot must not give it
+    (``grantable_problem``, and for a role members give themselves,
+    ``self_assignable_problem`` too), if the bot lacks Manage Roles, or if
+    Discord refuses.
+    """
+    me = role.guild.me
+    problem = grantable_problem(role, me)
+    if problem is None and self_service:
+        text = self_assignable_problem(role, me)
+        if text is not None:
+            problem = RoleProblem('permissions', text)
+    if problem is None and not me.guild_permissions.manage_roles:
+        problem = RoleProblem('discord', 'I need the Manage Roles permission')
+    if problem is not None:
+        raise RoleRefused(role, problem)
+    try:
+        await member.add_roles(role, reason=reason)
+    except discord.Forbidden as error:
+        refused = RoleProblem('discord', REFUSED_BY_DISCORD)
+        raise RoleRefused(role, refused) from error
+
+
+def chosen_role_problem(role: discord.Role, me: discord.Member) -> RoleProblem | None:
+    """Why ``role`` can't be the one the bot gives for a rank or for pings, or
+    None: ``grantable_problem``, and any of TLE's roles, the trusted role
+    included, which only its own commands give.
+    """
+    problem = grantable_problem(role, me)
+    if problem is None and manageable_problem(role, me) is not None:
+        problem = RoleProblem('staff', 'the bot uses it to decide what members may do')
+    return problem
+
+
 def self_assignable_problem(role: discord.Role, me: discord.Member) -> str | None:
     """Why self-service commands must not hand out ``role``, or None if they may.
 
@@ -285,7 +444,7 @@ def self_assignable_problem(role: discord.Role, me: discord.Member) -> str | Non
     admin, moderator, trusted, purgatory and developer roles, roles with
     permissions @everyone lacks, and roles that channels set permissions for.
     """
-    problem = _unmanageable_problem(role, me)
+    problem = manageable_problem(role, me)
     if problem is not None:
         return problem
     everyone = role.guild.default_role
@@ -309,7 +468,7 @@ def self_removable_problem(role: discord.Role, me: discord.Member) -> str | None
     at or above the bot's highest role, TLE's roles, and roles that a channel
     denies a permission.
     """
-    problem = _unmanageable_problem(role, me)
+    problem = manageable_problem(role, me)
     if problem is not None:
         return problem
     if any(
@@ -319,8 +478,10 @@ def self_removable_problem(role: discord.Role, me: discord.Member) -> str | None
     return None
 
 
-def _unmanageable_problem(role: discord.Role, me: discord.Member) -> str | None:
-    """Why self-service commands must not change who has ``role`` at all."""
+def manageable_problem(role: discord.Role, me: discord.Member) -> str | None:
+    """Why the bot must not change who has ``role`` at all, or None: it is
+    @everyone, managed, not below the bot's highest role, or one of TLE's.
+    """
     if role.is_default():
         return 'everyone has it already'
     if role.managed:

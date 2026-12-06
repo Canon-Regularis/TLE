@@ -945,3 +945,277 @@ def test_embed_pages_split_fields_within_discord_s_limits() -> None:
         for line in str(field.value).split('\n')
     ]
     assert shown == lines
+
+
+# Roles the bot gives
+
+MODERATION_FLAGS = [name for name, value in discord_common.MODERATION if value]
+
+
+def given_member(guild: MagicMock, me: MagicMock) -> MagicMock:
+    """A member of ``guild``, where the bot is ``me``; roles given are recorded."""
+    guild.me = me
+    member = MagicMock(spec=discord.Member, guild=guild)
+    member.add_roles = AsyncMock()
+    return member
+
+
+def test_the_moderation_permissions_are_these() -> None:
+    assert sorted(MODERATION_FLAGS) == sorted(
+        [
+            'administrator',
+            'manage_guild',
+            'manage_roles',
+            'manage_channels',
+            'manage_messages',
+            'manage_webhooks',
+            'manage_nicknames',
+            'manage_events',
+            'manage_threads',
+            'kick_members',
+            'ban_members',
+            'moderate_members',
+            'mention_everyone',
+            'view_audit_log',
+            'mute_members',
+            'deafen_members',
+            'move_members',
+            'manage_expressions',
+        ]
+    )
+
+
+@pytest.mark.parametrize('flag', MODERATION_FLAGS)
+def test_a_role_granting_a_moderation_permission_is_not_given(
+    guild: MagicMock, flag: str
+) -> None:
+    role = make_role(
+        guild,
+        ROLE_ID,
+        'Expert',
+        position=3,
+        permissions=discord.Permissions(**{flag: True}),
+    )
+
+    problem = discord_common.grantable_problem(role, bot_member(guild))
+
+    assert problem == discord_common.RoleProblem(
+        'permissions', f'it grants {discord_common.permission_names([flag])}'
+    )
+
+
+def test_a_role_with_harmless_permissions_and_overwrites_may_be_given(
+    guild: MagicMock,
+) -> None:
+    # Rank roles may open channels, and grant what members may have.
+    role = make_role(
+        guild,
+        ROLE_ID,
+        'Expert',
+        position=3,
+        permissions=discord.Permissions(embed_links=True, attach_files=True),
+    )
+    guild.channels = [
+        make_channel(guild, {ROLE_ID: discord.PermissionOverwrite(view_channel=True)})
+    ]
+
+    assert discord_common.grantable_problem(role, bot_member(guild)) is None
+
+
+@pytest.mark.parametrize(
+    ('kwargs', 'kind', 'text'),
+    [
+        (
+            {'role_id': GUILD_ID, 'name': '@everyone'},
+            'everyone',
+            'everyone has it already',
+        ),
+        ({'managed': True}, 'managed', 'it is managed by Discord or an integration'),
+        ({'position': BOT_POSITION}, 'above', 'it is not below my highest role'),
+        ({'position': BOT_POSITION + 1}, 'above', 'it is not below my highest role'),
+        ({'name': 'Admin'}, 'staff', 'the bot uses it to decide what members may do'),
+        (
+            {'name': 'Moderator'},
+            'staff',
+            'the bot uses it to decide what members may do',
+        ),
+        (
+            {'name': 'Purgatory'},
+            'staff',
+            'the bot uses it to decide what members may do',
+        ),
+    ],
+    ids=[
+        'everyone',
+        'managed',
+        'level with the bot',
+        'above',
+        'admin',
+        'moderator',
+        'purgatory',
+    ],
+)
+def test_a_role_the_bot_must_not_give_says_why(
+    guild: MagicMock, kwargs: dict[str, Any], kind: str, text: str
+) -> None:
+    kwargs.setdefault('role_id', ROLE_ID)
+    kwargs.setdefault('name', 'Expert')
+    kwargs.setdefault('position', 3)
+    role = make_role(guild, kwargs.pop('role_id'), kwargs.pop('name'), **kwargs)
+
+    assert discord_common.grantable_problem(role, bot_member(guild)) == (
+        discord_common.RoleProblem(kind, text)  # type: ignore[arg-type]
+    )
+
+
+def test_the_developer_role_is_not_given(
+    guild: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(constants, 'TLE_DEVELOPER', ROLE_ID)
+    role = make_role(guild, ROLE_ID, 'Developers', position=3)
+
+    problem = discord_common.grantable_problem(role, bot_member(guild))
+
+    assert problem is not None and problem.kind == 'staff'
+
+
+def test_the_trusted_role_may_be_given(guild: MagicMock) -> None:
+    role = make_role(guild, ROLE_ID, 'Trusted', position=3)
+
+    assert discord_common.grantable_problem(role, bot_member(guild)) is None
+
+
+async def test_give_role_gives_a_role_that_passes_the_check(guild: MagicMock) -> None:
+    role = make_role(guild, ROLE_ID, 'Expert', position=3)
+    me = bot_member(guild)
+    me.guild_permissions = discord.Permissions(manage_roles=True)
+    member = given_member(guild, me)
+
+    await discord_common.give_role(member, role, reason='Rank update')
+
+    member.add_roles.assert_awaited_once_with(role, reason='Rank update')
+
+
+async def test_give_role_refuses_before_asking_discord(guild: MagicMock) -> None:
+    role = make_role(
+        guild,
+        ROLE_ID,
+        'Expert',
+        position=3,
+        permissions=discord.Permissions(kick_members=True),
+    )
+    me = bot_member(guild)
+    me.guild_permissions = discord.Permissions(manage_roles=True)
+    member = given_member(guild, me)
+
+    with pytest.raises(discord_common.RoleRefused) as refused:
+        await discord_common.give_role(member, role, reason='Rank update')
+
+    assert refused.value.role is role
+    assert refused.value.problem.text == 'it grants Kick Members'
+    member.add_roles.assert_not_awaited()
+
+
+async def test_a_role_members_give_themselves_is_checked_more_strictly(
+    guild: MagicMock,
+) -> None:
+    role = make_role(
+        guild,
+        ROLE_ID,
+        'Duelist',
+        position=3,
+        permissions=discord.Permissions(embed_links=True),
+    )
+    me = bot_member(guild)
+    me.guild_permissions = discord.Permissions(manage_roles=True)
+    member = given_member(guild, me)
+
+    # A rank role may grant it; a role any member may take, not.
+    await discord_common.give_role(member, role, reason='Rank update')
+    with pytest.raises(discord_common.RoleRefused) as refused:
+        await discord_common.give_role(
+            member, role, reason='Member asked', self_service=True
+        )
+
+    assert refused.value.problem.text == (
+        'it grants permissions beyond what everyone has'
+    )
+    member.add_roles.assert_awaited_once()
+
+
+async def test_give_role_without_manage_roles_is_refused(guild: MagicMock) -> None:
+    role = make_role(guild, ROLE_ID, 'Expert', position=3)
+    me = bot_member(guild)
+    me.guild_permissions = discord.Permissions.none()
+    member = given_member(guild, me)
+
+    with pytest.raises(discord_common.RoleRefused) as refused:
+        await discord_common.give_role(member, role, reason='Rank update')
+
+    assert refused.value.problem == discord_common.RoleProblem(
+        'discord', 'I need the Manage Roles permission'
+    )
+    member.add_roles.assert_not_awaited()
+
+
+async def test_discord_refusing_a_role_is_a_role_refused(guild: MagicMock) -> None:
+    role = make_role(guild, ROLE_ID, 'Expert', position=3)
+    me = bot_member(guild)
+    me.guild_permissions = discord.Permissions(manage_roles=True)
+    member = given_member(guild, me)
+    forbidden = discord.Forbidden(
+        MagicMock(status=403, reason='Forbidden'), 'Missing Permissions'
+    )
+    member.add_roles.side_effect = forbidden
+
+    with pytest.raises(discord_common.RoleRefused) as refused:
+        await discord_common.give_role(member, role, reason='Rank update')
+
+    assert refused.value.problem.kind == 'discord'
+    assert refused.value.__cause__ is forbidden
+
+
+def test_only_role_finds_a_role_by_id_or_by_a_name_one_role_has(
+    guild: MagicMock,
+) -> None:
+    trusted = make_role(guild, ROLE_ID, 'Trusted', position=3)
+    shared = [
+        make_role(guild, ROLE_ID + 1, 'Shared'),
+        make_role(guild, ROLE_ID + 2, 'Shared'),
+    ]
+    guild.roles = [guild.default_role, trusted, *shared]
+    guild.get_role.side_effect = lambda role_id: next(
+        (role for role in guild.roles if role.id == role_id), None
+    )
+
+    assert discord_common.only_role(guild, 'Trusted') is trusted
+    assert discord_common.only_role(guild, ROLE_ID) is trusted
+    # Which of two is meant can't be told; and @everyone is never given.
+    assert discord_common.only_role(guild, 'Shared') is None
+    assert discord_common.shares_its_name(guild, 'Shared')
+    assert not discord_common.shares_its_name(guild, 'Trusted')
+    assert not discord_common.shares_its_name(guild, ROLE_ID + 1)
+    assert discord_common.only_role(guild, '@everyone') is None
+    assert discord_common.only_role(guild, GUILD_ID) is None
+    assert discord_common.only_role(guild, 'Missing') is None
+
+
+def test_a_rank_or_ping_role_may_not_be_the_trusted_role(guild: MagicMock) -> None:
+    # The bot gives it through its own commands, never for a rank or pings.
+    role = make_role(guild, ROLE_ID, 'Trusted', position=3)
+
+    problem = discord_common.chosen_role_problem(role, bot_member(guild))
+
+    assert problem == discord_common.RoleProblem(
+        'staff', 'the bot uses it to decide what members may do'
+    )
+
+
+def test_the_bot_s_own_highest_role_is_not_given(guild: MagicMock) -> None:
+    top = make_role(guild, BOT_ROLE_ID, 'TLE', position=BOT_POSITION)
+
+    problem = discord_common.grantable_problem(top, bot_member(guild, top))
+
+    assert problem == discord_common.RoleProblem(
+        'above', 'it is not below my highest role'
+    )

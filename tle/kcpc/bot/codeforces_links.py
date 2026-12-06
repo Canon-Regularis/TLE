@@ -9,6 +9,7 @@ here is linked for TLE too, rank role included, as with ``;handle set``.
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import discord
@@ -25,7 +26,7 @@ _NOT_RESPONDING = 'Codeforces is not responding right now. Please try again late
 
 
 class RankRoleRefused(KcpcUserError):
-    """The handle was linked, but Discord refused to change the rank roles."""
+    """The handle was linked, but the member didn't get their rank role."""
 
 
 async def linked_handle(bot: commands.Bot, guild_id: int, user_id: int) -> str | None:
@@ -53,17 +54,26 @@ async def handle_holder(bot: commands.Bot, guild_id: int, handle: str) -> int | 
     return user_id
 
 
-def check_rank_role(guild: discord.Guild, rating: int | None) -> None:
-    """Check that the guild has the role for a Codeforces rating's rank.
+async def rank_role_check(
+    bot: commands.Bot, guild: discord.Guild
+) -> Callable[[int | None], None]:
+    """A check that the guild has a role it may give for a Codeforces rating's
+    rank: the check ``link`` makes before linking anything, for a caller that
+    learns the rating later.
 
-    It is the check ``link`` makes before linking anything, for a caller that
-    knows the rating already. Raises ``KcpcUserError`` if the role is missing.
-    An unrated account (``rating`` None) needs no role.
+    The check raises ``KcpcUserError``, naming the fix, if the server has no
+    such role, several share its name, or the bot must not give it. An unrated
+    account (``None``) needs no role.
     """
-    try:
-        handle_linking.role_for_rank(guild, cf.rating2rank(rating))
-    except handle_linking.HandleLinkError as exc:
-        raise KcpcUserError(str(exc)) from exc
+    roles = await handle_linking.rank_roles(guild, _user_db(bot))
+
+    def check(rating: int | None) -> None:
+        try:
+            handle_linking.rank_role_in(guild, roles, cf.rating2rank(rating))
+        except handle_linking.HandleLinkError as exc:
+            raise KcpcUserError(str(exc)) from exc
+
+    return check
 
 
 async def link(
@@ -77,36 +87,26 @@ async def link(
     ``linked_handle`` first.
 
     Raises ``KcpcUserError`` if Codeforces has no such user, if another member
-    has the handle, or if the server has no role for the account's rank; then
-    nothing is changed. Raises ``ExternalServiceError`` if Codeforces fails.
-    Raises ``RankRoleRefused`` if Discord refuses to change the member's roles,
-    which comes after the handle is linked: the handle stays linked.
+    has the handle, or if the server has no role for the account's rank that
+    the bot may give; then nothing is changed. Raises ``ExternalServiceError``
+    if Codeforces fails. Raises ``RankRoleRefused``, naming the problem, if the
+    member didn't get their rank role, which comes after the handle is linked:
+    the handle stays linked. ``handle_linking`` has logged it.
     """
     user_db = _user_db(bot)
     user = await _fetch_user(handle)
     try:
-        await handle_linking.link_handle(
+        result = await handle_linking.link_handle(
             user_db, guild, member, user, reason=_LINK_REASON
         )
     except handle_linking.HandleLinkError as exc:
         raise KcpcUserError(str(exc)) from exc
-    except discord.Forbidden as exc:
-        # Only the role change, after the handle is stored, asks Discord for
-        # anything (the Trusted role's own refusal is logged and skipped). Not
-        # a warning: members could repeat it into the log channel.
-        logger.info(
-            'Discord refused to change the rank roles of member %d in guild %d: %s',
-            member.id,
-            guild.id,
-            exc.text,
-        )
+    if result.role_problem is not None:
         raise RankRoleRefused(
             'Your Codeforces account '
-            f'{markdown.escape(user.handle)} is linked, but Discord '
-            "didn't let me change your rank roles. Ask an admin to check that I "
-            'have the Manage Roles permission and that my highest role is above '
-            'the rank roles.'
-        ) from exc
+            f"{markdown.escape(user.handle)} is linked, but I couldn't give you "
+            f'your rank role: {result.role_problem}. Ask an admin to fix the role.'
+        )
 
 
 async def _fetch_user(handle: str) -> cf.User:

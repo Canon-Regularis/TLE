@@ -18,6 +18,7 @@ from matplotlib import pyplot as plt
 
 from tle.access.cog import RATED_VC_STAFF_WARNING, RATED_VC_WARNING
 from tle.util import (
+    bot_roles,
     codeforces_api as cf,
     codeforces_common as cf_common,
     db,
@@ -713,9 +714,17 @@ class Contests(commands.Cog):
                 'You are already subscribed to contest reminders'
             )
         else:
-            await ctx.author.add_roles(
-                role, reason='User subscribed to contest reminders'
-            )
+            try:
+                await discord_common.give_role(
+                    ctx.author,
+                    role,
+                    reason='User subscribed to contest reminders',
+                    self_service=True,
+                )
+            except discord_common.RoleRefused as e:
+                raise ContestCogError(
+                    UNASSIGNABLE_REMINDER_ROLE_TEXT.format(problem=e.problem.text)
+                ) from e
             embed = discord_common.embed_success(
                 'Successfully subscribed to contest reminders'
             )
@@ -1534,12 +1543,11 @@ class Contests(commands.Cog):
             first = row.old_rating is None
             changes.append((member, row.handle, old, row.new_rating, first))
 
-        rank_to_role = {role.name: role for role in guild.roles}
+        # The roles that rank updates give: the same choice everywhere.
+        roles = await bot_roles.rank_roles(guild, self.bot.user_db, adopt=False)
 
         def displayable_rank(rating: int) -> str:
-            rank = cf.rating2rank(rating).title
-            role = rank_to_role.get(rank)
-            return role.mention if role else rank
+            return bot_roles.rank_mention(roles, cf.rating2rank(rating).title)
 
         def who(member: discord.Member, handle: str) -> str:
             link = markdown.link(handle, cf.PROFILE_BASE_URL + handle)

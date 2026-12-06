@@ -475,7 +475,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
             owner = await codeforces_links.handle_holder(
                 self.bot, guild.id, handle.strip()
             )
-            vet = _rank_role_check(guild)
+            vet = await _rank_role_check(self.bot, guild)
         with self._naming_who_frees_handles():
             challenge = await self._service.start_link(
                 guild.id,
@@ -625,11 +625,16 @@ def _is_member(guild: discord.Guild) -> IsMember:
     return lambda user_id: not guild.chunked or guild.get_member(user_id) is not None
 
 
-def _rank_role_check(guild: discord.Guild) -> Callable[[Profile], None]:
-    """Refuses a Codeforces account whose rank ``guild`` has no role for."""
+async def _rank_role_check(
+    bot: commands.Bot, guild: discord.Guild
+) -> Callable[[Profile], None]:
+    """Refuses a Codeforces account whose rank ``guild`` has no role for that
+    the bot may give.
+    """
+    check_rating = await codeforces_links.rank_role_check(bot, guild)
 
     def check(profile: Profile) -> None:
-        codeforces_links.check_rank_role(guild, profile.rating)
+        check_rating(profile.rating)
 
     return check
 

@@ -9,6 +9,7 @@ The functions take a ``log`` to warn on, so that TLE's ``Handles`` cog keeps
 logging through its own logger.
 """
 
+import dataclasses
 import datetime as dt
 import logging
 
@@ -16,7 +17,7 @@ import discord
 from discord.ext import commands
 
 from tle import constants
-from tle.util import codeforces_api as cf, db, discord_common, markdown
+from tle.util import bot_roles, codeforces_api as cf, db, discord_common, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -32,27 +33,62 @@ class HandleTakenError(HandleLinkError):
     """Another member of the guild has the handle already."""
 
 
-def rank_role_for(guild: discord.Guild, user: cf.User) -> discord.Role | None:
-    """The role for ``user``'s Codeforces rank in ``guild``, or None if unrated.
-
-    Raises ``HandleLinkError`` if the guild has no role named after the rank.
+@dataclasses.dataclass(frozen=True)
+class LinkResult:
+    """A link that was saved: ``role_problem`` says why the member didn't get
+    their rank role, if they didn't.
     """
-    return role_for_rank(guild, user.rank)
+
+    role_problem: str | None = None
 
 
-def role_for_rank(guild: discord.Guild, rank: cf.Rank) -> discord.Role | None:
-    """The role for the Codeforces ``rank`` in ``guild``, or None if unrated.
+# The ranks from Candidate Master up take a member out of purgatory, and may
+# make them trusted.
+_HIGH_RATING = 1900
 
-    Raises ``HandleLinkError`` if the guild has no role named after the rank.
+
+def _is_high(rank: cf.Rank) -> bool:
+    return rank.low is not None and rank.low >= _HIGH_RATING
+
+
+def rank_role_in(
+    guild: discord.Guild,
+    roles: dict[str, discord.Role | bot_roles.RoleChoiceError],
+    rank: cf.Rank,
+) -> discord.Role | None:
+    """The role ``guild`` gives for ``rank``, from ``roles`` as
+    ``bot_roles.rank_roles`` gives them; None if unrated.
+
+    Raises ``HandleLinkError``, naming the fix, if the server has no role for
+    the rank, several share its name, or the bot must not give it.
     """
     if rank == cf.UNRATED_RANK:
         return None
-    role = discord.utils.get(guild.roles, name=rank.title)
-    if role is None:
+    role = roles[rank.title]
+    if isinstance(role, bot_roles.RoleChoiceError):
+        raise HandleLinkError(str(role)) from role
+    problem = discord_common.chosen_role_problem(role, guild.me)
+    if problem is not None:
         raise HandleLinkError(
-            f'Role for rank {markdown.code(rank.title)} not present in the server.'
+            f"I can't give the role for rank {markdown.code(rank.title)}: "
+            f'{problem.text}. Ask an admin to fix it, or to choose another with '
+            f'`/access role {bot_roles.RANK_SPECS[rank.title].which}`.'
         )
     return role
+
+
+async def rank_roles(
+    guild: discord.Guild, user_db: db.UserDbConn
+) -> dict[str, discord.Role | bot_roles.RoleChoiceError]:
+    """The role ``guild`` gives for each rank; see ``bot_roles.rank_roles``."""
+    return await bot_roles.rank_roles(guild, user_db, adopt=True)
+
+
+async def rank_role(
+    guild: discord.Guild, rank: cf.Rank, user_db: db.UserDbConn
+) -> discord.Role | None:
+    """The role ``guild`` gives for ``rank``; see ``rank_role_in``."""
+    return rank_role_in(guild, await rank_roles(guild, user_db), rank)
 
 
 async def link_handle(
@@ -63,7 +99,7 @@ async def link_handle(
     *,
     reason: str = 'New handle set for user',
     log: logging.Logger = logger,
-) -> None:
+) -> LinkResult:
     """Link ``member`` to the Codeforces account ``user`` in ``guild``.
 
     The member's handle becomes ``user.handle``, replacing any other, the
@@ -71,12 +107,15 @@ async def link_handle(
     any other rank role (see ``update_member_rank_role``). The audit log shows
     ``reason`` for the role changes.
 
-    The role is found before anything is written, so a guild without it leaves
-    the member unlinked rather than linked without a role. Raises
-    ``HandleLinkError`` for that, and ``HandleTakenError`` if another member of
-    the guild has the handle.
+    The role is found and checked before anything is written, so a guild
+    without one the bot may give leaves the member unlinked rather than linked
+    without a role. Raises ``HandleLinkError`` for that, and
+    ``HandleTakenError`` if another member of the guild has the handle. Once
+    the link is saved, nothing raises: if Discord refuses the roles, the
+    result says why.
     """
-    role_to_assign = rank_role_for(guild, user)
+    roles = await bot_roles.rank_roles(guild, user_db, adopt=True)
+    rank_role_in(guild, roles, user.rank)
     try:
         # The link and the account it shows, together.
         async with user_db.transaction():
@@ -87,44 +126,73 @@ async def link_handle(
             f'The handle {markdown.code(user.handle)} is already associated with '
             'another user.'
         ) from exc
-    await update_member_rank_role(
-        member, role_to_assign, reason=reason, user_db=user_db, log=log
-    )
+    problem = None
+    try:
+        await update_member_rank_role(
+            member, user.rank, reason=reason, user_db=user_db, log=log, roles=roles
+        )
+    except discord_common.RoleRefused as error:
+        problem = error.problem.text
+    except discord.Forbidden:  # taking the other rank roles away
+        problem = discord_common.REFUSED_BY_DISCORD
+    except discord.HTTPException as error:
+        problem = f'Discord failed ({error.status} {error.text})'
+    except HandleLinkError as error:  # its role was deleted meanwhile
+        problem = str(error)
+    if problem is not None:
+        log.info(
+            f'Member {member.id} linked to {user.handle} in server {guild.id}, '
+            f'without their rank role: {problem}'
+        )
+    return LinkResult(problem)
 
 
 async def update_member_rank_role(
     member: discord.Member,
-    role_to_assign: discord.Role | None,
+    rank: cf.Rank,
     *,
     reason: str,
     user_db: db.UserDbConn,
     log: logging.Logger = logger,
+    roles: dict[str, discord.Role | bot_roles.RoleChoiceError] | None = None,
 ) -> None:
-    """Sets the `member` to only have the rank role of `role_to_assign`.
+    """Give ``member`` the role for ``rank``, none if unrated, in place of
+    any other rank role.
 
-    All other rank roles on the member, if any, will be removed. If
-    `role_to_assign` is None all existing rank roles on the member will be
-    removed. A rank of Candidate Master or above also takes the member out of
-    Purgatory, and may make them Trusted (see `maybe_add_trusted_role`).
+    The other rank roles are those chosen for the other ranks, and roles
+    named after a rank, but only those the bot may give: never one of TLE's,
+    one managed by Discord, one above the bot, or one with a moderation
+    permission. A rank of Candidate Master or
+    above also takes the member out of purgatory, and may make them trusted
+    (see ``maybe_add_trusted_role``). ``roles`` saves choosing them again.
+
+    Raises ``HandleLinkError`` if the server has no role for the rank the bot
+    may give, ``discord_common.RoleRefused`` or ``discord.HTTPException`` if
+    Discord refuses or fails.
     """
-    role_names_to_remove = {rank.title for rank in cf.RATED_RANKS}
-    should_remove_purgatory = False
-    if role_to_assign is not None:
-        role_names_to_remove.discard(role_to_assign.name)
-        if role_to_assign.name not in ['Newbie', 'Pupil', 'Specialist', 'Expert']:
-            should_remove_purgatory = True
-            await maybe_add_trusted_role(member, user_db=user_db, log=log)
-    to_remove = [role for role in member.roles if role.name in role_names_to_remove]
-    if should_remove_purgatory and discord_common.has_role(
-        member, constants.TLE_PURGATORY
-    ):
-        purg_role = discord_common.get_role(member.guild, constants.TLE_PURGATORY)
-        if purg_role:
-            to_remove.append(purg_role)
+    guild = member.guild
+    if roles is None:
+        roles = await bot_roles.rank_roles(guild, user_db, adopt=True)
+    role_to_assign = rank_role_in(guild, roles, rank)
+    if _is_high(rank):
+        await maybe_add_trusted_role(member, user_db=user_db, log=log)
+    chosen = {role.id for role in roles.values() if isinstance(role, discord.Role)}
+    titles = set(bot_roles.RANK_SPECS)
+    to_remove = [
+        role
+        for role in member.roles
+        if role != role_to_assign
+        and (role.id in chosen or role.name in titles)
+        and discord_common.chosen_role_problem(role, guild.me) is None
+    ]
+    if _is_high(rank) and discord_common.has_role(member, constants.TLE_PURGATORY):
+        purgatory = discord_common.only_role(guild, constants.TLE_PURGATORY)
+        if purgatory is not None and purgatory in member.roles:
+            to_remove.append(purgatory)
     if to_remove:
         await member.remove_roles(*to_remove, reason=reason)
     if role_to_assign is not None and role_to_assign not in member.roles:
-        await member.add_roles(role_to_assign, reason=reason)
+        await discord_common.give_role(member, role_to_assign, reason=reason)
 
 
 async def maybe_add_trusted_role(
@@ -144,11 +212,13 @@ async def maybe_add_trusted_role(
             f'WARN: handle not found in guild {member.guild.name} ({member.guild.id})'
         )
         return
-    trusted_role = discord_common.get_role(member.guild, constants.TLE_TRUSTED)
+    trusted_role = discord_common.only_role(member.guild, constants.TLE_TRUSTED)
     if not trusted_role:
+        shared = discord_common.shares_its_name(member.guild, constants.TLE_TRUSTED)
         log.warning(
             "WARN: 'Trusted' role not found in guild"
             f' {member.guild.name} ({member.guild.id})'
+            + (': several roles share its name' if shared else '')
         )
         return
 
@@ -180,13 +250,15 @@ async def maybe_add_trusted_role(
             for change in rating_changes
         ):
             try:
-                await member.add_roles(
-                    trusted_role, reason='Historical rating >= 1900 before Aug 2024'
+                await discord_common.give_role(
+                    member,
+                    trusted_role,
+                    reason='Historical rating >= 1900 before Aug 2024',
                 )
-            except discord.Forbidden:
+            except discord_common.RoleRefused as e:
                 log.warning(
-                    f'WARN: Missing permissions to add Trusted role to'
-                    f' {member.display_name} in {member.guild.name}'
+                    f"WARN: Can't add Trusted role to {member.display_name} in"
+                    f' {member.guild.name}: {e.problem.text}'
                 )
             except discord.HTTPException as e:
                 log.warning(
