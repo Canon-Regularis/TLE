@@ -51,6 +51,7 @@ NEW_COMMANDS = frozenset(
         'access bot-channels add',
         'access bot-channels remove',
         'access staff-channel',
+        'access role',
         'access limit',
         'access reset',
     }
@@ -242,6 +243,7 @@ EXPECTED: tuple[tuple[Who, Where, tuple[str, ...]], ...] = (
             'access bot-channels add',
             'access bot-channels remove',
             'access staff-channel',
+            'access role',
             'access limit',
             'access reset',
         ),
@@ -292,7 +294,7 @@ def test_every_rule() -> None:
     }
     assert wrong == {}
     assert sorted(set(RULES) - set(expected)) == []
-    assert len(RULES) == len(expected) == 157
+    assert len(RULES) == len(expected) == 158
 
 
 @pytest.mark.parametrize(
@@ -1138,8 +1140,8 @@ def test_the_table_has_a_rule_for_exactly_the_declared_commands() -> None:
 
     assert sorted(names - ruled) == [], 'commands without a rule'
     assert sorted(ruled - names) == [], 'rules for no command'
-    assert len(names) == 161
-    assert len(RULES) == 161 - len(TWINS) == 157
+    assert len(names) == 162
+    assert len(RULES) == 162 - len(TWINS) == 158
 
 
 def test_the_kcpc_admin_groups_are_attached_under_kcpc() -> None:

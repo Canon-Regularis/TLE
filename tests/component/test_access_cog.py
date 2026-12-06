@@ -14,6 +14,7 @@ type. Discord itself (the server, its channels, roles and members, and the
 interaction) is mocked.
 """
 
+import itertools
 import logging
 import sqlite3
 from collections.abc import AsyncIterator, Mapping
@@ -136,11 +137,21 @@ MODERATOR_ROLE_ID = 1_300_000_000_000_000_002
 TRUSTED_ROLE_ID = 1_300_000_000_000_000_003
 DEVELOPER_ROLE_ID = 1_300_000_000_000_000_005
 MISSING_ROLE_ID = 1_300_000_000_000_000_099
+BOT_ROLE_ID = 1_300_000_000_000_000_009
 
 # TLE's own table, before the tests replace it.
 REAL_RULES = table.RULES
 REAL_TWINS = table.TWINS
 ACCESS_COMMANDS = {name for name in REAL_RULES if name.split()[0] == 'access'}
+# /access show's field of the roles the bot gives, in a server that has made
+# none of them but the trusted role.
+ROLES_FIELD = (
+    f'**Trusted** (`TLE_TRUSTED`): <@&{TRUSTED_ROLE_ID}>\n'
+    '**None yet** for `Newbie`, `Pupil`, `Specialist`, `Expert`, `Candidate '
+    'Master`, `Master`, `International Master`, `Grandmaster`, `International '
+    'Grandmaster`, `Legendary Grandmaster`, `Duelist`, `Virtual Contestant`: '
+    'create a role with the name, or choose one with `/access role`.'
+)
 RULES = {
     'gitgud': Rule(Who.EVERYONE, Where.BOT),
     'gimme': Rule(Who.EVERYONE, Where.BOT),  # a prefix command alone
@@ -324,10 +335,17 @@ async def bot(user_db: Any) -> AsyncIterator[AccessBot]:
     await bot.close()
 
 
-def make_role(name: str, role_id: int) -> MagicMock:
-    role = MagicMock(spec=discord.Role, id=role_id, mention=f'<@&{role_id}>')
-    role.name = name  # not MagicMock(name=...), which names the mock itself
-    return role
+def make_role(
+    guild: MagicMock, name: str, role_id: int, *, position: int = 1
+) -> discord.Role:
+    """A real role in ``guild``, so that the bot's checks of it run as in a
+    server.
+    """
+    return discord.Role(
+        guild=guild,
+        state=MagicMock(),
+        data={'id': role_id, 'name': name, 'position': position, 'permissions': '0'},
+    )
 
 
 def make_channel(
@@ -366,14 +384,18 @@ def make_guild() -> MagicMock:
     channel to be, and a general and a rated virtual contest channel.
     """
     guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
-    guild.default_role = make_role('@everyone', GUILD_ID)
+    guild.default_role = make_role(guild, '@everyone', GUILD_ID, position=0)
     guild.roles = [
         guild.default_role,
-        make_role('Admin', ADMIN_ROLE_ID),
-        make_role('Moderator', MODERATOR_ROLE_ID),
-        make_role('Trusted', TRUSTED_ROLE_ID),
-        make_role('Developers', DEVELOPER_ROLE_ID),
+        make_role(guild, 'Admin', ADMIN_ROLE_ID),
+        make_role(guild, 'Moderator', MODERATOR_ROLE_ID),
+        make_role(guild, 'Trusted', TRUSTED_ROLE_ID),
+        make_role(guild, 'Developers', DEVELOPER_ROLE_ID),
     ]
+    # The bot, above every other role, may manage roles.
+    guild.me = MagicMock(spec=discord.Member)
+    guild.me.top_role = make_role(guild, 'TLE', BOT_ROLE_ID, position=100)
+    guild.me.guild_permissions = discord.Permissions(manage_roles=True)
     guild.get_role.side_effect = lambda role_id: next(
         (role for role in guild.roles if role.id == role_id), None
     )
@@ -667,7 +689,7 @@ async def test_the_cog_has_the_access_commands_of_the_rule_table(
     names = {command.qualified_name for command in access_cog(bot).walk_commands()}
 
     assert names == ACCESS_COMMANDS
-    assert len(names) == 7
+    assert len(names) == 8
     assert bot.access.report_unruled(access_cog(bot).walk_commands()) == []
 
 
@@ -680,6 +702,7 @@ async def test_access_needs_manage_server_to_be_seen(bot: AccessBot) -> None:
     assert list(options_of(data)) == [
         'show',
         'bot-channels',
+        'role',
         'staff-channel',
         'limit',
         'reset',
@@ -949,6 +972,7 @@ async def test_show_lists_the_channels_the_developer_role_and_the_limits(
         'Bot channels': f'<#{BOT_CHANNEL_ID}>, <#{SECOND_BOT_CHANNEL_ID}>',
         'Staff channel': f'<#{STAFF_CHANNEL_ID}>',
         'Developer role': f'<@&{DEVELOPER_ROLE_ID}>, from `.env`',
+        'Roles the bot gives': ROLES_FIELD,
         'Limits': (
             '`clist` and its subcommands: for trusted members, moderators and '
             'admins only; in bot channels only.\n'
@@ -977,6 +1001,7 @@ async def test_show_of_a_server_with_nothing_set_up_warns_of_it(
         'Bot channels': 'none yet',
         'Staff channel': 'none yet',
         'Developer role': f'<@&{DEVELOPER_ROLE_ID}>, from `.env`',
+        'Roles the bot gives': ROLES_FIELD,
         'Limits': 'none',
     }
 
@@ -1098,7 +1123,7 @@ async def test_show_warns_of_tles_roles_that_match_no_role_or_several(
     role: str,
     kind: str,
 ) -> None:
-    guild.roles += [make_role('Shared', 1), make_role('Shared', 2)]
+    guild.roles += [make_role(guild, 'Shared', 1), make_role(guild, 'Shared', 2)]
     monkeypatch.setattr(constants, setting, value)
     await configure(bot)
 
@@ -1270,6 +1295,7 @@ async def test_show_carries_on_if_the_database_cannot_name_the_ratedvc_channel(
     bot.user_db.get_rated_vc_channel = AsyncMock(
         side_effect=sqlite3.OperationalError('database is locked')
     )
+    bot.user_db.get_bot_roles = AsyncMock(return_value={})
 
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         embed = await show(bot, admin)
@@ -2911,3 +2937,209 @@ async def test_each_change_is_logged(
         f'{member} limited gitgud: switched off',
         f'{member} cleared every limit',
     ]
+
+
+# /access role: the roles the bot gives
+
+ROLE_IDS = itertools.count(1_300_000_000_000_000_500)
+
+
+def add_role(guild: MagicMock, name: str, **kwargs: Any) -> discord.Role:
+    """A role named ``name`` in ``guild``; ``kwargs`` as discord.Role's data."""
+    data = {'id': next(ROLE_IDS), 'name': name, 'position': 1, 'permissions': '0'}
+    data.update(kwargs)
+    role = discord.Role(guild=guild, state=MagicMock(), data=data)
+    guild.roles = [*guild.roles, role]
+    return role
+
+
+async def test_access_role_chooses_a_role_for_a_rank(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
+) -> None:
+    await configure(bot)
+    experts = add_role(guild, 'Experts')
+
+    embed = await call(bot, admin, 'access role', 'expert', experts)
+
+    assert await user_db.get_bot_roles(GUILD_ID) == {'rank:expert': experts.id}
+    assert embed.title == 'Role chosen'
+    assert lines(embed) == [
+        f'The role for rank Expert is now {experts.mention}.',
+        'Members keep the rank roles they have until the next rank update, or '
+        '`/roleupdate now`.',
+    ]
+    again = await call(bot, admin, 'access role', 'expert', experts)
+    assert again.title == 'Nothing changed'
+
+
+async def test_access_role_refuses_a_role_the_bot_must_not_give(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
+) -> None:
+    await configure(bot)
+    mods = add_role(
+        guild, 'Mods', permissions=str(discord.Permissions(ban_members=True).value)
+    )
+
+    with pytest.raises(AccessCogError) as refused:
+        await call(bot, admin, 'access role', 'expert', mods)
+
+    assert str(refused.value) == (
+        f"I can't give {mods.mention}: it grants Ban Members. Remove those "
+        'permissions from it, or choose another with `/access role expert`.'
+    )
+    assert await user_db.get_bot_roles(GUILD_ID) == {}
+
+
+async def test_access_role_checks_ping_roles_as_members_take_them(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    linked = add_role(
+        guild, 'Linkers', permissions=str(discord.Permissions(embed_links=True).value)
+    )
+
+    # Fine for a rank, but any member may take a ping role.
+    await call(bot, admin, 'access role', 'expert', linked)
+    with pytest.raises(AccessCogError) as refused:
+        await call(bot, admin, 'access role', 'duel', linked)
+
+    assert 'it grants permissions beyond what everyone has' in str(refused.value)
+
+
+async def test_access_role_refuses_one_role_for_two_purposes(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    experts = add_role(guild, 'Experts')
+    await call(bot, admin, 'access role', 'expert', experts)
+
+    with pytest.raises(AccessCogError) as refused:
+        await call(bot, admin, 'access role', 'master', experts)
+
+    assert str(refused.value) == (
+        f'{experts.mention} is the role for rank Expert already: choose another.'
+    )
+
+
+async def test_access_role_without_a_role_goes_back_to_the_name(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
+) -> None:
+    await configure(bot)
+    named = add_role(guild, 'Expert')
+    experts = add_role(guild, 'Experts')
+    await call(bot, admin, 'access role', 'expert', experts)
+
+    embed = await call(bot, admin, 'access role', 'expert', None)
+
+    assert await user_db.get_bot_roles(GUILD_ID) == {}
+    assert embed.title == 'Role chosen by name'
+    assert lines(embed) == [
+        f'The role for rank Expert is the one named `Expert` again: {named.mention}.',
+        f'Members who have {experts.mention} keep it: I no longer give it or take '
+        'it away. Remove it from them, or delete it, if it is no longer wanted.',
+    ]
+    again = await call(bot, admin, 'access role', 'expert', None)
+    assert again.title == 'Nothing changed'
+
+
+async def test_access_role_back_to_a_name_several_roles_have_says_so(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    add_role(guild, 'Duelist')
+    add_role(guild, 'Duelist')
+    chosen = add_role(guild, 'Duelists')
+    await call(bot, admin, 'access role', 'duel', chosen)
+
+    embed = await call(bot, admin, 'access role', 'duel', None)
+
+    assert lines(embed)[0] == (
+        'The role for duel pings is the one named `Duelist` again: 2 roles have '
+        'that name, so I give none until you choose one.'
+    )
+    assert chosen.mention in lines(embed)[1]  # which members keep
+
+
+async def test_access_role_without_a_database_says_so(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    bot.user_db = db.DummyUserDbConn()
+
+    with pytest.raises(AccessCogError) as refused:
+        await call(bot, admin, 'access role', 'expert', add_role(guild, 'Experts'))
+
+    assert str(refused.value) == (
+        "The bot is running without its database, so it can't remember a role."
+    )
+
+
+async def test_show_lists_each_role_the_bot_cannot_give_with_its_fix(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    expert = add_role(guild, 'Expert', position=200)  # above the bot's
+    add_role(guild, 'Duelist')
+    add_role(guild, 'Duelist')
+    pupil = add_role(guild, 'Pupil')
+
+    embed = await show(bot, admin)
+
+    assert warnings_of(embed) == [
+        "**Warning:** 2 of the roles the bot gives can't be given now: see Roles "
+        'the bot gives.'
+    ]
+    roles = fields(embed)['Roles the bot gives'].split('\n')
+    assert f'**Rank Pupil**: {pupil.mention}' in roles
+    assert (
+        f"**Rank Expert**: {expert.mention}, which I can't give: it is not below "
+        'my highest role. Move my role above it in Server Settings → Roles.'
+    ) in roles
+    assert (
+        '**Duel pings**: none, as 2 roles are named `Duelist`. Choose one with '
+        '`/access role duel`.'
+    ) in roles
+
+
+async def test_show_warns_when_the_bot_cannot_manage_roles(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    guild.me.guild_permissions = discord.Permissions.none()
+
+    embed = await show(bot, admin)
+
+    assert warnings_of(embed) == [
+        "**Warning:** I don't have the Manage Roles permission, so I can't give "
+        'any role.'
+    ]
+
+
+@pytest.mark.parametrize('which', ['newbie', 'duel'])
+async def test_access_role_refuses_the_trusted_role(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any, which: str
+) -> None:
+    # Else anyone could become trusted by linking a low-rated handle.
+    await configure(bot)
+    trusted = guild.get_role(TRUSTED_ROLE_ID)
+
+    with pytest.raises(AccessCogError) as refused:
+        await call(bot, admin, 'access role', which, trusted)
+
+    assert 'the bot uses it to decide what members may do' in str(refused.value)
+    assert await user_db.get_bot_roles(GUILD_ID) == {}
+
+
+async def test_changing_a_role_says_members_keep_the_old_one(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    named = add_role(guild, 'Expert')
+    experts = add_role(guild, 'Experts')
+
+    embed = await call(bot, admin, 'access role', 'expert', experts)
+
+    assert lines(embed)[-1] == (
+        f'Members who have {named.mention} keep it: I no longer give it or take it '
+        'away. Remove it from them, or delete it, if it is no longer wanted.'
+    )

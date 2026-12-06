@@ -194,6 +194,7 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'access bot-channels add': Rule(Who.ADMIN, Where.STAFF),
         'access bot-channels remove': Rule(Who.ADMIN, Where.STAFF),
         'access staff-channel': Rule(Who.ADMIN, Where.STAFF),
+        'access role': Rule(Who.ADMIN, Where.STAFF),
         'access limit': Rule(Who.ADMIN, Where.STAFF),
         'access reset': Rule(Who.ADMIN, Where.STAFF),
     }

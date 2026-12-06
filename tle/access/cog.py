@@ -43,7 +43,7 @@ from tle.access.rules import (
 from tle.access.service import AccessService, SettingsNeedRepair
 from tle.access.settings import MAX_BOT_CHANNELS, GuildAccess
 from tle.access.table import canonical, is_protected, limit_keys, rule_for
-from tle.util import db, discord_common, paginator
+from tle.util import bot_roles, db, discord_common, markdown, paginator
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,24 @@ CommandChannel = Union[
 # no channel as "no channel" for an Optional parameter, which here would clear
 # the staff channel.
 _OPTIONAL_CHANNEL = commands.parameter(converter=CommandChannel, default=None)
+# A role left out clears the choice; one that can't be found is an error, not
+# no role.
+_OPTIONAL_ROLE = commands.parameter(converter=discord.Role, default=None)
+# What /access role chooses a role for: each rank, and the ping roles.
+RoleChoice = Literal[
+    'newbie',
+    'pupil',
+    'specialist',
+    'expert',
+    'candidate-master',
+    'master',
+    'international-master',
+    'grandmaster',
+    'international-grandmaster',
+    'legendary-grandmaster',
+    'duel',
+    'vc',
+]
 
 if TYPE_CHECKING:
     WhoName = str
@@ -95,7 +113,8 @@ _ROLE_SETTINGS = (
 # The name of every server's default role, whose ID is the server's.
 _EVERYONE_NAME = '@everyone'
 
-# The replies. They never name a role or an id: only the settings in .env.
+# The replies. They never name a role or an id: only the settings in .env,
+# and the roles the bot gives, which an admin chooses and /access show lists.
 NO_BOT_CHANNEL_WARNING = (
     '**Warning:** there is no bot channel yet, so {where}member commands '
     "don't work with `;`, and slash commands answer only the person who uses "
@@ -151,6 +170,32 @@ RATED_VC_STAFF_WARNING = (
     "they can't use `;ratedvc`. Use `/set_ratedvc_channel` in a bot channel "
     'instead.'
 )
+# The roles the bot gives, on /access show and from /access role.
+ROLES_PAGE_TITLE = 'Roles the bot gives'
+ROLE_PROBLEMS_WARNING = (
+    "**Warning:** {count} of the roles the bot gives can't be given now: see "
+    f'{ROLES_PAGE_TITLE}.'
+)
+NO_MANAGE_ROLES_WARNING = (
+    "**Warning:** I don't have the Manage Roles permission, so I can't give any role."
+)
+ROLE_NOT_STORED_TEXT = (
+    "The bot is running without its database, so it can't remember a role."
+)
+ROLE_SET_TEXT = 'The role for {label} is now {role}.'
+ROLE_LEFT_ON_MEMBERS_TEXT = (
+    'Members who have {old} keep it: I no longer give it or take it away. Remove '
+    'it from them, or delete it, if it is no longer wanted.'
+)
+ROLE_TAKES_EFFECT_TEXT = (
+    'Members keep the rank roles they have until the next rank update, or '
+    '`/roleupdate now`.'
+)
+ROLE_UNCHANGED_TEXT = 'The role for {label} is {role} already.'
+ROLE_NAME_UNCHANGED_TEXT = 'The role for {label} is the one named {name} already.'
+ROLE_CLEARED_TEXT = 'The role for {label} is the one named {name} again: {found}.'
+ROLE_TAKEN_TEXT = '{role} is the role for {other} already: choose another.'
+ROLE_REFUSED_TEXT = "I can't give {role}: {problem}. {fix}"
 NOT_STORED_WARNING = (
     '**Warning:** the bot is running without its database, so changes to these '
     'settings are lost when it stops.'
@@ -426,7 +471,8 @@ class Access(commands.Cog):
             await _send(ctx, discord_common.embed_neutral(text))
             return
         rated_vc = await self._rated_vc_channel(guild.id)
-        pages = _settings_pages(self.bot, service, guild, settings, rated_vc)
+        roles = await self._roles_the_bot_gives(guild)
+        pages = _settings_pages(self.bot, service, guild, settings, rated_vc, roles)
         await paginator.paginate(
             ctx.channel,
             pages,
@@ -435,6 +481,22 @@ class Access(commands.Cog):
             ctx=ctx,
             ephemeral=True,
         )
+
+    async def _roles_the_bot_gives(
+        self, guild: discord.Guild
+    ) -> tuple[list[str], int] | None:
+        """``_role_lines`` for ``guild``, or None if the database fails: /access
+        show carries on without them.
+        """
+        try:
+            return await _role_lines(guild, getattr(self.bot, 'user_db', None))
+        except Exception as error:
+            logger.warning(
+                'Could not read the roles the bot gives in guild %d: %s',
+                guild.id,
+                error,
+            )
+            return None
 
     @access.group(  # type: ignore[arg-type]
         name='bot-channels', brief='Show or change the bot channels'
@@ -546,6 +608,102 @@ class Access(commands.Cog):
         if not after.bot_channels:
             lines.append(_no_bot_channel_warning(after))
         await _send(ctx, self._changed('Bot channel removed', lines))
+
+    @access.command(  # type: ignore[arg-type]
+        name='role', brief='Choose a role the bot gives'
+    )
+    @app_commands.describe(
+        which='The rank, or duel or vc for the ping roles',
+        role='The role to give; the one named after it again if left out',
+    )
+    async def role(
+        self,
+        ctx: commands.Context[Any],
+        which: RoleChoice,
+        role: discord.Role | None = _OPTIONAL_ROLE,
+    ) -> None:
+        """Choose the role the bot gives for a Codeforces rank, or for duel or
+        virtual contest pings, or leave the role out to go back to the one
+        named after it, such as Expert.
+
+        Until you choose, the bot takes the one role with that name, and keeps
+        it even if it is renamed; with several, it gives none. The role must
+        be below the bot's highest role, not managed by Discord or one of
+        TLE's, and grant no moderation permission.
+
+        Examples:
+            /access role which:expert role:@Experts
+            ;access role duel @Duelists
+            /access role which:expert
+        """
+        guild = _guild(ctx)
+        spec = bot_roles.BY_WHICH[which]
+        user_db: Any = getattr(self.bot, 'user_db', None)
+        label = spec.label
+        try:
+            if user_db is None:
+                raise db.DatabaseDisabledError
+            stored = await user_db.get_bot_roles(guild.id)
+        except db.DatabaseDisabledError:
+            raise AccessCogError(ROLE_NOT_STORED_TEXT) from None
+        name = markdown.code(spec.name)
+        if role is None:
+            if spec.key not in stored:
+                text = ROLE_NAME_UNCHANGED_TEXT.format(label=label, name=name)
+                await _send(ctx, _unchanged([text]))
+                return
+            await user_db.clear_bot_role(guild.id, spec.key)
+            _log_change(ctx, guild, f'cleared the role for {spec.key}')
+            try:
+                chosen = await bot_roles.choose_role(guild, spec, user_db, adopt=False)
+                found = chosen.mention
+            except bot_roles.RoleChoiceError as error:
+                chosen = None
+                if error.kind == 'missing':
+                    found = 'no role has that name yet'
+                elif error.kind == 'shared':
+                    found = (
+                        f'{error.count} roles have that name, so I give none until '
+                        'you choose one'
+                    )
+                else:
+                    found = str(error)
+            lines = [ROLE_CLEARED_TEXT.format(label=label, name=name, found=found)]
+            lines += _left_on_members(guild, stored[spec.key], chosen)
+            await _send(ctx, _role_changed('Role chosen by name', lines))
+            return
+        if stored.get(spec.key) == role.id:
+            text = ROLE_UNCHANGED_TEXT.format(label=label, role=role.mention)
+            await _send(ctx, _unchanged([text]))
+            return
+        problem = _role_problem(spec, role, guild.me)
+        if problem is not None:
+            raise AccessCogError(
+                ROLE_REFUSED_TEXT.format(
+                    role=role.mention,
+                    problem=problem.text,
+                    fix=_role_fix(problem, spec),
+                )
+            )
+        for other in bot_roles.SPECS:
+            if other != spec and stored.get(other.key) == role.id:
+                raise AccessCogError(
+                    ROLE_TAKEN_TEXT.format(role=role.mention, other=other.label)
+                )
+        try:
+            before: discord.Role | None = await bot_roles.choose_role(
+                guild, spec, user_db, adopt=False, stored=stored
+            )
+        except bot_roles.RoleChoiceError:
+            before = None
+        await user_db.set_bot_role(guild.id, spec.key, role.id)
+        _log_change(ctx, guild, f'set the role for {spec.key} to {role.id}')
+        lines = [ROLE_SET_TEXT.format(label=label, role=role.mention)]
+        if spec in bot_roles.RANK_SPECS.values():
+            lines.append(ROLE_TAKES_EFFECT_TEXT)
+        if before is not None:
+            lines += _left_on_members(guild, before.id, role)
+        await _send(ctx, _role_changed('Role chosen', lines))
 
     @access.command(  # type: ignore[arg-type]
         name='staff-channel', brief='Set or clear the staff channel'
@@ -892,6 +1050,130 @@ def _unchanged(lines: Sequence[str]) -> discord.Embed:
     return embed
 
 
+def _role_changed(title: str, lines: Sequence[str]) -> discord.Embed:
+    embed = discord_common.embed_success(_fit('\n'.join(lines), _DESCRIPTION_LIMIT))
+    embed.title = title
+    return embed
+
+
+def _left_on_members(
+    guild: discord.Guild, old_id: int, now: discord.Role | None
+) -> list[str]:
+    """A warning that members keep the role ``old_id``, once another is
+    chosen in its place, or none if it is gone or chosen again.
+    """
+    old = guild.get_role(old_id)
+    if old is None or (now is not None and now.id == old.id):
+        return []
+    return [ROLE_LEFT_ON_MEMBERS_TEXT.format(old=old.mention)]
+
+
+def _role_problem(
+    spec: bot_roles.RoleSpec, role: discord.Role, me: discord.Member
+) -> discord_common.RoleProblem | None:
+    """Why the bot must not give ``role`` for ``spec``, or None: the ping
+    roles, which members give themselves, are checked more strictly.
+    """
+    problem = discord_common.chosen_role_problem(role, me)
+    if problem is None and spec in (bot_roles.DUEL, bot_roles.VC):
+        text = discord_common.self_assignable_problem(role, me)
+        if text is not None:
+            problem = discord_common.RoleProblem('permissions', text)
+    return problem
+
+
+def _role_fix(problem: discord_common.RoleProblem, spec: bot_roles.RoleSpec) -> str:
+    """What fixes ``problem`` with the role chosen for ``spec``."""
+    choose = f'`/access role {spec.which}`'
+    if problem.kind == 'above':
+        return 'Move my role above it in Server Settings → Roles.'
+    if problem.kind == 'permissions':
+        return f'Remove those permissions from it, or choose another with {choose}.'
+    if problem.kind == 'discord':
+        return 'Give me the Manage Roles permission.'
+    return f'Choose another with {choose}.'
+
+
+async def _role_lines(guild: discord.Guild, user_db: Any) -> tuple[list[str], int]:
+    """/access show's lines for the roles the bot gives, each with what is
+    wrong and its fix, and how many can't be given now. A role that doesn't
+    exist yet isn't counted: a server may not use it.
+    """
+    stored = {} if user_db is None else await bot_roles.stored_roles(guild, user_db)
+    lines: list[str] = []
+    missing: list[str] = []
+    problems = 0
+    for spec in bot_roles.SPECS:
+        label = f'**{spec.label[:1].upper()}{spec.label[1:]}**'
+        name = markdown.code(spec.name)
+        choose = f'`/access role {spec.which}`'
+        try:
+            role = await bot_roles.choose_role(
+                guild, spec, user_db, adopt=False, stored=stored
+            )
+        except bot_roles.RoleChoiceError as error:
+            if error.kind == 'missing':
+                missing.append(name)
+            elif error.kind == 'shared':
+                problems += 1
+                lines.append(
+                    f'{label}: none, as {error.count} roles are named {name}. '
+                    f'Choose one with {choose}.'
+                )
+            else:
+                problems += 1
+                other = '' if error.other is None else error.other.label
+                lines.append(
+                    f'{label}: none, as the role named {name} is the role for '
+                    f'{other}. Choose one with {choose}.'
+                )
+            continue
+        problem = _role_problem(spec, role, guild.me)
+        if problem is None:
+            lines.append(f'{label}: {role.mention}')
+            continue
+        problems += 1
+        lines.append(
+            f"{label}: {role.mention}, which I can't give: {problem.text}. "
+            f'{_role_fix(problem, spec)}'
+        )
+    line, trouble = _trusted_role_line(guild)
+    lines.append(line)
+    if missing:
+        lines.append(
+            f'**None yet** for {", ".join(missing)}: create a role with the name, '
+            'or choose one with `/access role`.'
+        )
+    return lines, problems + trouble
+
+
+def _trusted_role_line(guild: discord.Guild) -> tuple[str, int]:
+    """/access show's line for the trusted role, which `.env` names, and
+    whether it can't be given now.
+    """
+    label = '**Trusted** (`TLE_TRUSTED`)'
+    setting = constants.TLE_TRUSTED
+    role = discord_common.only_role(guild, setting)
+    if role is None:
+        if discord_common.shares_its_name(guild, setting):
+            # Not counted: the warnings about TLE's roles say so already.
+            return (
+                f'{label}: none, as several roles have its name. Set '
+                "`TLE_TRUSTED` in `.env` to the role's ID.",
+                0,
+            )
+        return f'{label}: none in this server.', 0
+    problem = discord_common.grantable_problem(role, guild.me)
+    if problem is None:
+        return f'{label}: {role.mention}', 0
+    fix = (
+        'Move my role above it in Server Settings → Roles.'
+        if problem.kind == 'above'
+        else 'Fix it, or set `TLE_TRUSTED` in `.env` to another role.'
+    )
+    return f"{label}: {role.mention}, which I can't give: {problem.text}. {fix}", 1
+
+
 def _log_change(ctx: commands.Context[Any], guild: discord.Guild, what: str) -> None:
     logger.info('Member %d in guild %d %s', ctx.author.id, guild.id, what)
 
@@ -1209,16 +1491,34 @@ def _settings_pages(
     guild: discord.Guild,
     settings: GuildAccess,
     rated_vc: int | None,
+    roles: tuple[list[str], int] | None = None,
 ) -> list[paginator.Page]:
-    """/access show's pages: the settings and their warnings, and the limits on
-    further pages if they don't fit on the first.
+    """/access show's pages: the settings and their warnings, the limits on
+    further pages if they don't fit on the first, and last, the roles the bot
+    gives (``roles``, from ``_role_lines``).
     """
     warnings = _warnings(service, guild, settings, rated_vc)
+    role_lines: list[str] = []
+    if roles is not None:
+        role_lines, problems = roles
+        if problems:
+            warnings.append(ROLE_PROBLEMS_WARNING.format(count=problems))
+        if not guild.me.guild_permissions.manage_roles:
+            warnings.append(NO_MANAGE_ROLES_WARNING)
     embed = discord.Embed(
         title='Access settings', description='\n'.join(warnings) or None
     )
+    # The roles, in a field if they fit, else on pages of their own at the end.
+    role_pages: list[paginator.Page] = []
+    roles_text = '\n'.join(role_lines)
+    if roles_text and len(roles_text) > _FIELD_LIMIT:
+        role_pages = [
+            (None, discord.Embed(title=ROLES_PAGE_TITLE, description=chunk))
+            for chunk in _chunks(role_lines, _DESCRIPTION_LIMIT)
+        ]
+        roles_text = 'on the last pages'
     if settings.broken:
-        return [(None, embed)]
+        return [(None, embed), *role_pages]
     embed.add_field(
         name='Bot channels', value=_channels_text(settings.bot_channels), inline=False
     )
@@ -1229,20 +1529,22 @@ def _settings_pages(
         inline=False,
     )
     embed.add_field(name='Developer role', value=_developer_role(guild), inline=False)
+    if roles_text:
+        embed.add_field(name=ROLES_PAGE_TITLE, value=roles_text, inline=False)
     lines = [
         _limit_line(bot, key, settings.limits[key]) for key in sorted(settings.limits)
     ]
     limits = '\n'.join(lines) or 'none'
     if len(limits) <= _FIELD_LIMIT:
         embed.add_field(name='Limits', value=limits, inline=False)
-        return [(None, embed)]
+        return [(None, embed), *role_pages]
     embed.add_field(
         name='Limits', value=f'{len(lines)}, on the next pages', inline=False
     )
     pages: list[paginator.Page] = [(None, embed)]
     for chunk in _chunks(lines, _DESCRIPTION_LIMIT):
         pages.append((None, discord.Embed(title='Limits', description=chunk)))
-    return pages
+    return [*pages, *role_pages]
 
 
 def _chunks(lines: Sequence[str], limit: int) -> list[str]:
