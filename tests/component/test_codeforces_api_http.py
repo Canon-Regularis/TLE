@@ -570,6 +570,15 @@ class TestRefusals:
         assert posted(logs) == []
         assert 'Handle gone_0000 not found, dropping it.' in lines(logs, logging.INFO)
 
+    async def test_an_answer_that_does_not_match_the_handles_asked_for_raises(
+        self, codeforces: FakeCodeforces
+    ) -> None:
+        # One user for two handles: which is whose can't be told.
+        codeforces.script(answer(fixture('user_info.json')))
+
+        with pytest.raises(ValueError):
+            await cf.resolve_redirects(['tourist_2025', 'petr'], skip_filter=True)
+
 
 # --- Answers to retry ---
 

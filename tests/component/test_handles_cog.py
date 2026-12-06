@@ -4,7 +4,9 @@ The access rules alone decide who may use each command, so the cog has no
 checks of its own. Slow commands answer within Discord's 3 seconds by typing
 first. Mistyped choices get the choices, the self-service ping roles are
 checked before they are handed out, and replies never name a role or an id.
-A member who joins while Codeforces fails is only logged.
+A member who joins while Codeforces fails is only logged. A rank update
+updates every member it can, logs each it can't, and posts the rank changes
+all the same; one server's failure stops no other.
 
 The cog reads and writes a real in-memory user database (the ``user_db``
 fixture). Discord is mocked, and Codeforces is patched, so no test reaches
@@ -28,7 +30,12 @@ from discord.ext.commands.view import StringView
 
 from tests.dbfaults import fails_cleanly_at_every_statement
 from tle import constants
-from tle.util import codeforces_api as cf, codeforces_common as cf_common, oauth
+from tle.util import (
+    codeforces_api as cf,
+    codeforces_common as cf_common,
+    events,
+    oauth,
+)
 from tle.util.cache import ContestNotFound
 from tle.util.db.user_db_conn import UserDbConn
 from tle.util.discord_common import NOT_IN_A_THREAD_MESSAGE
@@ -368,26 +375,56 @@ async def test_roleupdate_now_types_while_it_asks_codeforces(
     ]
 
 
-async def test_roleupdate_now_names_the_rank_roles_the_server_lacks(
-    handles: ModuleType,
+async def test_roleupdate_now_updates_the_others_and_says_which_it_could_not(
     cog: Any,
     ctx: MagicMock,
     user_db: UserDbConn,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    await link(user_db)
-    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Other_Coder')
-    make_member(ctx.guild, OTHER_MEMBER_ID)
-    users = [codeforces_user(rating=1700), codeforces_user('Other_Coder', 2100)]
-    monkeypatch.setattr(cf.user, 'info', AsyncMock(return_value=users))
+    guild = ctx.guild
+    roles = rank_roles(guild, 'Specialist', 'Pupil')
+    ranked = {
+        'Expert_One': 1700,  # no role for Expert
+        'Master_One': 2150,  # no role for Master
+        'Refused_One': 1500,
+        'Gone_One': 1500,
+        'Pupil_One': 1300,
+    }
+    members = await linked_members(user_db, guild, ranked)
+    members['Refused_One'].add_roles.side_effect = forbidden()
+    codeforces = CodeforcesUsers(ranked, gone={'Gone_One'})
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+
+    await type(cog).now.callback(cog, ctx)
+
+    assert members['Pupil_One'].roles == [roles['Pupil']]
+    [embed] = [call.kwargs['embed'] for call in ctx.send.await_args_list]
+    assert embed.description == (
+        'Updated the rank role of 1 of 5 members with a linked handle. Not updated:\n'
+        '- 2 members whose rank has no role here: `Expert`, `Master`. Add a role '
+        'named after each rank, then try again.\n'
+        '- 1 member that Discord refused: my highest role must be above the rank '
+        'roles, and I need the Manage Roles permission.\n'
+        '- 1 member whose handle Codeforces no longer has.'
+    )
+    # The reply tells someone who can fix it: no warning.
+    assert warned(caplog) == []
+
+
+async def test_roleupdate_now_without_linked_members_says_so(
+    handles: ModuleType, cog: Any, ctx: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    info = AsyncMock()
+    monkeypatch.setattr(cf.user, 'info', info)
 
     with pytest.raises(handles.HandleCogError) as raised:
         await type(cog).now.callback(cog, ctx)
 
     assert str(raised.value) == (
-        'This server has no role for the ranks `Expert`, `Master`. Add a role '
-        'named after each rank, then try again.'
+        'No member of this server has linked a Codeforces handle.'
     )
+    info.assert_not_awaited()
 
 
 # Handles
@@ -491,34 +528,46 @@ async def test_a_linked_member_who_joins_gets_their_rank_role(
     expert = make_role(guild, EXPERT_ROLE_ID, 'Expert', position=2)
     guild.roles = [*guild.roles, expert]
     await link(user_db)
+    await user_db.enable_auto_role_update(GUILD_ID)
     info = AsyncMock(return_value=[codeforces_user(rating=1700)])
     monkeypatch.setattr(cf.user, 'info', info)
 
     await cog.on_member_join(member)
 
-    info.assert_awaited_once_with(handles=(HANDLE,))
+    info.assert_awaited_once_with(handles=[HANDLE])
     assert member.roles == [expert]
 
 
-@pytest.mark.parametrize(
-    'error',
-    [
-        # Codeforces down, after the client's tries.
-        cf.ClientError(),
-        # The account renamed or deleted since it was linked.
-        cf.HandleNotFoundError(f'handles: User with handle {HANDLE} not found', HANDLE),
-    ],
-    ids=['codeforces-down', 'account-gone'],
-)
+async def test_a_member_who_joins_where_updates_are_off_gets_no_rank_role(
+    cog: Any,
+    guild: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rank_roles(guild, 'Expert')
+    await link(user_db)
+    info = AsyncMock(return_value=[codeforces_user(rating=1700)])
+    monkeypatch.setattr(cf.user, 'info', info)
+
+    await cog.on_member_join(member)
+
+    # The server manages rank roles itself.
+    info.assert_not_awaited()
+    assert member.roles == []
+
+
 async def test_a_member_who_joins_while_codeforces_fails_is_only_logged(
     cog: Any,
     member: MagicMock,
     user_db: UserDbConn,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    error: cf.CodeforcesApiError,
 ) -> None:
+    # Codeforces down, after the client's tries.
+    error = cf.ClientError()
     await link(user_db)
+    await user_db.enable_auto_role_update(GUILD_ID)
     monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=error))
 
     with caplog.at_level(logging.INFO):
@@ -544,6 +593,7 @@ async def test_a_bug_when_a_member_joins_is_still_raised(
     cog: Any, member: MagicMock, user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await link(user_db)
+    await user_db.enable_auto_role_update(GUILD_ID)
     monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=KeyError('rating')))
 
     with pytest.raises(KeyError):
@@ -567,6 +617,7 @@ async def test_only_a_bug_when_a_member_joins_reaches_discords_handler(
     # discord.py logs an event's exception as an error, with its traceback,
     # which the log channel posts.
     await link(user_db)
+    await user_db.enable_auto_role_update(GUILD_ID)
     monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=error))
 
     with caplog.at_level(logging.INFO):
@@ -1200,4 +1251,523 @@ async def test_handle_grandfather_reports_what_it_did(cog: Any, ctx: MagicMock) 
         '- Joined on or after 21 April 2025, or unknown: 1\n'
         '- Could not be made trusted: 0\n'
         '- In purgatory: 1\n'
+    )
+
+
+# Rank updates: each member and each server on its own
+
+OTHER_GUILD_ID = GUILD_ID + 1
+RANKUP_CHANNEL_ID = CHANNEL_ID + 1
+RANK_ROLE_IDS = iter(range(1_400_000_000_000_000_100, 1_400_000_000_000_001_000))
+MEMBER_IDS = iter(range(1_200_000_000_000_000_100, 1_200_000_000_000_001_000))
+CONTEST = cf.Contest(
+    id=CONTEST_ID,
+    name='Codeforces Round 1950',
+    startTimeSeconds=1_700_000_000,
+    durationSeconds=7200,
+    type='CF',
+    phase='FINISHED',
+    preparedBy=None,
+)
+
+
+def rank_roles(guild: MagicMock, *names: str) -> dict[str, discord.Role]:
+    """Roles named after the ranks ``names``, below the bot's, in ``guild``."""
+    roles = {
+        name: make_role(guild, next(RANK_ROLE_IDS), name, position=2) for name in names
+    }
+    guild.roles = [*guild.roles, *roles.values()]
+    return roles
+
+
+async def linked_members(
+    user_db: UserDbConn, guild: MagicMock, handles: Any
+) -> dict[str, MagicMock]:
+    """A member of ``guild`` for each of ``handles``, linked to it, by handle."""
+    members = {}
+    for handle in handles:
+        member = make_member(guild, next(MEMBER_IDS))
+        await user_db.set_handle(member.id, guild.id, handle)
+        members[handle] = member
+    return members
+
+
+def forbidden() -> discord.Forbidden:
+    return discord.Forbidden(
+        MagicMock(status=403, reason='Forbidden'), 'Missing Permissions'
+    )
+
+
+class CodeforcesUsers:
+    """Codeforces' answers to user.info: each handle's account, with its
+    rating; a handle in ``gone`` is refused, as Codeforces does, and one in
+    ``renamed`` is answered under its new handle. Each request is recorded.
+    """
+
+    def __init__(
+        self,
+        ratings: dict[str, int],
+        *,
+        gone: set[str] = frozenset(),
+        renamed: dict[str, str] | None = None,
+        errors: dict[str, Exception] | None = None,
+    ) -> None:
+        self.ratings = ratings
+        self.gone = gone
+        self.renamed = renamed or {}
+        self.errors = errors or {}
+        self.requests: list[list[str]] = []
+
+    async def info(self, *, handles: Any) -> list[cf.User]:
+        handles = list(handles)
+        self.requests.append(handles)
+        for handle in handles:
+            if handle in self.errors:
+                raise self.errors[handle]
+            if handle in self.gone:
+                raise cf.HandleNotFoundError(
+                    f'handles: User with handle {handle} not found', handle
+                )
+        return [
+            codeforces_user(self.renamed.get(handle, handle), self.ratings.get(handle))
+            for handle in handles
+        ]
+
+
+def change(handle: str, old: int, new: int) -> cf.RatingChange:
+    return cf.RatingChange(
+        contestId=CONTEST_ID,
+        contestName=CONTEST.name,
+        handle=handle,
+        rank=1,
+        ratingUpdateTimeSeconds=1_700_010_000,
+        oldRating=old,
+        newRating=new,
+    )
+
+
+async def rankup_channel(user_db: UserDbConn, guild: MagicMock) -> MagicMock:
+    """The channel where ``guild`` posts rank changes; posts are recorded."""
+    channel = MagicMock(spec=discord.TextChannel, id=RANKUP_CHANNEL_ID + guild.id)
+    channel.send = AsyncMock()
+    guild.get_channel.side_effect = {channel.id: channel}.get
+    await user_db.set_rankup_channel(guild.id, channel.id)
+    return channel
+
+
+def other_guild() -> MagicMock:
+    """Another server, with the same make-up as ``guild``."""
+    guild = MagicMock(spec=discord.Guild, id=OTHER_GUILD_ID)
+    guild.name = 'Other Server'
+    guild.default_role = make_role(guild, OTHER_GUILD_ID, '@everyone', position=0)
+    guild.channels = []
+    guild.roles = [guild.default_role]
+    guild.me = MagicMock(spec=discord.Member)
+    guild.me.top_role = make_role(
+        guild, BOT_ROLE_ID + 1, 'TLE', position=BOT_POSITION, permissions=EVERYONE
+    )
+    guild._members = {}
+    guild.get_member.side_effect = guild._members.get
+    return guild
+
+
+async def after_contest(
+    cog: Any, bot: MagicMock, guilds: list[MagicMock], changes: list[cf.RatingChange]
+) -> None:
+    """Run the update that follows the rating changes of CONTEST."""
+    bot.guilds = guilds
+    bot.cf_cache = MagicMock()
+    bot.cf_cache.rating_changes_cache.get_rating_changes_for_handle = AsyncMock(
+        return_value=[None, None]
+    )
+    event = events.RatingChangesUpdate(contest=CONTEST, rating_changes=changes)
+    await type(cog)._on_rating_changes.func(cog, event)
+
+
+def records(caplog: pytest.LogCaptureFixture, cog: Any) -> list[tuple[int, str, bool]]:
+    """The cog's log records: level, text, and whether it has a traceback."""
+    return [
+        (record.levelno, record.getMessage(), record.exc_info is not None)
+        for record in caplog.records
+        if record.name == cog.logger.name
+    ]
+
+
+async def test_an_unknown_handle_is_logged_and_the_others_still_get_their_roles(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    roles = rank_roles(guild, 'Expert', 'Specialist')
+    members = await linked_members(user_db, guild, ['Alice_E', 'Gone_G', 'Carol_S'])
+    await user_db.enable_auto_role_update(GUILD_ID)
+    channel = await rankup_channel(user_db, guild)
+    # Gone_G's account is gone, and Carol_S's renamed: Codeforces answers it
+    # under its new handle, so only the handle asked for tells whose it is.
+    codeforces = CodeforcesUsers(
+        {'Alice_E': 1700, 'Carol_S': 1500},
+        gone={'Gone_G'},
+        renamed={'Carol_S': 'Carol_New'},
+    )
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await after_contest(
+        cog,
+        bot,
+        [guild],
+        [change('Alice_E', 1600, 1700), change('Carol_S', 1450, 1500)],
+    )
+
+    # Asked again without the handle Codeforces doesn't know.
+    assert codeforces.requests == [
+        ['Alice_E', 'Carol_S', 'Gone_G'],
+        ['Alice_E', 'Carol_S'],
+    ]
+    assert members['Alice_E'].roles == [roles['Expert']]
+    assert members['Carol_S'].roles == [roles['Specialist']]
+    assert members['Gone_G'].roles == []
+    gone = members['Gone_G'].id
+    assert records(caplog, cog) == [
+        (
+            logging.INFO,
+            f'Rank role of member {gone} (Gone_G) in server Test Server '
+            f'({GUILD_ID}) not updated: handle not found',
+            False,
+        ),
+        (
+            logging.WARNING,
+            f'Server Test Server ({GUILD_ID}): 1 rank role not updated: handle not '
+            'found for 1.',
+            False,
+        ),
+        (
+            logging.INFO,
+            f'Rank update for contest {CONTEST_ID} finished in 1 servers.',
+            False,
+        ),
+    ]
+    channel.send.assert_awaited_once()
+
+
+async def test_a_member_discord_refuses_is_logged_and_the_others_and_the_post_go_on(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    roles = rank_roles(guild, 'Expert')
+    members = await linked_members(user_db, guild, ['Alice_E', 'Bob_E'])
+    members['Alice_E'].add_roles.side_effect = forbidden()
+    await user_db.enable_auto_role_update(GUILD_ID)
+    channel = await rankup_channel(user_db, guild)
+    monkeypatch.setattr(
+        cf.user, 'info', CodeforcesUsers({'Alice_E': 1700, 'Bob_E': 1700}).info
+    )
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await after_contest(cog, bot, [guild], [change('Bob_E', 1500, 1700)])
+
+    assert members['Bob_E'].roles == [roles['Expert']]
+    refused = members['Alice_E'].id
+    assert records(caplog, cog)[:2] == [
+        (
+            logging.INFO,
+            f'Rank role of member {refused} (Alice_E) in server Test Server '
+            f'({GUILD_ID}) not updated: refused by Discord (Missing Permissions)',
+            False,
+        ),
+        (
+            logging.WARNING,
+            f'Server Test Server ({GUILD_ID}): 1 rank role not updated: refused by '
+            'Discord (Missing Permissions) for 1.',
+            False,
+        ),
+    ]
+    channel.send.assert_awaited_once()
+
+
+async def test_a_rank_without_a_role_is_logged_and_the_others_still_get_theirs(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    roles = rank_roles(guild, 'Expert')
+    members = await linked_members(user_db, guild, ['Master_M', 'Bob_E'])
+    await user_db.enable_auto_role_update(GUILD_ID)
+    channel = await rankup_channel(user_db, guild)
+    monkeypatch.setattr(
+        cf.user, 'info', CodeforcesUsers({'Master_M': 2150, 'Bob_E': 1700}).info
+    )
+    caplog.set_level(logging.WARNING, logger=cog.logger.name)
+
+    await after_contest(cog, bot, [guild], [change('Master_M', 2000, 2150)])
+
+    assert members['Master_M'].roles == []
+    assert members['Bob_E'].roles == [roles['Expert']]
+    assert records(caplog, cog) == [
+        (
+            logging.WARNING,
+            f'Server Test Server ({GUILD_ID}): 1 rank role not updated: no role for '
+            'rank Master for 1.',
+            False,
+        )
+    ]
+    channel.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ('error', 'level', 'traceback'),
+    [
+        (KeyError('rating'), logging.ERROR, True),
+        (cf.ClientError(), logging.INFO, False),
+    ],
+    ids=['bug', 'codeforces-down'],
+)
+async def test_an_error_in_one_of_two_servers_leaves_the_other_updated(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    level: int,
+    traceback: bool,
+) -> None:
+    rank_roles(guild, 'Expert')
+    await linked_members(user_db, guild, ['Broken_B'])
+    elsewhere = other_guild()
+    roles = rank_roles(elsewhere, 'Expert')
+    members = await linked_members(user_db, elsewhere, ['Bob_E'])
+    for server in (GUILD_ID, OTHER_GUILD_ID):
+        await user_db.enable_auto_role_update(server)
+    channels = [await rankup_channel(user_db, server) for server in (guild, elsewhere)]
+    codeforces = CodeforcesUsers({'Bob_E': 1700}, errors={'Broken_B': error})
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await after_contest(
+        cog,
+        bot,
+        [guild, elsewhere],
+        [change('Broken_B', 1500, 1600), change('Bob_E', 1500, 1700)],
+    )
+
+    # The other server is updated, and both post their rank changes.
+    assert members['Bob_E'].roles == [roles['Expert']]
+    for channel in channels:
+        channel.send.assert_awaited_once()
+    failed = [entry for entry in records(caplog, cog) if 'Test Server' in entry[1]]
+    text = (
+        f'Rank roles of server Test Server ({GUILD_ID}) not updated after contest '
+        f'{CONTEST_ID}'
+    )
+    if traceback:
+        assert failed == [(level, text, True)]
+        [record] = [r for r in caplog.records if r.exc_info is not None]
+        assert record.exc_info[1] is error
+    else:
+        assert failed == [(level, f'{text}: {error!r}', False)]
+    assert records(caplog, cog)[-1] == (
+        logging.INFO,
+        f'Rank update for contest {CONTEST_ID} finished in 2 servers.',
+        False,
+    )
+
+
+async def test_rank_changes_discord_refuses_to_post_are_warned(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await linked_members(user_db, guild, ['Bob_E'])
+    channel = await rankup_channel(user_db, guild)
+    channel.send.side_effect = forbidden()
+    caplog.set_level(logging.WARNING, logger=cog.logger.name)
+
+    await after_contest(cog, bot, [guild], [change('Bob_E', 1500, 1700)])
+
+    [(level, text, traceback)] = records(caplog, cog)
+    assert (level, traceback) == (logging.WARNING, False)
+    assert text.startswith(
+        f'Rank changes of contest {CONTEST_ID} not posted in server Test Server '
+        f'({GUILD_ID}): Forbidden('
+    )
+
+
+async def test_rank_changes_for_a_channel_that_is_gone_are_warned(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await linked_members(user_db, guild, ['Bob_E'])
+    await user_db.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
+    guild.get_channel.side_effect = {}.get
+    caplog.set_level(logging.WARNING, logger=cog.logger.name)
+
+    await after_contest(cog, bot, [guild], [change('Bob_E', 1500, 1700)])
+
+    assert records(caplog, cog) == [
+        (
+            logging.WARNING,
+            f'Rank changes of contest {CONTEST_ID} not posted in server Test Server '
+            f'({GUILD_ID}): its channel {RANKUP_CHANNEL_ID} is gone.',
+            False,
+        )
+    ]
+
+
+async def test_a_server_with_automatic_updates_off_only_gets_the_post(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rank_roles(guild, 'Expert')
+    members = await linked_members(user_db, guild, ['Bob_E'])
+    channel = await rankup_channel(user_db, guild)
+    info = AsyncMock()
+    monkeypatch.setattr(cf.user, 'info', info)
+
+    await after_contest(cog, bot, [guild], [change('Bob_E', 1500, 1700)])
+
+    info.assert_not_awaited()
+    assert members['Bob_E'].roles == []
+    channel.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize('trouble', ['gone', 'no role', 'refused'])
+async def test_a_member_who_joins_but_cannot_get_a_rank_role_is_logged(
+    live_bot: commands.Bot,
+    guild: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    trouble: str,
+) -> None:
+    await link(user_db)
+    await user_db.enable_auto_role_update(GUILD_ID)
+    if trouble != 'no role':
+        rank_roles(guild, 'Expert')
+    if trouble == 'refused':
+        member.add_roles.side_effect = forbidden()
+    codeforces = CodeforcesUsers(
+        {HANDLE: 1700}, gone={HANDLE} if trouble == 'gone' else set()
+    )
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+    reason = {
+        'gone': 'handle not found',
+        'no role': 'no role for rank Expert',
+        'refused': 'refused by Discord (Missing Permissions)',
+    }[trouble]
+
+    with caplog.at_level(logging.INFO):
+        live_bot.dispatch('member_join', member)
+        await asyncio.gather(
+            *(
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name().startswith('discord.py:')
+            )
+        )
+
+    cog = live_bot.get_cog('Handles')
+    assert records(caplog, cog) == [
+        (
+            logging.INFO,
+            f'Rank role of member {MEMBER_ID} ({HANDLE}) in server Test Server '
+            f'({GUILD_ID}) not updated: {reason}',
+            False,
+        ),
+        (
+            logging.WARNING,
+            f'Server Test Server ({GUILD_ID}): 1 rank role not updated: {reason} '
+            'for 1.',
+            False,
+        ),
+    ]
+    # Nothing reaches discord.py's handler, which would post a traceback.
+    assert [record.name for record in warned(caplog)] == [cog.logger.name]
+    assert member.roles == []
+
+
+async def test_a_bug_while_updating_a_member_is_logged_with_its_traceback(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rank_roles(guild, 'Expert')
+    members = await linked_members(user_db, guild, ['Bob_E'])
+    bug = KeyError('role')
+    members['Bob_E'].add_roles.side_effect = bug
+    await user_db.enable_auto_role_update(GUILD_ID)
+    channel = await rankup_channel(user_db, guild)
+    monkeypatch.setattr(cf.user, 'info', CodeforcesUsers({'Bob_E': 1700}).info)
+    caplog.set_level(logging.WARNING, logger=cog.logger.name)
+
+    await after_contest(cog, bot, [guild], [change('Bob_E', 1500, 1700)])
+
+    # Not taken for Discord's refusal: a bug, with its traceback.
+    assert records(caplog, cog) == [
+        (
+            logging.ERROR,
+            f'Rank roles of server Test Server ({GUILD_ID}) not updated after '
+            f'contest {CONTEST_ID}',
+            True,
+        )
+    ]
+    [record] = [r for r in caplog.records if r.exc_info is not None]
+    assert record.exc_info[1] is bug
+    channel.send.assert_awaited_once()
+
+
+async def test_roleupdate_now_counts_members_discord_failed_for(
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    roles = rank_roles(ctx.guild, 'Expert')
+    members = await linked_members(user_db, ctx.guild, ['Alice_E', 'Bob_E'])
+    down = discord.HTTPException(MagicMock(status=503, reason='Unavailable'), 'down')
+    members['Alice_E'].add_roles.side_effect = down
+    ratings = {'Alice_E': 1700, 'Bob_E': 1700}
+    monkeypatch.setattr(cf.user, 'info', CodeforcesUsers(ratings).info)
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await type(cog).now.callback(cog, ctx)
+
+    # Not taken for a refusal, and the next member is updated all the same.
+    assert members['Bob_E'].roles == [roles['Expert']]
+    assert records(caplog, cog) == [
+        (
+            logging.INFO,
+            f'Rank role of member {members["Alice_E"].id} (Alice_E) in server Test '
+            f'Server ({GUILD_ID}) not updated: Discord failed (503 down)',
+            False,
+        )
+    ]
+    [embed] = [call.kwargs['embed'] for call in ctx.send.await_args_list]
+    assert embed.description == (
+        'Updated the rank role of 1 of 2 members with a linked handle. Not updated:\n'
+        '- 1 member as Discord failed. Try again later.'
     )

@@ -127,6 +127,12 @@ of the month and contest results plan their own posts, but publish the same way.
 `ContestCache` sends `ContestListRefresh`, which wakes the caches of rating changes
 and ranklists, and the timers of `;remind`. New rating changes send
 `RatingChangesUpdate`, which updates rank roles and starts KCPC's results posts.
+Each server's rank roles are updated, and its rank changes posted, on their own: a
+failure in one step or one server stops neither the other step nor another server.
+Members are matched to Codeforces' accounts by the handle asked for, as Codeforces
+answers a renamed account under its new handle. A member whose handle is gone, whose
+rank has no role, or whom Discord refuses is logged at INFO and skipped, with one
+warning for the server; a bug is logged with its traceback.
 
 ### Data
 

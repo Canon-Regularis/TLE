@@ -52,6 +52,14 @@ everything.
   `/handle refer`, `;handle grandfather` and a handle rated 1900 or more
   before 11 September 2024 give it. Rank roles are named after Codeforces
   ranks, such as Expert.
+- **Rank roles.** With `/roleupdate auto on`, the bot updates every linked
+  member's rank role after each rated round, and gives a linked member who
+  rejoins theirs; with it off, members keep their rank roles until
+  `/roleupdate now`. A member it can't update, as their rank has no role,
+  Discord refuses, or Codeforces no longer has their handle, is skipped, and
+  the others are updated all the same. `/roleupdate now` says how many it
+  couldn't update, and why; after a round, the log gets one warning for each
+  server. The rank changes are posted either way.
 - **Ranklists.** Codeforces' public standings list only official
   contestants, and in some rounds, such as Div. 2, Div. 3 and Educational
   rounds, only those it trusts, ranked among themselves. So until a
