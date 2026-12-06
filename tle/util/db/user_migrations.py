@@ -447,6 +447,20 @@ async def _keep_the_posts_of_rated_vcs(db: Database) -> None:
     )
 
 
+async def _remember_the_roles_the_bot_gives(db: Database) -> None:
+    """The role each server chose for each purpose, such as rank Expert or
+    duel pings, by ID: a role renamed stays chosen.
+    """
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS bot_role (
+            guild_id TEXT NOT NULL,
+            role_key TEXT NOT NULL,
+            role_id TEXT NOT NULL,
+            PRIMARY KEY (guild_id, role_key)
+        )
+    """)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
@@ -461,4 +475,5 @@ MIGRATIONS: tuple[Migration, ...] = (
         _keep_challenges_and_draw_offers,
     ),
     Migration(5, 'keep the posts of rated vcs', _keep_the_posts_of_rated_vcs),
+    Migration(6, 'remember the roles the bot gives', _remember_the_roles_the_bot_gives),
 )

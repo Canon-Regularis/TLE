@@ -1245,6 +1245,26 @@ class TestRatedVcPosts:
         ]
 
 
+class TestBotRoles:
+    async def test_a_server_keeps_a_role_for_each_purpose(self, user_db):
+        await user_db.set_bot_role(1, 'rank:expert', 11)
+        await user_db.set_bot_role(1, 'ping:duel', 12)
+        await user_db.set_bot_role(2, 'rank:expert', 21)
+        await user_db.set_bot_role(1, 'rank:expert', 13)  # chosen again
+
+        assert await user_db.get_bot_roles(1) == {'rank:expert': 13, 'ping:duel': 12}
+        assert await user_db.get_bot_roles(2) == {'rank:expert': 21}
+
+        assert await user_db.clear_bot_role(1, 'rank:expert') == 1
+        assert await user_db.clear_bot_role(1, 'rank:expert') == 0
+        assert await user_db.get_bot_roles(1) == {'ping:duel': 12}
+
+    async def test_adopting_keeps_the_first_choice(self, user_db):
+        assert await user_db.adopt_bot_role(1, 'rank:expert', 11) == 11
+        assert await user_db.adopt_bot_role(1, 'rank:expert', 12) == 11
+        assert await user_db.get_bot_roles(1) == {'rank:expert': 11}
+
+
 class TestHandleRace:
     async def test_two_members_linking_one_handle_at_once(self, user_db):
         results = await asyncio.gather(

@@ -183,6 +183,15 @@ handles that change, between attempts can't move a line from one part to another
 If it can't read the channel, it sends nothing and tries again later; if more than
 1000 messages came since, it gives up with a warning rather than risk a double post.
 
+The bot gives a role only through `discord_common.give_role`, which checks it first
+(`grantable_problem`: not @everyone, managed, at or above the bot, staff, or with a
+moderation permission); a test fails on any other `add_roles`. `bot_roles` chooses
+which role: rank and ping roles are kept by ID per server (`bot_role`, migration 6),
+first suggested by name, and the same choice serves linking, rank updates and the
+rank mentions in posts. `link_handle` checks the role before it saves anything; once
+the link is saved, a role Discord refuses only becomes `LinkResult.role_problem`,
+which each of the three link paths reports.
+
 ### Background work
 
 | | TLE: `tle/util/tasks.py` | KCPC: `core/scheduler.py` |
@@ -290,6 +299,9 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
 - **Event waits are one-shot.** An event sent while its task is running is missed.
 - **`tasks`, `codeforces_common` and `cache` import each other.** Import `tasks`
   lazily in `discord_common`.
+- **Give a role only with `discord_common.give_role`**, and choose rank and ping
+  roles with `bot_roles`, never by name: `tests/unit/test_role_grants.py` fails on
+  any other `add_roles`.
 - **A button must call `discord_common.button_allowed`** with its command's
   qualified name, which needs an access rule. No test enforces it.
 - **`allowed_mentions` blocks role and @everyone pings** unless a message allows them.

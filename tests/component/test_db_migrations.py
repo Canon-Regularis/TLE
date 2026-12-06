@@ -171,7 +171,8 @@ async def test_a_user_db_from_before_versions_keeps_its_data(tmp_path: Path) -> 
 
     await open_and_close(UserDbConn(str(path)))
 
-    assert contents(path) == before
+    # The tables the migrations added are empty.
+    assert contents(path) == {**before, 'bot_role': []}
     cache_path = tmp_path / 'cache.db'
     load(CACHE_DB_BEFORE_VERSIONS, cache_path)
     before = contents(cache_path)
@@ -359,8 +360,18 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         # The same shape, with the 4 columns of rated vcs: those finished
         # marked posted, the index.
         ('at version 4', user_migrations.MIGRATIONS[:5], 14),
+        # The table of the roles the bot gives.
+        ('at version 5', user_migrations.MIGRATIONS[:6], 5),
     ],
-    ids=['1 on an old file', '1 on a file just before versions', '2', '3', '4', '5'],
+    ids=[
+        '1 on an old file',
+        '1 on a file just before versions',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+    ],
 )
 async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
     tmp_path: Path, make: str, migrations: Any, statements: int

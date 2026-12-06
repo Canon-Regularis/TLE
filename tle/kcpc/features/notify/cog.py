@@ -17,6 +17,7 @@ from discord.ext import commands
 from tle.kcpc.bot.admin import ping_role_problem
 from tle.kcpc.bot.cog import KcpcCog
 from tle.kcpc.bot.embeds import info_embed, success_embed
+from tle.kcpc.bot.roles import RoleRefused, give_role
 from tle.kcpc.core.errors import KcpcDisabledError, KcpcUserError
 from tle.kcpc.core.settings import FeatureSpec
 
@@ -160,25 +161,43 @@ async def _set_role(
     """Give ``member`` the role, or take it away; ``KcpcUserError`` if refused."""
     try:
         if wanted:
-            await member.add_roles(role, reason=reason)
+            await give_role(member, role, reason=reason)
         else:
             await member.remove_roles(role, reason=reason)
+    except RoleRefused as exc:
+        if exc.problem.kind != 'discord':
+            raise KcpcUserError(
+                f"I can't give {role.mention}: {exc.problem.text}. Ask an admin to "
+                'choose another ping role with /kcpc role.'
+            ) from exc
+        cause = exc.__cause__
+        why = cause.text if isinstance(cause, discord.HTTPException) else str(exc)
+        _refused(member, role, why)
+        raise _refused_error(role) from (cause or exc)
     except discord.Forbidden as exc:
         # The checks passed on the bot's cached view of the server, which can
         # lag behind a change an admin just made. Not a warning: members could
         # repeat it into the log channel.
-        logger.info(
-            'Discord refused to change role %d of member %d in guild %d: %s',
-            role.id,
-            member.id,
-            member.guild.id,
-            exc.text,
-        )
-        raise KcpcUserError(
-            "Discord didn't let me change your roles. Ask an admin to check that "
-            'I have the Manage Roles permission and that my highest role is above '
-            f'{role.mention}.'
-        ) from exc
+        _refused(member, role, exc.text)
+        raise _refused_error(role) from exc
+
+
+def _refused(member: discord.Member, role: discord.Role, why: str) -> None:
+    logger.info(
+        'Discord refused to change role %d of member %d in guild %d: %s',
+        role.id,
+        member.id,
+        member.guild.id,
+        why,
+    )
+
+
+def _refused_error(role: discord.Role) -> KcpcUserError:
+    return KcpcUserError(
+        "Discord didn't let me change your roles. Ask an admin to check that "
+        'I have the Manage Roles permission and that my highest role is above '
+        f'{role.mention}.'
+    )
 
 
 async def _reply(ctx: commands.Context[Any], embed: discord.Embed) -> None:

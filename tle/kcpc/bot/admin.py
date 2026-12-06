@@ -25,13 +25,13 @@ lets every member give themselves that role or take it away.
 """
 
 import logging
-from collections.abc import Iterable
 from typing import Any
 
 import discord
 from discord.ext import commands
 
 from tle import constants
+from tle.util import discord_common
 
 logger = logging.getLogger(__name__)
 
@@ -132,9 +132,8 @@ def ping_role_problem(role: discord.Role, *, for_members: bool = False) -> str |
     return None
 
 
-def permission_names(names: Iterable[str]) -> str:
-    """Permissions as Discord names them: ``['embed_links']`` as 'Embed Links'."""
-    return ', '.join(name.replace('_', ' ').title() for name in names)
+# Shared with TLE, which names permissions the same way.
+permission_names = discord_common.permission_names
 
 
 def _tle_roles() -> tuple[tuple[str, str | int], ...]:

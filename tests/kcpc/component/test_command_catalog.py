@@ -92,7 +92,7 @@ async def test_the_bot_has_tle_s_kcpc_s_and_the_access_commands(bot: TLEBot) -> 
 
     found = Counter(origin(command) for command in registered(bot).values())
 
-    assert found == {'tle': 103, 'kcpc': 50, 'access': 8}
+    assert found == {'tle': 103, 'kcpc': 50, 'access': 9}
 
 
 async def test_every_command_has_a_rule(bot: TLEBot) -> None:
@@ -112,7 +112,7 @@ async def test_every_slash_command_runs_a_command_with_a_rule(bot: TLEBot) -> No
         wrapped = getattr(command, 'wrapped', None)
         assert isinstance(wrapped, commands.Command), path
         assert rule_for(wrapped.qualified_name) is not None, path
-    assert len(paths) == 108
+    assert len(paths) == 109
     # Nor are there context menus, which no prefix command wraps.
     for kind in (discord.AppCommandType.user, discord.AppCommandType.message):
         assert bot.tree.get_commands(type=kind) == []
@@ -124,7 +124,7 @@ async def test_every_rule_names_a_command(bot: TLEBot) -> None:
     assert sorted(set(RULES) - names) == []
     # The twins share the rules of the commands they are twins of.
     assert set(RULES) == names - set(TWINS)
-    assert len(RULES) == 157
+    assert len(RULES) == 158
 
 
 async def test_each_twin_is_the_other_form_of_the_command_it_shares_a_rule_with(

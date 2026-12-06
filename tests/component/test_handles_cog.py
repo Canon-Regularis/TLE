@@ -952,11 +952,15 @@ async def test_role_give_hands_out_a_role_for_pings(
     [
         (
             {'permissions': discord.Permissions(manage_messages=True)},
+            'it grants Manage Messages',
+        ),
+        (
+            {'permissions': discord.Permissions(embed_links=True)},
             'it grants permissions beyond what everyone has',
         ),
         ({'position': BOT_POSITION + 1}, 'it is not below my highest role'),
     ],
-    ids=['permissions', 'above the bot'],
+    ids=['moderation', 'permissions', 'above the bot'],
 )
 async def test_role_give_refuses_a_role_that_is_more_than_pings(
     handles: ModuleType,
@@ -1368,6 +1372,9 @@ def other_guild() -> MagicMock:
     )
     guild._members = {}
     guild.get_member.side_effect = guild._members.get
+    guild.get_role.side_effect = lambda role_id: next(
+        (role for role in guild.roles if role.id == role_id), None
+    )
     return guild
 
 
@@ -1771,3 +1778,42 @@ async def test_roleupdate_now_counts_members_discord_failed_for(
         'Updated the rank role of 1 of 2 members with a linked handle. Not updated:\n'
         '- 1 member as Discord failed. Try again later.'
     )
+
+
+async def test_role_give_refuses_a_name_several_roles_have(
+    handles: ModuleType, cog: Any, ctx: MagicMock, member: MagicMock
+) -> None:
+    ping_role(ctx.guild)
+    ctx.guild.roles = [
+        *ctx.guild.roles,
+        make_role(ctx.guild, PING_ROLE_ID + 50, 'Duelist', position=3),
+    ]
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).role.callback(cog, ctx, 'give', 'duel')
+
+    assert str(raised.value) == (
+        '2 roles here are named `Duelist`, so I give none for duel pings. Ask an '
+        'admin to choose one with `/access role duel`.'
+    )
+    member.add_roles.assert_not_awaited()
+
+
+async def test_handle_refer_refuses_a_trusted_name_several_roles_have(
+    handles: ModuleType, cog: Any, ctx: MagicMock, guild: MagicMock
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID)
+    guild.roles = [
+        *guild.roles,
+        make_role(guild, TRUSTED_ROLE_ID, 'Trusted', position=2),
+        make_role(guild, TRUSTED_ROLE_ID + 50, 'Trusted', position=2),
+    ]
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).refer.callback(cog, ctx, target)
+
+    assert str(raised.value) == (
+        "Several roles here have the trusted role's name, so I give none. Ask the "
+        "bot's owner to set TLE_TRUSTED to the role's ID."
+    )
+    target.add_roles.assert_not_awaited()

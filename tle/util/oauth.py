@@ -43,6 +43,11 @@ LINK_FAILED_TEXT = (
 LINK_REFUSED_TEXT = (
     "I couldn't link your Codeforces account: {reason} Ask a moderator to sort it out."
 )
+# ... and when it is linked, but the member didn't get their rank role.
+LINKED_ROLE_PROBLEM_TEXT = (
+    "Your Codeforces account is linked, but I couldn't give you your rank role: "
+    '{problem}. Ask a moderator to fix the role.'
+)
 
 
 @dataclass
@@ -172,6 +177,15 @@ _SUCCESS_HTML = """\
 <p>You can close this tab.</p>
 </body></html>"""
 
+_LINKED_WITH_A_NOTE_HTML = """\
+<!DOCTYPE html>
+<html><head><title>Linked</title></head>
+<body style="font-family:sans-serif;text-align:center;padding-top:80px">
+<h1>&#10004; Account linked</h1>
+<p>{note}</p>
+<p>You can close this tab.</p>
+</body></html>"""
+
 _ERROR_HTML = """\
 <!DOCTYPE html>
 <html><head><title>Error</title></head>
@@ -276,7 +290,9 @@ class OAuthServer:
             if member is None:
                 raise ValueError('Member not found in guild')
 
-            await handle_linking.link_handle(self.bot.user_db, guild, member, user)
+            result = await handle_linking.link_handle(
+                self.bot.user_db, guild, member, user
+            )
         except handle_linking.HandleLinkError as error:
             # Not the bot's fault, and the same however often it is tried, so
             # the member hears why rather than to try again.
@@ -322,7 +338,16 @@ class OAuthServer:
         from tle.cogs.handles import _make_profile_embed
 
         await self._tell(pending, _make_profile_embed(member, user, mode='set'))
-        return web.Response(text=_SUCCESS_HTML, content_type='text/html')
+        if result.role_problem is None:
+            return web.Response(text=_SUCCESS_HTML, content_type='text/html')
+        note = LINKED_ROLE_PROBLEM_TEXT.format(problem=result.role_problem)
+        await self._tell(
+            pending, discord.Embed(description=note, color=discord.Color.orange())
+        )
+        page = html.escape(note.replace('`', ''))
+        return web.Response(
+            text=_LINKED_WITH_A_NOTE_HTML.format(note=page), content_type='text/html'
+        )
 
     async def _link_failed(self, pending: OAuthPending) -> web.Response:
         """Tell the member who signed in that linking failed, and to try

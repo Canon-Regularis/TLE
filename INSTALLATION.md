@@ -57,7 +57,10 @@ Keep the token secret: whoever has it controls the bot.
    ```
 
 5. Under Server Settings → Roles, move the bot's role above the rank roles, and
-   above any other role that it should give.
+   above any other role that it should give. Give those roles no moderation
+   permission (such as Manage Messages, Kick or Ban): the bot won't give a role
+   that has one. If two roles share a rank's name, or you want another role,
+   choose it with `/access role`, and check them all with `/access show`.
 
 The bot treats roles named `Admin`, `Moderator`, `Trusted` and `Purgatory` as its
 own. If your server uses those names for something else, set the `TLE_…` roles in
