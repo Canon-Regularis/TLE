@@ -39,27 +39,45 @@ everything.
   command doesn't count, nor does one refused before it asks Codeforces
   anything, such as `/gitgud` while you have a challenge, `;ratedvc` outside
   its channel or `;ranklist` of a contest the bot doesn't know.
-- **Ping roles.** `/role` gives or takes the roles named **Duelist** and
-  **Virtual Contestant**. Create them just for pings: no permission beyond
-  @everyone's, below the bot's highest role, and no channel overwrites, or
-  `/role` refuses them. The same goes for the contest reminder role that
+- **Roles the bot gives.** Before it gives any role, rank, trusted or ping,
+  the bot checks it: not @everyone, not managed by Discord or an integration,
+  below the bot's highest role, not one of TLE's admin, moderator, purgatory
+  or developer roles, and with no moderation permission (Administrator,
+  Manage Server, Roles, Channels, Messages, Webhooks, Nicknames, Events,
+  Threads or Expressions, Kick, Ban, Timeout, Mute, Deafen or Move Members,
+  Mention Everyone, View Audit Log), and a rank or ping role may not be one of
+  TLE's roles at all, the trusted role included. **A server
+  whose rank roles grant one of those must remove it**, or the bot gives
+  them no longer. Rank roles and the ping roles are chosen once per server
+  and kept by ID, so renaming them changes nothing: at first, the one role
+  named after the rank (such as Expert) or **Duelist** / **Virtual
+  Contestant**; with two of that name, none, until an admin chooses one with
+  `/access role`. `/access show` lists each of these roles, and what is
+  wrong with any, with the fix.
+- **Ping roles.** `/role` gives or takes the duel and virtual contest ping
+  roles. Create them just for pings: no permission beyond @everyone's, below
+  the bot's highest role, and no channel overwrites, or `/role` refuses
+  them. The same goes for the contest reminder role that
   `;remind here` sets: it refuses any other, and `/remind on` refuses a
   stored role that has become unsuitable. `/remind off` refuses only a role
   whose removal could raise a member's rights, such as one of TLE's roles or
   one that a channel denies permissions. Reminders ping that role and nobody
   else.
-- **The trusted role** is the one `TLE_TRUSTED` names (by ID or name).
+- **The trusted role** is the one `TLE_TRUSTED` names (by ID or name; if
+  several roles have that name, the bot gives none, so set the ID).
   `/handle refer`, `;handle grandfather` and a handle rated 1900 or more
-  before 11 September 2024 give it. Rank roles are named after Codeforces
-  ranks, such as Expert.
+  before 11 September 2024 give it.
 - **Rank roles.** With `/roleupdate auto on`, the bot updates every linked
   member's rank role after each rated round, and gives a linked member who
   rejoins theirs; with it off, members keep their rank roles until
-  `/roleupdate now`. A member it can't update, as their rank has no role,
-  Discord refuses, or Codeforces no longer has their handle, is skipped, and
+  `/roleupdate now`. A member it can't update, as their rank has no role it
+  may give, Discord refuses, or Codeforces no longer has their handle, is
+  skipped, and
   the others are updated all the same. `/roleupdate now` says how many it
   couldn't update, and why; after a round, the log gets one warning for each
-  server. The rank changes are posted either way.
+  server. The rank changes are posted either way. A handle linked with
+  `;handle set`, `/handle identify` or `/link codeforces` stays linked if the
+  rank role can't be given then: the reply says so, and why.
 - **Ranklists.** Codeforces' public standings list only official
   contestants, and in some rounds, such as Div. 2, Div. 3 and Educational
   rounds, only those it trusts, ranked among themselves. So until a
@@ -715,6 +733,7 @@ server's admins choose its bot channels and its staff channel with
 /access bot-channels add #bot-commands        make a channel a bot channel (25 at most)
 /access bot-channels remove #general          make it an ordinary channel again
 /access staff-channel channel:#staff          set the staff channel; with no channel, clear it
+/access role which:expert role:@Experts       choose the role the bot gives; with no role, the one named after it
 /access limit command:duel register off:yes   limit a command in this server
 /access reset command:duel register           clear a command's limits; all clears every limit
 ```
@@ -725,9 +744,12 @@ server's admins choose its bot channels and its staff channel with
 - Until there is a staff channel, or once it is deleted, `;access`'s
   subcommands work in any channel. `;access` itself then only points to
   `/access show` and `/access staff-channel`, as its answer would be public.
-- `/access show` lists the bot channels, the staff channel, the developer role
-  and every limit. It warns about: no bot channel or staff channel; a staff
-  channel that @everyone can read; channels that no longer exist;
+- `/access show` lists the bot channels, the staff channel, the developer role,
+  every limit, and the roles the bot gives (rank, ping and trusted), each with
+  what is wrong with it and the fix. It warns about: no bot channel or staff
+  channel; a staff channel that @everyone can read; channels that no longer
+  exist; roles the bot gives that it can't give now; the bot lacking Manage
+  Roles;
   `TLE_ADMIN`, `TLE_MODERATOR`, `TLE_TRUSTED` or `TLE_DEVELOPER` matching no
   role here, several, or @everyone (by the server's ID or by name), which
   never counts; `;ratedvc`'s channel outside the bot channels; and
