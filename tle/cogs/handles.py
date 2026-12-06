@@ -1,6 +1,7 @@
 import asyncio
 import builtins
-import contextlib
+import collections
+import dataclasses
 import datetime as dt
 import html
 import io
@@ -269,6 +270,85 @@ def _make_pages(
     return pages
 
 
+@dataclasses.dataclass(frozen=True)
+class _Reason:
+    """Why a member's rank role wasn't updated: ``text`` for the log,
+    ``kind`` for /roleupdate now's reply, and the rank without a role.
+    """
+
+    text: str
+    kind: Literal['handle', 'rank_role', 'refused', 'discord']
+    rank: str | None = None
+
+
+@dataclasses.dataclass
+class RankRoleReport:
+    """What one server's rank role update did: how many members it updated,
+    and how many it didn't, by reason.
+    """
+
+    updated: int = 0
+    not_updated: collections.Counter[_Reason] = dataclasses.field(
+        default_factory=collections.Counter
+    )
+
+    @property
+    def failed(self) -> int:
+        return sum(self.not_updated.values())
+
+    @property
+    def total(self) -> int:
+        return self.updated + self.failed
+
+    def summary(self) -> str:
+        """The reasons, the most common first, each with its count."""
+        return ', '.join(
+            f'{reason.text} for {count}'
+            for reason, count in self.not_updated.most_common()
+        )
+
+
+def _members(count: int) -> str:
+    return f'{count} member' if count == 1 else f'{count} members'
+
+
+def _not_updated_text(report: RankRoleReport) -> str:
+    """/roleupdate now's reply when some rank roles weren't updated: how many
+    for each reason, and what to do about it.
+    """
+    by_kind: collections.Counter[str] = collections.Counter()
+    ranks = set()
+    for reason, count in report.not_updated.items():
+        by_kind[reason.kind] += count
+        if reason.rank is not None:
+            ranks.add(reason.rank)
+    lines = [
+        f'Updated the rank role of {report.updated} of {_members(report.total)}'
+        ' with a linked handle. Not updated:'
+    ]
+    if by_kind['rank_role']:
+        missing = ', '.join(markdown.code(rank) for rank in sorted(ranks))
+        lines.append(
+            f'- {_members(by_kind["rank_role"])} whose rank has no role here: '
+            f'{missing}. Add a role named after each rank, then try again.'
+        )
+    if by_kind['refused']:
+        lines.append(
+            f'- {_members(by_kind["refused"])} that Discord refused: my highest '
+            'role must be above the rank roles, and I need the Manage Roles '
+            'permission.'
+        )
+    if by_kind['discord']:
+        lines.append(
+            f'- {_members(by_kind["discord"])} as Discord failed. Try again later.'
+        )
+    if by_kind['handle']:
+        lines.append(
+            f'- {_members(by_kind["handle"])} whose handle Codeforces no longer has.'
+        )
+    return '\n'.join(lines)
+
+
 def _linked_handle_line(platform: str, handle: str, url: str) -> str:
     """'**Platform:** handle', the handle linked to its profile."""
     return f'**{platform}:** {markdown.link(handle, url)}'
@@ -313,20 +393,25 @@ class Handles(commands.Cog):
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
         rc = await self.bot.user_db.update_status(member.guild.id, [member.id])
-        if rc == 1:
-            handle = await self.bot.user_db.get_handle(member.id, member.guild.id)
-            try:
-                await self._update_ranks(member.guild, [(int(member.id), handle)])
-            except cf.CodeforcesApiError as e:
-                # Such as Codeforces being down, or the account renamed or
-                # deleted: no bug, so not left to discord.py's handler, which
-                # would log it as an error with its traceback. The client
-                # warns about what matters: an outage that lasts, or a refusal
-                # it doesn't expect.
-                self.logger.info(
-                    f'Rank role of member {member.id}, who joined server'
-                    f' {member.guild.id}, not updated: {e!r}'
-                )
+        if rc != 1:
+            return  # no handle linked here
+        # A server that turned automatic updates off manages rank roles itself.
+        if not await self.bot.user_db.has_auto_role_update_enabled(member.guild.id):
+            return
+        handle = await self.bot.user_db.get_handle(member.id, member.guild.id)
+        try:
+            report = await self._update_ranks(member.guild, [(int(member.id), handle)])
+        except cf.CodeforcesApiError as e:
+            # Such as Codeforces being down: no bug, so not left to
+            # discord.py's handler, which would log it as an error with its
+            # traceback. The client warns about what matters: an outage that
+            # lasts, or a refusal it doesn't expect.
+            self.logger.info(
+                f'Rank role of member {member.id}, who joined server'
+                f' {member.guild.id}, not updated: {e!r}'
+            )
+            return
+        self._warn_not_updated(member.guild, report)
 
     @tasks.task_spec(
         name='SetExUsersInactive',
@@ -354,26 +439,91 @@ class Handles(commands.Cog):
     async def _on_rating_changes(self, event: events.RatingChangesUpdate) -> None:
         contest, changes = event.contest, event.rating_changes
         change_by_handle = {change.handle: change for change in changes}
-
-        async def update_for_guild(guild: discord.Guild) -> None:
-            if await self.bot.user_db.has_auto_role_update_enabled(guild.id):
-                with contextlib.suppress(HandleCogError):
-                    await self._update_ranks_all(guild)
-            channel_id = await self.bot.user_db.get_rankup_channel(guild.id)
-            channel = guild.get_channel(channel_id)
-            if channel is not None:
-                with contextlib.suppress(HandleCogError):
-                    embeds = await self._make_rankup_embeds(
-                        guild, contest, change_by_handle
-                    )
-                    for embed in embeds:
-                        await channel.send(embed=embed)
-
+        guilds = builtins.list(self.bot.guilds)
+        # Each server logs its own failures, which stop nothing else.
         await asyncio.gather(
-            *(update_for_guild(guild) for guild in self.bot.guilds),
-            return_exceptions=True,
+            *(self._after_contest(guild, contest, change_by_handle) for guild in guilds)
         )
-        self.logger.info(f'All guilds updated for contest {contest.id}.')
+        self.logger.info(
+            f'Rank update for contest {contest.id} finished in {len(guilds)} servers.'
+        )
+
+    async def _after_contest(
+        self,
+        guild: discord.Guild,
+        contest: cf.Contest,
+        change_by_handle: dict[str, cf.RatingChange],
+    ) -> None:
+        """Update the rank roles of ``guild`` after ``contest``, if it updates
+        them automatically, then post its rank changes, if it has a channel
+        for them. Each step's failure is logged, and stops neither the other
+        step nor another server.
+        """
+        where = f'server {guild.name} ({guild.id})'
+        try:
+            if await self.bot.user_db.has_auto_role_update_enabled(guild.id):
+                report = await self._update_ranks_all(guild)
+                self._warn_not_updated(guild, report)
+        except cf.CodeforcesApiError as e:
+            # Such as Codeforces being down: no bug. The client warns about
+            # what matters: an outage that lasts.
+            self.logger.info(
+                f'Rank roles of {where} not updated after contest {contest.id}: {e!r}'
+            )
+        except Exception:
+            self.logger.exception(
+                f'Rank roles of {where} not updated after contest {contest.id}'
+            )
+        try:
+            await self._post_rank_changes(guild, contest, change_by_handle)
+        except Exception:
+            self.logger.exception(
+                f'Rank changes of contest {contest.id} not posted in {where}'
+            )
+
+    async def _post_rank_changes(
+        self,
+        guild: discord.Guild,
+        contest: cf.Contest,
+        change_by_handle: dict[str, cf.RatingChange],
+    ) -> None:
+        """Post the rank changes of ``guild``'s members in ``contest`` in its
+        channel for them, if it has one and somebody there was rated.
+        """
+        channel_id = await self.bot.user_db.get_rankup_channel(guild.id)
+        if channel_id is None:
+            return
+        where = f'server {guild.name} ({guild.id})'
+        channel = guild.get_channel(channel_id)
+        if channel is None:
+            self.logger.warning(
+                f'Rank changes of contest {contest.id} not posted in {where}: its '
+                f'channel {channel_id} is gone.'
+            )
+            return
+        try:
+            embeds = await self._make_rankup_embeds(guild, contest, change_by_handle)
+        except HandleCogError:
+            return  # nobody here was rated
+        try:
+            for batch in discord_common.embed_batches(embeds):
+                await channel.send(embeds=batch)
+        except discord.HTTPException as e:
+            self.logger.warning(
+                f'Rank changes of contest {contest.id} not posted in {where}: {e!r}'
+            )
+
+    def _warn_not_updated(self, guild: discord.Guild, report: RankRoleReport) -> None:
+        """Sum up, in one warning, the members of ``guild`` whose rank role an
+        automatic update couldn't update; each has its own line at INFO.
+        """
+        if not report.failed:
+            return
+        roles = 'rank role' if report.failed == 1 else 'rank roles'
+        self.logger.warning(
+            f'Server {guild.name} ({guild.id}): {report.failed} {roles} not '
+            f'updated: {report.summary()}.'
+        )
 
     @commands.hybrid_group(brief='Link, show and look up Codeforces handles')
     async def handle(
@@ -876,52 +1026,80 @@ class Handles(commands.Cog):
             ctx=ctx,
         )
 
-    async def _update_ranks_all(self, guild: discord.Guild) -> None:
-        """For each member in the guild, fetches their current ratings and
-        updates their role if required.
+    async def _update_ranks_all(self, guild: discord.Guild) -> RankRoleReport:
+        """Update the rank role of each member of ``guild`` with a linked
+        handle; see _update_ranks.
         """
         res = await self.bot.user_db.get_handles_for_guild(guild.id)
-        await self._update_ranks(guild, res)
+        return await self._update_ranks(guild, res)
 
     async def _update_ranks(
         self, guild: discord.Guild, res: builtins.list[tuple[int, str]]
-    ) -> None:
-        member_handles = [
-            (guild.get_member(user_id), handle) for user_id, handle in res
-        ]
-        member_handles = [
-            (member, handle) for member, handle in member_handles if member is not None
-        ]
-        if not member_handles:
-            raise HandleCogError(
-                'No member of this server has linked a Codeforces handle.'
-            )
-        members, handles = zip(*member_handles, strict=False)
-        users = await cf.user.info(handles=handles)
-        await self.bot.user_db.cache_cf_users(users)
+    ) -> RankRoleReport:
+        """Give each member of ``guild`` in ``res``, as (member id, handle),
+        the rank role of their Codeforces rating now; members who left are
+        skipped.
 
-        required_roles = {
-            user.rank.title for user in users if user.rank != cf.UNRATED_RANK
-        }
-        rank2role = {
-            role.name: role for role in guild.roles if role.name in required_roles
-        }
-        missing_roles = required_roles - rank2role.keys()
-        if missing_roles:
-            roles_str = ', '.join(f'`{role}`' for role in sorted(missing_roles))
-            plural = 's' if len(missing_roles) > 1 else ''
-            raise HandleCogError(
-                f'This server has no role for the rank{plural} {roles_str}. Add '
-                'a role named after each rank, then try again.'
+        A member it can't update, as Codeforces no longer has their handle,
+        their rank has no role here, or Discord refuses, is logged and
+        counted, and the others are updated all the same. Codeforces' failures
+        and bugs raise.
+        """
+        report = RankRoleReport()
+        member_by_handle: dict[str, discord.Member] = {}
+        for user_id, handle in res:
+            member = guild.get_member(user_id)
+            if member is not None:
+                member_by_handle[handle] = member
+        if not member_by_handle:
+            return report
+        # By the handle asked for: Codeforces answers a renamed account under
+        # its new handle.
+        users = await cf.resolve_redirects(
+            builtins.list(member_by_handle), skip_filter=True
+        )
+        await self.bot.user_db.cache_cf_users(builtins.list(users.values()))
+
+        def not_updated(member: discord.Member, handle: str, reason: _Reason) -> None:
+            report.not_updated[reason] += 1
+            self.logger.info(
+                f'Rank role of member {member.id} ({handle}) in server '
+                f'{guild.name} ({guild.id}) not updated: {reason.text}'
             )
 
-        for member, user in zip(members, users, strict=False):
-            role_to_assign = (
-                None if user.rank == cf.UNRATED_RANK else rank2role[user.rank.title]
-            )
-            await self.update_member_rank_role(
-                member, role_to_assign, reason='Codeforces rank update'
-            )
+        for handle, member in member_by_handle.items():
+            user = users.get(handle)
+            if user is None:
+                not_updated(member, handle, _Reason('handle not found', 'handle'))
+                continue
+            try:
+                role = handle_linking.role_for_rank(guild, user.rank)
+            except handle_linking.HandleLinkError:
+                rank = user.rank.title
+                not_updated(
+                    member,
+                    handle,
+                    _Reason(f'no role for rank {rank}', 'rank_role', rank),
+                )
+                continue
+            try:
+                await self.update_member_rank_role(
+                    member, role, reason='Codeforces rank update'
+                )
+            except discord.Forbidden as e:
+                not_updated(
+                    member, handle, _Reason(f'refused by Discord ({e.text})', 'refused')
+                )
+                continue
+            except discord.HTTPException as e:
+                not_updated(
+                    member,
+                    handle,
+                    _Reason(f'Discord failed ({e.status} {e.text})', 'discord'),
+                )
+                continue
+            report.updated += 1
+        return report
 
     async def _make_rankup_embeds(
         self,
@@ -1038,14 +1216,22 @@ class Handles(commands.Cog):
     @roleupdate.command(brief="Update every member's rank role from Codeforces now")
     async def now(self, ctx: commands.Context) -> None:
         """Give every member with a linked handle the rank role for their
-        current Codeforces rating, in place of any other rank role.
+        current Codeforces rating, in place of any other rank role. The reply
+        counts the members it couldn't update, and says why.
 
         Examples:
             /roleupdate now
             ;roleupdate now
         """
         async with ctx.typing():
-            await self._update_ranks_all(ctx.guild)
+            report = await self._update_ranks_all(ctx.guild)
+        if not report.total:
+            raise HandleCogError(
+                'No member of this server has linked a Codeforces handle.'
+            )
+        if report.failed:
+            await ctx.send(embed=discord_common.embed_alert(_not_updated_text(report)))
+            return
         await ctx.send(
             embed=discord_common.embed_success(
                 'Updated the rank role of every member with a linked handle.'
@@ -1059,7 +1245,9 @@ class Handles(commands.Cog):
     async def auto(self, ctx: commands.Context, arg: Literal['on', 'off']) -> None:
         """Turn automatic rank role updates on or off. While they are on, every
         member's rank role is updated whenever Codeforces publishes the rating
-        changes of a contest.
+        changes of a contest, and a linked member who rejoins gets theirs.
+        While they are off, members keep their rank roles until /roleupdate
+        now.
 
         Examples:
             /roleupdate auto arg:on
