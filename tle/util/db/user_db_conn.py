@@ -1457,6 +1457,42 @@ class UserDbConn:
         result = await self.database.execute(query, (vc_id, user_id, RatedVC.ONGOING))
         return result.rowcount
 
+    # The roles the bot gives
+
+    async def get_bot_roles(self, guild_id: int) -> dict[str, int]:
+        """The roles the server ``guild_id`` chose, by ID, by purpose."""
+        query = 'SELECT role_key, role_id FROM bot_role WHERE guild_id = ?'
+        rows = await self.database.fetchall(query, (str(guild_id),))
+        return {row.role_key: int(row.role_id) for row in rows}
+
+    async def set_bot_role(self, guild_id: int, key: str, role_id: int) -> None:
+        query = """
+            INSERT INTO bot_role (guild_id, role_key, role_id) VALUES (?, ?, ?)
+            ON CONFLICT (guild_id, role_key) DO UPDATE SET role_id = excluded.role_id
+        """
+        await self.database.execute(query, (str(guild_id), key, str(role_id)))
+
+    async def adopt_bot_role(self, guild_id: int, key: str, role_id: int) -> int:
+        """Choose ``role_id`` for ``key`` unless a role is chosen already; the
+        role chosen, so that two first uses at once agree.
+        """
+        async with self.transaction() as db:
+            await db.execute(
+                'INSERT INTO bot_role (guild_id, role_key, role_id) VALUES (?, ?, ?)'
+                ' ON CONFLICT (guild_id, role_key) DO NOTHING',
+                (str(guild_id), key, str(role_id)),
+            )
+            row = await db.fetchone(
+                'SELECT role_id FROM bot_role WHERE guild_id = ? AND role_key = ?',
+                (str(guild_id), key),
+            )
+        return int(row.role_id)
+
+    async def clear_bot_role(self, guild_id: int, key: str) -> int:
+        query = 'DELETE FROM bot_role WHERE guild_id = ? AND role_key = ?'
+        result = await self.database.execute(query, (str(guild_id), key))
+        return result.rowcount
+
     # Access settings
 
     async def get_all_access_settings(self) -> list[tuple[int, str]]:

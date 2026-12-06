@@ -207,6 +207,12 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
         None,
     ),
     (
+        'get_bot_roles',
+        lambda db: db.get_bot_roles(1),
+        'sqlite_autoindex_bot_role_1',
+        None,
+    ),
+    (
         'get_unposted_rated_vc_ids',
         lambda db: db.get_unposted_rated_vc_ids(),
         'ix_rated_vcs_results_unposted',
