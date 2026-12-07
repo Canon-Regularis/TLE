@@ -51,6 +51,26 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
         None,
     ),
     (
+        # Each member's account, whatever its case.
+        'get_cf_users_for_guild',
+        lambda db: db.get_cf_users_for_guild(1),
+        'ix_cf_user_cache_upper_handle',
+        None,
+    ),
+    (
+        'mark_active_members',
+        lambda db: db.mark_active_members(1, [1]),
+        # Either index by server serves.
+        r'ix_user_handle_guild_(upper_)?handle',
+        None,
+    ),
+    (
+        'rename_handle',
+        lambda db: db.rename_handle(1, 1, 'Tourist', 'tourist'),
+        'ix_user_handle_guild_upper_handle',
+        None,
+    ),
+    (
         'remove_handle',
         lambda db: db.remove_handle('Tourist', 1),
         'ix_user_handle_guild_upper_handle',
