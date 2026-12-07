@@ -33,6 +33,7 @@ from tle import constants
 from tle.util import (
     codeforces_api as cf,
     codeforces_common as cf_common,
+    discord_common,
     events,
     oauth,
 )
@@ -136,6 +137,8 @@ def guild() -> MagicMock:
     """
     guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
     guild.name = 'Test Server'
+    guild.unavailable = False
+    guild.chunked = True
     guild.default_role = make_role(guild, GUILD_ID, '@everyone', position=0)
     guild.channels = []
     guild.roles = [guild.default_role]
@@ -297,7 +300,8 @@ async def test_handle_unmagic_types_while_it_asks_codeforces(
     await link(user_db)
     steps: list[str] = []
     record_typing(ctx, steps)
-    monkeypatch.setattr(cf, 'resolve_redirects', step(steps, 'request', {}))
+    unchanged = {HANDLE: codeforces_user()}
+    monkeypatch.setattr(cf, 'resolve_redirects', step(steps, 'request', unchanged))
 
     await type(cog).unmagic.callback(cog, ctx)
 
@@ -329,13 +333,13 @@ async def test_handle_unmagic_all_types_while_it_asks_codeforces(
     await link(user_db)
     steps: list[str] = []
     record_typing(ctx, steps)
-    resolve = step(steps, 'request', {})
+    resolve = step(steps, 'request', {HANDLE: codeforces_user()})
     monkeypatch.setattr(cf, 'resolve_redirects', resolve)
 
     await type(cog).unmagic_all.callback(cog, ctx)
 
     assert steps == ['typing', 'request', 'typed']
-    resolve.assert_awaited_once_with([HANDLE])
+    resolve.assert_awaited_once_with([HANDLE], skip_filter=True)
 
 
 async def test_gudgitters_types_while_it_ranks_members(
@@ -491,7 +495,9 @@ async def test_updatestatus_says_how_many_members_it_marked(
 
     await type(cog)._updatestatus.callback(cog, ctx)
 
-    assert replies(ctx) == ['Marked 1 member with a linked handle as active.']
+    assert replies(ctx) == [
+        'Marked 1 member with a linked handle as active, and 0 who left as inactive.'
+    ]
 
 
 async def test_updatestatus_that_fails_leaves_every_handle_as_it_was(
@@ -1363,6 +1369,8 @@ def other_guild() -> MagicMock:
     """Another server, with the same make-up as ``guild``."""
     guild = MagicMock(spec=discord.Guild, id=OTHER_GUILD_ID)
     guild.name = 'Other Server'
+    guild.unavailable = False
+    guild.chunked = True
     guild.default_role = make_role(guild, OTHER_GUILD_ID, '@everyone', position=0)
     guild.channels = []
     guild.roles = [guild.default_role]
@@ -1413,7 +1421,8 @@ async def test_an_unknown_handle_is_logged_and_the_others_still_get_their_roles(
     await user_db.enable_auto_role_update(GUILD_ID)
     channel = await rankup_channel(user_db, guild)
     # Gone_G's account is gone, and Carol_S's renamed: Codeforces answers it
-    # under its new handle, so only the handle asked for tells whose it is.
+    # under its new handle, so only the handle asked for tells whose it is,
+    # and the new one is saved.
     codeforces = CodeforcesUsers(
         {'Alice_E': 1700, 'Carol_S': 1500},
         gone={'Gone_G'},
@@ -1438,7 +1447,15 @@ async def test_an_unknown_handle_is_logged_and_the_others_still_get_their_roles(
     assert members['Carol_S'].roles == [roles['Specialist']]
     assert members['Gone_G'].roles == []
     gone = members['Gone_G'].id
+    carol = members['Carol_S'].id
+    assert await user_db.get_handle(carol, GUILD_ID) == 'Carol_New'
     assert records(caplog, cog) == [
+        (
+            logging.INFO,
+            f'Handle Carol_S of member {carol} in server Test Server ({GUILD_ID}) '
+            'renamed to Carol_New, as Codeforces now calls it.',
+            False,
+        ),
         (
             logging.INFO,
             f'Rank role of member {gone} (Gone_G) in server Test Server '
@@ -1817,3 +1834,611 @@ async def test_handle_refer_refuses_a_trusted_name_several_roles_have(
         "bot's owner to set TLE_TRUSTED to the role's ID."
     )
     target.add_roles.assert_not_awaited()
+
+
+# Which members are active: the status task and /_updatestatus
+
+# Members of the status tests, apart from those of the other tests.
+STATUS_MEMBER_IDS = range(1_200_000_000_000_002_000, 1_200_000_000_000_002_100)
+
+
+async def status_task(cog: Any, bot: MagicMock, guilds: list[MagicMock]) -> None:
+    """Run the task that marks who left or came back, as it does every 6 hours."""
+    bot.guilds = guilds
+    await type(cog)._set_ex_users_inactive_task.func(cog, None)
+
+
+async def linked_here(
+    user_db: UserDbConn, guild: MagicMock, count: int, *, present: int
+) -> list[int]:
+    """``count`` members with a handle in ``guild``, the first ``present`` of
+    them still in it; their ids.
+    """
+    ids = list(STATUS_MEMBER_IDS[:count])
+    for index, member_id in enumerate(ids):
+        await user_db.set_handle(member_id, guild.id, f'Status_{index}')
+        if index < present:
+            make_member(guild, member_id)
+    guild.members = list(guild._members.values())
+    return ids
+
+
+async def active_ids(user_db: UserDbConn, guild_id: int = GUILD_ID) -> list[int]:
+    return sorted(
+        user_id for user_id, _ in await user_db.get_handles_for_guild(guild_id)
+    )
+
+
+async def test_the_status_task_marks_who_left_inactive_and_who_came_back_active(
+    cog: Any, bot: MagicMock, guild: MagicMock, user_db: UserDbConn
+) -> None:
+    stayed, came_back, left = await linked_here(user_db, guild, 3, present=2)
+    # Back while the bot was offline, so no join marked them active.
+    await user_db.set_inactive([(str(GUILD_ID), str(came_back))])
+
+    await status_task(cog, bot, [guild])
+
+    assert await active_ids(user_db) == [stayed, came_back]
+
+
+@pytest.mark.parametrize('trouble', ['unavailable', 'partly loaded'])
+async def test_the_status_task_leaves_a_server_it_cannot_see_whole(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+    trouble: str,
+) -> None:
+    # Its members seem gone, though they are there.
+    ids = await linked_here(user_db, guild, 3, present=0)
+    if trouble == 'unavailable':
+        guild.unavailable = True
+    else:
+        guild.chunked = False
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await status_task(cog, bot, [guild])
+
+    assert await active_ids(user_db) == ids
+    problem = {
+        'unavailable': 'the server is unavailable',
+        'partly loaded': "its member list hasn't fully loaded",
+    }[trouble]
+    assert records(caplog, cog) == [
+        (
+            logging.INFO,
+            f'Handle status of server Test Server ({GUILD_ID}) not updated: {problem}.',
+            False,
+        )
+    ]
+
+
+async def test_the_status_task_refuses_a_change_too_large_to_trust(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ids = await linked_here(user_db, guild, 12, present=1)
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await status_task(cog, bot, [guild])
+
+    assert await active_ids(user_db) == ids
+    assert records(caplog, cog) == [
+        (
+            logging.WARNING,
+            f'Handle status of server Test Server ({GUILD_ID}) not updated: 11 of '
+            'its 12 active handles would be marked inactive at once. If those '
+            'members really left, use /_updatestatus force:true there.',
+            False,
+        )
+    ]
+
+
+async def test_one_server_s_failure_leaves_the_status_of_the_others_updated(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await linked_here(user_db, guild, 1, present=1)
+    other = other_guild()
+    other.members = []
+    await user_db.set_handle(OTHER_MEMBER_ID, OTHER_GUILD_ID, 'Left_Other')
+    mark = user_db.mark_active_members
+
+    async def failing_here(guild_id: int, *args: Any, **kwargs: Any) -> Any:
+        if guild_id == GUILD_ID:
+            raise RuntimeError('boom')
+        return await mark(guild_id, *args, **kwargs)
+
+    monkeypatch.setattr(user_db, 'mark_active_members', failing_here)
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await status_task(cog, bot, [guild, other])
+
+    assert await active_ids(user_db, OTHER_GUILD_ID) == []
+    assert records(caplog, cog) == [
+        (
+            logging.ERROR,
+            f'Handle status of server Test Server ({GUILD_ID}) not updated',
+            True,
+        ),
+        (
+            logging.INFO,
+            f'Handle status of server Other Server ({OTHER_GUILD_ID}): 0 marked '
+            'active again, 1 marked inactive.',
+            False,
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ('trouble', 'problem'),
+    [
+        ('unavailable', 'the server is unavailable'),
+        ('partly loaded', "its member list hasn't fully loaded"),
+    ],
+)
+async def test_updatestatus_refuses_while_the_member_list_is_not_whole(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    trouble: str,
+    problem: str,
+) -> None:
+    ids = await linked_here(user_db, ctx.guild, 3, present=0)
+    if trouble == 'unavailable':
+        ctx.guild.unavailable = True
+    else:
+        ctx.guild.chunked = False
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog)._updatestatus.callback(cog, ctx, force=True)
+
+    assert str(raised.value) == (
+        f"I can't update the handles' status now: {problem}. Try again in a few "
+        'minutes.'
+    )
+    assert await active_ids(user_db) == ids
+
+
+async def test_updatestatus_refuses_a_large_change_unless_forced(
+    handles: ModuleType, cog: Any, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    ids = await linked_here(user_db, ctx.guild, 12, present=1)
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog)._updatestatus.callback(cog, ctx)
+
+    assert str(raised.value) == (
+        '11 of the 12 linked handles here would be marked inactive. If those '
+        'members really left, use `/_updatestatus force:true`.'
+    )
+    assert await active_ids(user_db) == ids
+
+    await type(cog)._updatestatus.callback(cog, ctx, force=True)
+
+    assert await active_ids(user_db) == ids[:1]
+    assert replies(ctx) == [
+        'Marked 1 member with a linked handle as active, and 11 who left as inactive.'
+    ]
+
+
+async def test_updatestatus_says_how_many_came_back(
+    cog: Any, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    stayed, came_back, _ = await linked_here(user_db, ctx.guild, 3, present=2)
+    await user_db.set_inactive([(str(GUILD_ID), str(came_back))])
+
+    await type(cog)._updatestatus.callback(cog, ctx)
+
+    assert await active_ids(user_db) == [stayed, came_back]
+    assert replies(ctx) == [
+        'Marked 2 members with a linked handle as active (1 of them again), and 1 '
+        'who left as inactive.'
+    ]
+
+
+# Renamed handles
+
+
+def sent_embed(ctx: MagicMock) -> discord.Embed:
+    ctx.send.assert_awaited_once()
+    return ctx.send.await_args.kwargs['embed']
+
+
+async def test_unmagic_all_renames_each_handle_on_its_own_and_sums_up(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ids = iter(STATUS_MEMBER_IDS)
+    linked = {}
+    for handle in ['A_renamed', 'B_taken', 'C_holder', 'D_gone', 'E_same', 'G_error']:
+        member = make_member(guild, next(ids))
+        await user_db.set_handle(member.id, GUILD_ID, handle)
+        linked[handle] = member.id
+    # Left the server, but its handle is still active.
+    linked['F_left'] = next(ids)
+    await user_db.set_handle(linked['F_left'], GUILD_ID, 'F_left')
+    codeforces = CodeforcesUsers(
+        {},
+        gone={'D_gone'},
+        renamed={
+            'A_renamed': 'A_new',
+            'B_taken': 'C_holder',
+            'F_left': 'F_new',
+            'G_error': 'G_new',
+        },
+    )
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+    rename = user_db.rename_handle
+
+    async def failing_for_g(user_id: int, guild_id: int, old: str, new: str) -> bool:
+        if old == 'G_error':
+            raise RuntimeError('boom')
+        return await rename(user_id, guild_id, old, new)
+
+    monkeypatch.setattr(user_db, 'rename_handle', failing_for_g)
+
+    await type(cog).unmagic_all.callback(cog, ctx)
+
+    embed = sent_embed(ctx)
+    assert embed.color == discord_common.embed_alert('').color
+    assert embed.description == (
+        'Changed 2, skipped 1, failed 2.\n'
+        '\n'
+        '**Failed**\n'
+        '`D_gone`: Codeforces has no account by it\n'
+        '`G_error` \N{RIGHTWARDS ARROW} `G_new`: something went wrong\n'
+        '\n'
+        '**Skipped**\n'
+        '`B_taken` \N{RIGHTWARDS ARROW} `C_holder`: another member here has linked '
+        'it\n'
+        '\n'
+        '**Changed**\n'
+        '`A_renamed` \N{RIGHTWARDS ARROW} `A_new`\n'
+        '`F_left` \N{RIGHTWARDS ARROW} `F_new`'
+    )
+    assert {
+        handle: await user_db.get_handle(user_id, GUILD_ID)
+        for handle, user_id in linked.items()
+    } == {
+        'A_renamed': 'A_new',
+        'B_taken': 'B_taken',
+        'C_holder': 'C_holder',
+        'D_gone': 'D_gone',
+        'E_same': 'E_same',
+        'F_left': 'F_new',
+        'G_error': 'G_error',
+    }
+    assert await user_db.fetch_cf_user('A_new') is not None
+    errors = [record for record in caplog.records if record.exc_info is not None]
+    assert [record.getMessage() for record in errors] == [
+        f'Handle G_error of member {linked["G_error"]} in server {GUILD_ID} not '
+        'renamed to G_new'
+    ]
+
+
+async def test_unmagic_renames_a_handle_whose_rank_role_cannot_be_given(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The same account: no rank role holds the rename back.
+    await link(user_db)
+    codeforces = CodeforcesUsers({HANDLE: 1700}, renamed={HANDLE: 'Fake_Coder_2'})
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+
+    await type(cog).unmagic.callback(cog, ctx)
+
+    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == 'Fake_Coder_2'
+    embed = sent_embed(ctx)
+    assert embed.color == discord_common.embed_success('').color
+    assert embed.description == (
+        'Changed 1, skipped 0, failed 0.\n'
+        '\n'
+        '**Changed**\n'
+        '`Fake_Coder` \N{RIGHTWARDS ARROW} `Fake_Coder_2` (rank role not given: '
+        'This server has no role for rank Expert: create one named `Expert`, or '
+        'ask an admin to choose one with `/access role expert`.)'
+    )
+
+
+async def test_unmagic_gives_the_renamed_member_their_rank_role(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roles = rank_roles(guild, 'Expert')
+    await link(user_db)
+    codeforces = CodeforcesUsers({HANDLE: 1700}, renamed={HANDLE: 'Fake_Coder_2'})
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+
+    await type(cog).unmagic.callback(cog, ctx)
+
+    assert member.roles == [roles['Expert']]
+    assert replies(ctx) == [
+        'Changed 1, skipped 0, failed 0.\n'
+        '\n'
+        '**Changed**\n'
+        '`Fake_Coder` \N{RIGHTWARDS ARROW} `Fake_Coder_2`'
+    ]
+
+
+def test_a_long_summary_is_cut_to_fit_and_says_how_many_were_left_out(
+    handles: ModuleType,
+) -> None:
+    lines = ['head', '', '**Changed**', 'a' * 10, 'b' * 10, 'c' * 10]
+
+    assert handles._fit(lines, 49) == (
+        'head\n\n**Changed**\naaaaaaaaaa\n\N{HORIZONTAL ELLIPSIS}and 2 more'
+    )
+    # No heading is left with nothing under it.
+    assert handles._fit(lines, 39) == 'head\n\N{HORIZONTAL ELLIPSIS}and 3 more'
+    assert handles._fit(lines, 50) == '\n'.join(lines)
+
+
+def test_a_long_summary_keeps_the_handles_that_need_a_look(
+    handles: ModuleType,
+) -> None:
+    # A New Year's worth of renames, and one that failed.
+    renames = handles._Renames(
+        changed=[f'`old_{n:03}` \N{RIGHTWARDS ARROW} `new_{n:03}`' for n in range(300)],
+        failed=['`gone`: Codeforces has no account by it'],
+    )
+
+    text = renames.embed().description
+
+    assert len(text) <= 4096
+    assert text.startswith(
+        'Changed 300, skipped 0, failed 1.\n'
+        '\n'
+        '**Failed**\n'
+        '`gone`: Codeforces has no account by it\n'
+        '\n'
+        '**Changed**\n'
+        '`old_000`'
+    )
+    kept = text.count('\N{RIGHTWARDS ARROW}')
+    assert text.endswith(f'\N{HORIZONTAL ELLIPSIS}and {300 - kept} more')
+
+
+async def test_a_rank_update_leaves_a_renamed_handle_another_member_has(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    roles = rank_roles(guild, 'Expert')
+    members = await linked_members(user_db, guild, ['Alice_E'])
+    # Linked to someone who left, and so not updated.
+    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Taken_T')
+    await user_db.enable_auto_role_update(GUILD_ID)
+    codeforces = CodeforcesUsers({'Alice_E': 1700}, renamed={'Alice_E': 'taken_t'})
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await after_contest(cog, bot, [guild], [])
+
+    alice = members['Alice_E']
+    assert await user_db.get_handle(alice.id, GUILD_ID) == 'Alice_E'
+    assert alice.roles == [roles['Expert']]
+    assert records(caplog, cog)[0] == (
+        logging.INFO,
+        f'Handle Alice_E of member {alice.id} in server Test Server ({GUILD_ID}) '
+        'not renamed to taken_t: another member there has linked it.',
+        False,
+    )
+
+
+def posted_text(channel: MagicMock) -> str:
+    """The text of every embed of the rank changes posted in ``channel``."""
+    channel.send.assert_awaited_once()
+    return '\n'.join(
+        embed.description or '' for embed in channel.send.await_args.kwargs['embeds']
+    )
+
+
+async def test_rank_changes_find_a_member_whatever_the_case_of_their_handle(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+) -> None:
+    members = await linked_members(user_db, guild, ['bobby'])
+    channel = await rankup_channel(user_db, guild)
+
+    await after_contest(cog, bot, [guild], [change('Bobby', 1500, 1700)])
+
+    assert f'{members["bobby"].mention} [Bobby]' in posted_text(channel)
+
+
+async def test_rank_changes_find_a_member_whose_handle_was_renamed(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codeforces gives the rating change under the new handle; the update,
+    # before the post, saves it.
+    rank_roles(guild, 'Expert', 'Specialist')
+    members = await linked_members(user_db, guild, ['Carol'])
+    await user_db.enable_auto_role_update(GUILD_ID)
+    channel = await rankup_channel(user_db, guild)
+    codeforces = CodeforcesUsers({'Carol': 1700}, renamed={'Carol': 'CarolNew'})
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+
+    await after_contest(cog, bot, [guild], [change('CarolNew', 1500, 1700)])
+
+    assert f'{members["Carol"].mention} [CarolNew]' in posted_text(channel)
+
+
+# ;handle list
+
+
+async def test_handle_list_shows_members_whose_account_is_not_cached(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Neither is in the cache: their handles, compared, used to be None.
+    await link(user_db)
+    make_member(guild, OTHER_MEMBER_ID)
+    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Another_Coder')
+    paginate = AsyncMock()
+    monkeypatch.setattr(handles.paginator, 'paginate', paginate)
+
+    await type(cog).list.callback(cog, ctx)
+
+    [(title, embed)] = paginate.await_args.args[1]
+    assert title == 'Handles of server members'
+    assert embed.description.index('Another_Coder') < embed.description.index(HANDLE)
+    assert embed.description.count('N/A') == 2
+
+
+async def test_a_server_that_only_posts_saves_renamed_handles_before_the_post(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Automatic rank updates off: no rank update saves the new handle.
+    members = await linked_members(user_db, guild, ['Carol', 'Dave'])
+    channel = await rankup_channel(user_db, guild)
+    codeforces = CodeforcesUsers({'Carol': 1700}, renamed={'Carol': 'CarolNew'})
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+
+    await after_contest(
+        cog, bot, [guild], [change('CarolNew', 1500, 1700), change('dave', 1500, 1400)]
+    )
+
+    carol = members['Carol']
+    assert await user_db.get_handle(carol.id, GUILD_ID) == 'CarolNew'
+    # Dave was found already, whatever the case: only Carol was looked up.
+    assert codeforces.requests == [['Carol']]
+    assert f'{carol.mention} [CarolNew]' in posted_text(channel)
+    assert carol.roles == []
+
+
+async def test_a_server_that_does_not_post_looks_nothing_up(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await linked_members(user_db, guild, ['Carol'])
+    info = AsyncMock()
+    monkeypatch.setattr(cf.user, 'info', info)
+
+    await after_contest(cog, bot, [guild], [change('CarolNew', 1500, 1700)])
+
+    info.assert_not_awaited()
+
+
+async def test_the_post_goes_on_when_codeforces_fails_to_say_who_was_renamed(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    members = await linked_members(user_db, guild, ['Bobby', 'Carol'])
+    channel = await rankup_channel(user_db, guild)
+    error = cf.CodeforcesApiError('Codeforces is down')
+    monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=error))
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await after_contest(cog, bot, [guild], [change('Bobby', 1500, 1700)])
+
+    assert f'{members["Bobby"].mention} [Bobby]' in posted_text(channel)
+    assert records(caplog, cog)[0] == (
+        logging.INFO,
+        f'Renamed handles of server Test Server ({GUILD_ID}) not looked up for '
+        f'contest {CONTEST_ID}: {error!r}',
+        False,
+    )
+
+
+@pytest.mark.usefixtures('contest')
+async def test_roleupdate_publish_goes_on_when_codeforces_fails_to_say_who_was_renamed(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    make_rating_change: Callable[..., cf.RatingChange],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The rating changes are in hand: a missed rename costs one line, not all.
+    await link(user_db)
+    make_member(guild, OTHER_MEMBER_ID)
+    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'OldName')
+    error = cf.CodeforcesApiError('Codeforces is down')
+    monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=error))
+    change = make_rating_change(
+        contestId=CONTEST_ID, handle=HANDLE, oldRating=1550, newRating=1650
+    )
+    monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=[change]))
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await type(cog).publish.callback(cog, ctx, str(CONTEST_ID))
+
+    _, ranks, _ = ctx.send.await_args.kwargs['embeds']
+    assert ranks.description.startswith(f'<@{MEMBER_ID}> [{SHOWN_HANDLE}]')
+    assert await user_db.get_handle(OTHER_MEMBER_ID, GUILD_ID) == 'OldName'
+    assert records(caplog, cog) == [
+        (
+            logging.INFO,
+            f'Renamed handles of server Test Server ({GUILD_ID}) not looked up for '
+            f'contest {CONTEST_ID}: {error!r}',
+            False,
+        )
+    ]
+
+
+@pytest.mark.usefixtures('contest')
+async def test_roleupdate_publish_of_a_contest_finds_a_renamed_member(
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    make_rating_change: Callable[..., cf.RatingChange],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'OldName')
+    codeforces = CodeforcesUsers({'OldName': 1650}, renamed={'OldName': 'NewName'})
+    monkeypatch.setattr(cf.user, 'info', codeforces.info)
+    change = make_rating_change(
+        contestId=CONTEST_ID, handle='NewName', oldRating=1550, newRating=1650
+    )
+    monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=[change]))
+
+    await type(cog).publish.callback(cog, ctx, str(CONTEST_ID))
+
+    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == 'NewName'
+    _, ranks, _ = ctx.send.await_args.kwargs['embeds']
+    assert ranks.description.startswith(f'<@{MEMBER_ID}> [NewName]')
