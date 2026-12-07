@@ -130,7 +130,12 @@ and ranklists, and the timers of `;remind`. New rating changes send
 Each server's rank roles are updated, and its rank changes posted, on their own: a
 failure in one step or one server stops neither the other step nor another server.
 Members are matched to Codeforces' accounts by the handle asked for, as Codeforces
-answers a renamed account under its new handle. A member whose handle is gone, whose
+answers a renamed account under its new handle; the new handle is then saved
+(`rename_handle`, which refuses one another member of the server has), so that the
+rank changes posted next match it. A server that posts rank changes without
+updating rank roles looks up only its members missing from the rating changes,
+before each post. Handles are compared without regard to case
+everywhere. A member whose handle is gone, whose
 rank has no role, or whom Discord refuses is logged at INFO and skipped, with one
 warning for the server; a bug is logged with its traceback.
 
@@ -228,6 +233,7 @@ which each of the three link paths reports.
 | Compose stops the bot with SIGINT | Python as PID 1 ignores SIGTERM | `TLEBot.close` runs on stop |
 | Triggers keep a member to one active duel and one ongoing rated vc (#21) | A unique index can't: a member is the challenger in one duel and the challengee in another, and a vc's status is in another table | Only new or changed rows are checked, so a file that already breaks the rule keeps working |
 | A copy of a database is made with SQLite's backup call, checked, then renamed (#20) | A copy of the file alone misses what is still in its `-wal` file, and a copy cut short must never count | A file named `<name>.<time>.bak` is whole. Restoring moves the old `-wal` aside, as SQLite would apply it to the restored file |
+| Marking who left skips a server that is unavailable or not chunked, and refuses to mark at least 10 handles, and more than half, inactive at once (#27) | A member list that only partly loaded makes members who are there look gone | `mark_active_members` reactivates and deactivates in one transaction; only `/_updatestatus force:true` passes the limit |
 
 ### Inferred
 
