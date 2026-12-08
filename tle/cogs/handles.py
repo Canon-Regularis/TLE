@@ -1,11 +1,13 @@
 import asyncio
 import builtins
 import collections
+import contextlib
 import dataclasses
 import datetime as dt
 import html
 import io
 import logging
+import time
 from collections.abc import Collection
 from typing import Any, Literal
 
@@ -45,6 +47,16 @@ _MAX_RATING_CHANGES_PER_EMBED = 15
 # Discord's limit on an embed's description.
 _EMBED_DESCRIPTION_MAX = 4096
 _UPDATE_HANDLE_STATUS_INTERVAL = 6 * 60 * 60  # 6 hours
+# How often rank updates are caught up on, and how long after its rating
+# changes a contest is still caught up on: the changes of one rated while the
+# bot was down, or before it was ready, were sent when nobody listened.
+_CATCH_UP_INTERVAL = 10 * 60
+_CATCH_UP_WINDOW = 48 * 60 * 60
+# How long a rank update waits for a server's member list to load, from when
+# this run of the bot first finds it loading. discord.py's count of a
+# server's members can stay wrong, so after this the update goes ahead with
+# the members known.
+_MEMBER_LIST_GRACE = 30 * 60
 
 # What the options that take a choice accept, by command and option, for a
 # value that is missing or isn't one of them. discord.py's own reply names the
@@ -484,13 +496,35 @@ class Handles(commands.Cog):
         self.bot: commands.Bot = bot
         self.logger: logging.Logger = logging.getLogger(self.__class__.__name__)
         self.converter: commands.MemberConverter = commands.MemberConverter()
+        # Where rating changes come from, once loaded; none without TLE's
+        # caches, as in tests.
+        self._event_sys: events.EventSystem | None = None
+        # When each server was first found with its member list loading.
+        self._loading_since: dict[int, float] = {}
+
+    async def cog_load(self) -> None:
+        # The caches start before the cogs load, and may send rating changes
+        # before the bot is ready: the listener leaves those to the catch-up.
+        self._event_sys = getattr(self.bot, 'event_sys', None)
+        if self._event_sys is not None:
+            self._event_sys.add_listener(self._on_rating_changes)
+
+    async def cog_unload(self) -> None:
+        if self._event_sys is not None:
+            with contextlib.suppress(events.ListenerNotRegistered):
+                self._event_sys.remove_listener(self._on_rating_changes)
+            self._event_sys = None
+        for task in (self._set_ex_users_inactive_task, self._catch_up_task):
+            assert isinstance(task, tasks.Task)
+            await task.stop()
 
     @commands.Cog.listener()
-    @discord_common.once
     async def on_ready(self) -> None:
-        self.bot.event_sys.add_listener(self._on_rating_changes)
-        assert isinstance(self._set_ex_users_inactive_task, tasks.Task)
-        self._set_ex_users_inactive_task.start()
+        # Once, though the bot is ready again after each reconnect.
+        for task in (self._set_ex_users_inactive_task, self._catch_up_task):
+            assert isinstance(task, tasks.Task)
+            if not task.running:
+                task.start()
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
@@ -499,7 +533,7 @@ class Handles(commands.Cog):
     @commands.hybrid_command(brief="Mark this server's current members as active")
     @app_commands.describe(
         force='Mark them even if more than half the linked handles here would go '
-        'inactive'
+        'inactive; no if left out'
     )
     async def _updatestatus(self, ctx: commands.Context, force: bool = False) -> None:
         """Mark the linked handles of this server's current members as active,
@@ -601,16 +635,162 @@ class Handles(commands.Cog):
         with_lock=True,
     )
     async def _on_rating_changes(self, event: events.RatingChangesUpdate) -> None:
-        contest, changes = event.contest, event.rating_changes
+        if not self.bot.is_ready():
+            # The servers aren't known yet. The catch-up runs once they are.
+            self.logger.info(
+                f'Rank update for contest {event.contest.id} left to the catch-up: '
+                'the bot is not ready yet.'
+            )
+            return
+        await self._handle_contest(event.contest, event.rating_changes, time.time())
+
+    async def _handle_contest(
+        self,
+        contest: cf.Contest,
+        changes: builtins.list[cf.RatingChange],
+        now: float,
+    ) -> None:
+        """The rank update after ``contest``, rated with ``changes``, in each
+        server that has not had it, at ``now``; see _handle_server.
+        """
         change_by_handle = {change.handle: change for change in changes}
+        rated_at = max(
+            (change.ratingUpdateTimeSeconds for change in changes), default=None
+        )
         guilds = builtins.list(self.bot.guilds)
         # Each server logs its own failures, which stop nothing else.
-        await asyncio.gather(
-            *(self._after_contest(guild, contest, change_by_handle) for guild in guilds)
+        handled = await asyncio.gather(
+            *(
+                self._handle_server(guild, contest, change_by_handle, rated_at, now)
+                for guild in guilds
+            )
         )
         self.logger.info(
-            f'Rank update for contest {contest.id} finished in {len(guilds)} servers.'
+            f'Rank update for contest {contest.id} finished in {sum(handled)} servers.'
         )
+
+    async def _handle_server(
+        self,
+        guild: discord.Guild,
+        contest: cf.Contest,
+        change_by_handle: dict[str, cf.RatingChange],
+        rated_at: int | None,
+        now: float,
+    ) -> bool:
+        """The rank update of ``guild`` after ``contest``, once: it is claimed
+        first, so that neither a restart nor the catch-up does it again, and
+        one cut short is never done twice. A server the bot joined after the
+        rating changes is passed over. One whose members aren't all known now
+        is left unclaimed, to the catch-up: while it is unavailable, or for
+        30 minutes from when this run first found its member list loading;
+        after that, the update goes ahead with the members known, and a
+        warning says so. Whether it was done; a failure is logged.
+        """
+        where = f'server {guild.name} ({guild.id})'
+        problem = _member_list_problem(guild)
+        if problem is not None:
+            # An unavailable server waits until it is back, whatever it was
+            # noted as before.
+            since = None if guild.unavailable else self._loading_since.get(guild.id)
+            if since is None or now - since < _MEMBER_LIST_GRACE:
+                self.logger.info(
+                    f'Rank update of {where} after contest {contest.id} left to '
+                    f'the catch-up: {problem}.'
+                )
+                return False
+        try:
+            joined = guild.me.joined_at if guild.me is not None else None
+            late = (
+                joined is not None
+                and rated_at is not None
+                and joined.timestamp() > rated_at
+            )
+            if not await self.bot.user_db.claim_rank_update(guild.id, contest.id):
+                return False  # done already
+            if late:
+                return False  # the bot wasn't there then
+            if problem is not None:
+                self.logger.warning(
+                    f'Rank update of {where} after contest {contest.id} done with '
+                    f'the members known, as {problem} after 30 minutes.'
+                )
+            await self._after_contest(guild, contest, change_by_handle)
+        except db.DatabaseDisabledError:
+            return False  # --nodb: nothing is recorded, nor done
+        except Exception:
+            self.logger.exception(
+                f'Rank update of server {guild.name} ({guild.id}) after contest '
+                f'{contest.id} failed'
+            )
+            return False
+        return True
+
+    @tasks.task_spec(
+        name='RankUpdateCatchUp',
+        waiter=tasks.Waiter.fixed_delay(_CATCH_UP_INTERVAL),
+    )
+    async def _catch_up_task(self, _: Any) -> None:
+        await self._catch_up(time.time())
+
+    def _note_member_lists(self, now: float) -> None:
+        """Note, as of ``now``, which servers' member lists are loading, and
+        since when in this run of the bot; see _handle_server. A server that is
+        unavailable is not loading yet: its list loads once it is back. Each
+        catch-up notes them, contest or not, so that a list found loading again
+        later starts afresh; until noted, a server whose list is loading waits.
+        """
+        loading = set()
+        for guild in self.bot.guilds:
+            if not guild.unavailable and _member_list_problem(guild) is not None:
+                loading.add(guild.id)
+                self._loading_since.setdefault(guild.id, now)
+        for guild_id in builtins.list(self._loading_since):
+            if guild_id not in loading:
+                del self._loading_since[guild_id]
+
+    async def _catch_up(self, now: float) -> None:
+        """Do the rank updates that were missed: those of contests rated in
+        the last 48 hours, since rank updates were first recorded, in each
+        server that has not had them. Their rating changes were sent while
+        the bot was down or not ready, and are never sent again.
+        """
+        self._note_member_lists(now)
+        cf_cache = getattr(self.bot, 'cf_cache', None)
+        if cf_cache is None:
+            return
+        try:
+            start = await self.bot.user_db.rank_update_start()
+        except db.DatabaseDisabledError:
+            return  # --nodb: no rank update is recorded
+        since = max(start, now - _CATCH_UP_WINDOW)
+        finished = cf_cache.contest_cache.get_contests_in_phase('FINISHED')
+        for contest in builtins.list(finished):
+            # TLE looks for a contest's rating changes for 36 hours after it
+            # ends: one that ended long before can't have been rated since.
+            if contest.end_time is None or contest.end_time < since - _CATCH_UP_WINDOW:
+                continue
+            try:
+                # Done in every server: its changes needn't be read again.
+                claimed = await self.bot.user_db.rank_update_claims(contest.id)
+                if all(guild.id in claimed for guild in self.bot.guilds):
+                    continue
+                changes = (
+                    await cf_cache.rating_changes_cache.get_rating_changes_for_contest(
+                        contest.id
+                    )
+                )
+                if not changes:
+                    continue
+                if max(change.ratingUpdateTimeSeconds for change in changes) < since:
+                    continue
+                self.logger.info(
+                    f'Catching up on the rank update after contest {contest.id}.'
+                )
+                await self._handle_contest(contest, changes, now)
+            except Exception:
+                self.logger.exception(
+                    f'Rank update after contest {contest.id} not caught up on'
+                )
 
     async def _after_contest(
         self,

@@ -19,7 +19,7 @@ import contextlib
 import datetime as dt
 import logging
 from collections.abc import AsyncIterator, Callable
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -38,7 +38,7 @@ from tle.util import (
     oauth,
 )
 from tle.util.cache import ContestNotFound
-from tle.util.db.user_db_conn import UserDbConn
+from tle.util.db.user_db_conn import DummyUserDbConn, UserDbConn
 from tle.util.discord_common import NOT_IN_A_THREAD_MESSAGE
 
 # Real snowflakes are 64-bit, so use big ones.
@@ -143,6 +143,7 @@ def guild() -> MagicMock:
     guild.channels = []
     guild.roles = [guild.default_role]
     guild.me = MagicMock(spec=discord.Member)
+    guild.me.joined_at = None  # there all along
     guild.me.top_role = make_role(
         guild, BOT_ROLE_ID, 'TLE', position=BOT_POSITION, permissions=EVERYONE
     )
@@ -1375,6 +1376,7 @@ def other_guild() -> MagicMock:
     guild.channels = []
     guild.roles = [guild.default_role]
     guild.me = MagicMock(spec=discord.Member)
+    guild.me.joined_at = None  # there all along
     guild.me.top_role = make_role(
         guild, BOT_ROLE_ID + 1, 'TLE', position=BOT_POSITION, permissions=EVERYONE
     )
@@ -2442,3 +2444,480 @@ async def test_roleupdate_publish_of_a_contest_finds_a_renamed_member(
     assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == 'NewName'
     _, ranks, _ = ctx.send.await_args.kwargs['embeds']
     assert ranks.description.startswith(f'<@{MEMBER_ID}> [NewName]')
+
+
+# Rank updates missed while the bot was down, or not ready
+
+# When the catch-up runs: an hour after CONTEST was rated.
+RATED_AT = 1_700_010_000
+NOW = RATED_AT + 60 * 60
+
+
+async def records_from(user_db: UserDbConn, started_at: float) -> None:
+    """Rank updates recorded from ``started_at``, as if this version was
+    installed then.
+    """
+    await user_db.database.execute(
+        'UPDATE rank_update_start SET started_at = ? WHERE id = 1', (started_at,)
+    )
+
+
+def saved_changes(bot: MagicMock, changes: list[cf.RatingChange]) -> None:
+    """CONTEST finished, its rating changes ``changes`` saved in TLE's cache."""
+    bot.cf_cache = MagicMock()
+    bot.cf_cache.contest_cache.get_contests_in_phase.side_effect = lambda phase: (
+        [CONTEST] if phase == 'FINISHED' else []
+    )
+    bot.cf_cache.rating_changes_cache.get_rating_changes_for_contest = AsyncMock(
+        side_effect=lambda contest_id: changes if contest_id == CONTEST_ID else []
+    )
+    bot.cf_cache.rating_changes_cache.get_rating_changes_for_handle = AsyncMock(
+        return_value=[None, None]
+    )
+
+
+@pytest.fixture
+async def missed(
+    bot: MagicMock, guild: MagicMock, user_db: UserDbConn
+) -> tuple[MagicMock, MagicMock]:
+    """A server that posts rank changes, with Bobby linked, after CONTEST
+    was rated while nobody listened; its member and channel.
+    """
+    await records_from(user_db, RATED_AT - 60)
+    members = await linked_members(user_db, guild, ['Bobby'])
+    channel = await rankup_channel(user_db, guild)
+    saved_changes(bot, [change('Bobby', 1500, 1700)])
+    bot.guilds = [guild]
+    return members['Bobby'], channel
+
+
+def event(changes: list[cf.RatingChange]) -> events.RatingChangesUpdate:
+    return events.RatingChangesUpdate(contest=CONTEST, rating_changes=changes)
+
+
+async def test_rating_changes_before_the_bot_is_ready_are_left_to_the_catch_up(
+    cog: Any,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    bobby, channel = missed
+    bot.is_ready.return_value = False
+
+    await type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)]))
+
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+
+    bot.is_ready.return_value = True
+    await cog._catch_up(NOW)
+
+    assert f'{bobby.mention} [Bobby]' in posted_text(channel)
+    assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID}
+
+
+async def test_a_contest_is_handled_once_in_each_server(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    _, channel = missed
+    other = other_guild()
+    other_channel = await rankup_channel(user_db, other)
+    bot.guilds = [guild, other]
+
+    await cog._catch_up(NOW)
+    await cog._catch_up(NOW)  # its next run
+    await type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)]))
+
+    channel.send.assert_awaited_once()
+    # Nobody there was rated: handled, with nothing to post.
+    other_channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID, OTHER_GUILD_ID}
+
+
+async def test_the_listener_and_the_catch_up_together_handle_it_once(
+    cog: Any, missed: tuple[MagicMock, MagicMock]
+) -> None:
+    _, channel = missed
+
+    await asyncio.gather(
+        type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)])),
+        cog._catch_up(NOW),
+    )
+
+    channel.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ('started_at', 'now'),
+    [
+        (RATED_AT + 60, NOW),  # rated before this version was installed
+        (RATED_AT - 60, RATED_AT + 48 * 60 * 60 + 1),  # rated over 48 hours ago
+    ],
+    ids=['before the install', 'too long ago'],
+)
+async def test_the_catch_up_leaves_contests_rated_long_ago_or_before_it(
+    cog: Any,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+    started_at: float,
+    now: float,
+) -> None:
+    _, channel = missed
+    await records_from(user_db, started_at)
+
+    await cog._catch_up(now)
+
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+
+
+async def test_a_contest_rated_within_48_hours_is_caught_up_on(
+    cog: Any, missed: tuple[MagicMock, MagicMock]
+) -> None:
+    _, channel = missed
+
+    await cog._catch_up(RATED_AT + 48 * 60 * 60)
+
+    channel.send.assert_awaited_once()
+
+
+async def test_a_server_the_bot_joined_after_the_contest_is_passed_over(
+    cog: Any,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    _, channel = missed
+    guild.me.joined_at = dt.datetime.fromtimestamp(RATED_AT + 1, dt.timezone.utc)
+
+    await cog._catch_up(NOW)
+
+    channel.send.assert_not_awaited()
+    # Never looked at again.
+    assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID}
+
+
+async def test_one_server_failing_leaves_the_others_handled(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, channel = missed
+    broken = other_guild()
+    bot.guilds = [broken, guild]
+    after_contest = cog._after_contest
+
+    async def failing(server: Any, *args: Any) -> None:
+        if server is broken:
+            raise RuntimeError('boom')
+        await after_contest(server, *args)
+
+    monkeypatch.setattr(cog, '_after_contest', failing)
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await cog._catch_up(NOW)
+
+    channel.send.assert_awaited_once()
+    assert (
+        logging.ERROR,
+        f'Rank update of server Other Server ({OTHER_GUILD_ID}) after contest '
+        f'{CONTEST_ID} failed',
+        True,
+    ) in records(caplog, cog)
+
+
+async def test_a_contest_whose_changes_cannot_be_read_leaves_the_others(
+    cog: Any,
+    bot: MagicMock,
+    missed: tuple[MagicMock, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, channel = missed
+    unreadable = CONTEST._replace(id=CONTEST_ID + 1)
+    bot.cf_cache.contest_cache.get_contests_in_phase.side_effect = lambda phase: (
+        [unreadable, CONTEST] if phase == 'FINISHED' else []
+    )
+    read = bot.cf_cache.rating_changes_cache.get_rating_changes_for_contest
+    changes = [change('Bobby', 1500, 1700)]
+
+    async def failing(contest_id: int) -> list[cf.RatingChange]:
+        if contest_id == unreadable.id:
+            raise RuntimeError('boom')
+        return changes
+
+    read.side_effect = failing
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await cog._catch_up(NOW)
+
+    channel.send.assert_awaited_once()
+    assert (
+        logging.ERROR,
+        f'Rank update after contest {unreadable.id} not caught up on',
+        True,
+    ) in records(caplog, cog)
+
+
+async def test_the_catch_up_does_nothing_without_tles_caches(
+    cog: Any, bot: MagicMock
+) -> None:
+    # As in the boot tests, the bot has none.
+    await cog._catch_up(NOW)
+
+
+async def test_the_cog_listens_to_rating_changes_while_loaded(
+    cog: Any, bot: MagicMock
+) -> None:
+    bot.event_sys = events.EventSystem()
+
+    await cog.cog_load()
+    assert bot.event_sys.listeners_by_event[events.RatingChangesUpdate] == {
+        cog._on_rating_changes
+    }
+
+    await cog.cog_unload()
+    assert bot.event_sys.listeners_by_event[events.RatingChangesUpdate] == set()
+
+
+async def test_once_ready_the_catch_up_starts_once(cog: Any, bot: MagicMock) -> None:
+    bot.guilds = []  # without TLE's caches, its runs do nothing
+    try:
+        await cog.on_ready()
+        task = cog._catch_up_task
+        first = task.asyncio_task
+        await cog.on_ready()  # after a reconnect
+
+        assert task.running
+        assert task.asyncio_task is first
+    finally:
+        await cog.cog_unload()
+    assert not cog._catch_up_task.running
+
+
+@pytest.mark.parametrize('trouble', ['unavailable', 'partly loaded'])
+async def test_a_server_not_fully_known_is_left_to_a_later_catch_up(
+    cog: Any,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+    trouble: str,
+) -> None:
+    # Its members aren't all known: a claim now would leave some out for good.
+    bobby, channel = missed
+    if trouble == 'unavailable':
+        guild.unavailable = True
+    else:
+        guild.chunked = False
+
+    await cog._catch_up(NOW)
+
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+
+    guild.unavailable, guild.chunked = False, True
+    await cog._catch_up(NOW)
+
+    assert f'{bobby.mention} [Bobby]' in posted_text(channel)
+
+
+async def test_a_member_list_that_never_loads_holds_the_update_back_30_minutes(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # discord.py's count of a server's members can stay wrong for good. Another
+    # server, unavailable, keeps the contest open to later runs.
+    bobby, channel = missed
+    guild.chunked = False
+    away = other_guild()
+    away.unavailable = True
+    bot.guilds = [guild, away]
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await cog._catch_up(NOW)  # first found loading
+    await cog._catch_up(NOW + 30 * 60 - 1)
+    channel.send.assert_not_awaited()
+
+    for later in (NOW + 30 * 60, NOW + 40 * 60, NOW + 50 * 60):
+        await cog._catch_up(later)
+
+    assert f'{bobby.mention} [Bobby]' in posted_text(channel)
+    assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID}
+    warned = [record for record in records(caplog, cog) if record[0] == logging.WARNING]
+    # Once, as it was done.
+    assert warned == [
+        (
+            logging.WARNING,
+            f'Rank update of server Test Server ({GUILD_ID}) after contest '
+            f"{CONTEST_ID} done with the members known, as its member list hasn't "
+            'fully loaded after 30 minutes.',
+            False,
+        )
+    ]
+
+
+async def test_after_a_restart_a_loading_member_list_gets_its_30_minutes(
+    cog: Any,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    # Long after the rating, the bot starts while the server's members load.
+    _, channel = missed
+    guild.chunked = False
+    restarted = RATED_AT + 40 * 60 * 60
+
+    await cog._catch_up(restarted)
+
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+
+    guild.chunked = True
+    await cog._catch_up(restarted + 10 * 60)
+
+    channel.send.assert_awaited_once()
+
+
+async def test_time_spent_unavailable_is_no_time_spent_loading(
+    cog: Any,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    # Back after 40 minutes away, its member list only starts loading then.
+    _, channel = missed
+    guild.unavailable = True
+    await cog._catch_up(NOW)
+    await cog._catch_up(NOW + 40 * 60)
+    guild.unavailable, guild.chunked = False, False
+
+    await cog._catch_up(NOW + 50 * 60)
+    await cog._catch_up(NOW + 79 * 60)
+
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+
+    await cog._catch_up(NOW + 80 * 60)
+
+    channel.send.assert_awaited_once()
+
+
+async def test_a_server_gone_unavailable_since_it_was_noted_still_waits(
+    cog: Any,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    # Noted loading long ago, then unavailable before the next catch-up notes it.
+    _, channel = missed
+    guild.chunked = False
+    cog._note_member_lists(NOW)
+    guild.unavailable = True
+
+    await cog._handle_contest(CONTEST, [change('Bobby', 1500, 1700)], NOW + 40 * 60)
+
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+
+
+async def test_a_member_list_found_loading_again_later_starts_afresh(
+    cog: Any, bot: MagicMock, guild: MagicMock
+) -> None:
+    # Each catch-up notes the member lists, whether or not a contest is open.
+    bot.guilds = [guild]
+    guild.chunked = False
+    await cog._catch_up(NOW)
+    assert cog._loading_since == {GUILD_ID: NOW}
+
+    await cog._catch_up(NOW + 10 * 60)  # still loading: since NOW
+    assert cog._loading_since == {GUILD_ID: NOW}
+
+    guild.chunked = True
+    await cog._catch_up(NOW + 20 * 60)
+    assert cog._loading_since == {}
+
+    guild.chunked = False
+    await cog._catch_up(NOW + 2 * 60 * 60)
+    assert cog._loading_since == {GUILD_ID: NOW + 2 * 60 * 60}
+
+    bot.guilds = []  # the bot left it
+    await cog._catch_up(NOW + 3 * 60 * 60)
+    assert cog._loading_since == {}
+
+
+async def test_rating_changes_heard_while_the_member_list_loads_wait(
+    cog: Any,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    _, channel = missed
+    guild.chunked = False
+
+    await type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)]))
+
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+
+
+async def test_an_unavailable_server_waits_however_long_it_takes(
+    cog: Any,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    _, channel = missed
+    guild.unavailable = True
+
+    await cog._catch_up(RATED_AT + 47 * 60 * 60)
+
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+
+
+async def test_a_contest_every_server_had_is_not_read_again(
+    cog: Any, bot: MagicMock, missed: tuple[MagicMock, MagicMock]
+) -> None:
+    read = bot.cf_cache.rating_changes_cache.get_rating_changes_for_contest
+    await cog._catch_up(NOW)
+    read.reset_mock()
+
+    await cog._catch_up(NOW + 10 * 60)
+
+    read.assert_not_awaited()
+
+
+async def test_without_a_database_the_catch_up_does_nothing_quietly(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # --nodb: TLE's caches run, but nothing can be recorded. A plain bot, as
+    # a mock's setter looks into the stand-in, which refuses every look.
+    saved_changes(bot, [change('Bobby', 1500, 1700)])
+    cog.bot = SimpleNamespace(
+        user_db=DummyUserDbConn(),
+        cf_cache=bot.cf_cache,
+        guilds=[guild],
+        is_ready=lambda: True,
+    )
+    caplog.set_level(logging.INFO, logger=cog.logger.name)
+
+    await cog._catch_up(NOW)
+    await type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)]))
+
+    assert [
+        record for record in records(caplog, cog) if record[0] >= logging.WARNING
+    ] == []
