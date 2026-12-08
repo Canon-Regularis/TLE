@@ -408,8 +408,29 @@ class Contests(commands.Cog):
         # of the contests that started since the cog loaded.
         self._signups: dict[int, _SignUp] = {}
         self.leave_views: set[RatedVcLeaveView] = set()
+        # Where the contest list's refreshes come from, once loaded; none
+        # without TLE's caches, as in tests.
+        self._event_sys: events.EventSystem | None = None
+
+    async def cog_load(self) -> None:
+        # The caches start before the cogs load, and may have refreshed
+        # already: the contests known now, then each refresh from now on.
+        self._load_contest_lists()
+        self._event_sys = getattr(self.bot, 'event_sys', None)
+        if self._event_sys is not None:
+            self._event_sys.add_listener(self._on_contest_list_refresh)
 
     async def cog_unload(self) -> None:
+        if self._event_sys is not None:
+            with contextlib.suppress(events.ListenerNotRegistered):
+                self._event_sys.remove_listener(self._on_contest_list_refresh)
+            self._event_sys = None
+        assert isinstance(self._watch_rated_vcs_task, tasks.Task)
+        await self._watch_rated_vcs_task.stop()
+        for reminders in self.task_map.values():
+            for task in reminders:
+                task.cancel()
+        self.task_map.clear()
         for signup in self._signups.values():
             signup.open = False
             if signup.task is not None:
@@ -422,19 +443,31 @@ class Contests(commands.Cog):
         self.leave_views.clear()
 
     @commands.Cog.listener()
-    @discord_common.once
     async def on_ready(self) -> None:
-        assert isinstance(self._update_task, tasks.Task)
-        self._update_task.start()
         assert isinstance(self._watch_rated_vcs_task, tasks.Task)
-        self._watch_rated_vcs_task.start()
+        if not self._watch_rated_vcs_task.running:
+            self._watch_rated_vcs_task.start()
+        # The servers are known once the bot is ready: their reminders.
+        await self._reschedule_all_tasks()
 
-    @tasks.task_spec(
-        name='ContestCogUpdate',
-        waiter=tasks.Waiter.for_event(events.ContestListRefresh),
+    @events.listener_spec(
+        name='ContestListRefreshListener',
+        event_cls=events.ContestListRefresh,
+        with_lock=True,
     )
-    async def _update_task(self, _: Any) -> None:
-        contest_cache = self.bot.cf_cache.contest_cache
+    async def _on_contest_list_refresh(self, _: events.ContestListRefresh) -> None:
+        if self._load_contest_lists():
+            await self._reschedule_all_tasks()
+
+    def _load_contest_lists(self) -> bool:
+        """Read the future, active and finished contests from the contest
+        cache, and the start times reminders are for; whether there were any.
+        A cache that never loaded leaves the lists unknown.
+        """
+        cf_cache = getattr(self.bot, 'cf_cache', None)
+        if cf_cache is None or not cf_cache.contest_cache.contests:
+            return False
+        contest_cache = cf_cache.contest_cache
         self.future_contests = contest_cache.get_contests_in_phase('BEFORE')
         self.active_contests = (
             contest_cache.get_contests_in_phase('CODING')
@@ -455,29 +488,46 @@ class Contests(commands.Cog):
             if not cf_common.is_nonstandard_contest(contest):
                 # Exclude non-standard contests from reminders.
                 self.start_time_map[contest.startTimeSeconds].append(contest)
-        await self._reschedule_all_tasks()
+        return True
 
     async def _reschedule_all_tasks(self) -> None:
         for guild in self.bot.guilds:
             await self._reschedule_tasks(guild.id)
 
     async def _reschedule_tasks(self, guild_id: int) -> None:
+        # The settings first: from the cancel on, nothing awaits, so two
+        # callers at once (the bot ready, and a refresh) can't both add a set
+        # of reminders. The last to finish leaves its own.
+        settings = None
+        if self.start_time_map:
+            with contextlib.suppress(db.DatabaseDisabledError):
+                settings = await self.bot.user_db.get_reminder_settings(guild_id)
+        if settings is not None and self.start_time_map:
+            channel_id, role_id, before = settings
+            before = json.loads(before)
+            guild = self.bot.get_guild(int(guild_id))
+            if guild is None or guild.unavailable:
+                # Such as a server unavailable as the bot reconnects: the
+                # reminders it has still work, until one that can see it.
+                self.logger.info(
+                    f"Reminders of guild {guild_id} kept: the server can't be seen now."
+                )
+                return
+            channel = guild.get_channel(int(channel_id))
+            role = guild.get_role(int(role_id))
+            if channel is None or role is None:
+                # Deleted: the reminders stop, as with no settings.
+                self.logger.info(
+                    f'Reminders of guild {guild_id} stopped: its channel or role is '
+                    'gone.'
+                )
+                settings = None
         for task in self.task_map[guild_id]:
             task.cancel()
         self.task_map[guild_id].clear()
         self.logger.info(f'Tasks for guild {guild_id} cleared')
-        if not self.start_time_map:
+        if settings is None or not self.start_time_map:
             return
-        try:
-            settings = await self.bot.user_db.get_reminder_settings(guild_id)
-        except db.DatabaseDisabledError:
-            return
-        if settings is None:
-            return
-        channel_id, role_id, before = settings
-        channel_id, role_id, before = int(channel_id), int(role_id), json.loads(before)
-        guild = self.bot.get_guild(guild_id)
-        channel, role = guild.get_channel(channel_id), guild.get_role(role_id)
         for start_time, contests in self.start_time_map.items():
             for before_mins in before:
                 before_secs = 60 * before_mins

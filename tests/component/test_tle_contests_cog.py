@@ -17,6 +17,7 @@ import itertools
 import json
 import logging
 import sqlite3
+import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
@@ -72,7 +73,12 @@ from tle.cogs.contests import (
     _SignUp,
 )
 from tle.config import Settings
-from tle.util import codeforces_api as cf, codeforces_common as cf_common, tasks
+from tle.util import (
+    codeforces_api as cf,
+    codeforces_common as cf_common,
+    events,
+    tasks,
+)
 from tle.util.cache import ContestNotFound, RanklistNotMonitored
 from tle.util.codeforces_api import (
     Contest,
@@ -159,6 +165,7 @@ def guild(roles: dict[int, discord.Role]) -> MagicMock:
     for a role, and the bot's highest role is at BOT_POSITION.
     """
     guild = MagicMock(spec=discord.Guild, id=GUILD_ID)
+    guild.unavailable = False
     guild.default_role = make_role(
         guild, GUILD_ID, '@everyone', position=0, permissions=EVERYONE
     )
@@ -3480,3 +3487,243 @@ async def test_the_results_mention_the_rank_role_the_server_chose(
     rank_changes = str(embed.fields[0].value)
     assert chosen.mention in rank_changes
     assert first.mention not in rank_changes
+
+
+# The contest list at start
+
+
+def contest_cache(bot: MagicMock, contests: list[Contest]) -> None:
+    """TLE's contest cache, holding ``contests``, as it is once loaded."""
+    cache = MagicMock()
+    cache.contests = list(contests)
+    cache.get_contests_in_phase.side_effect = lambda phase: [
+        contest for contest in cache.contests if contest.phase == phase
+    ]
+    bot.cf_cache.contest_cache = cache
+
+
+def coming_contest() -> Contest:
+    return Contest(
+        id=CONTEST_ID,
+        name=CONTEST_NAME,
+        startTimeSeconds=int(time.time()) + 24 * 60 * 60,
+        durationSeconds=7200,
+        type='CF',
+        phase='BEFORE',
+        preparedBy=None,
+    )
+
+
+async def until(condition: Callable[[], bool]) -> None:
+    """Wait until ``condition`` holds, as a listener's task gets to run."""
+    for _ in range(100):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError('never happened')
+
+
+async def test_clist_future_answers_on_its_first_use_after_a_restart(
+    cog: Contests,
+    bot: MagicMock,
+    guild: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The cache loaded, and refreshed, before the cog: no refresh comes now.
+    contest_cache(bot, [coming_contest()])
+    bot.event_sys = events.EventSystem()
+    pages: list[Any] = []
+
+    async def paginate(channel: Any, given: list[Any], **kwargs: Any) -> None:
+        pages.extend(given)
+
+    monkeypatch.setattr(contests.paginator, 'paginate', paginate)
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    await cog.cog_load()
+    await type(cog).future.callback(cog, ctx)
+
+    [(_, embed)] = pages
+    assert CONTEST_NAME in str(embed.to_dict())
+
+
+async def test_a_contest_cache_that_never_loaded_leaves_the_list_unknown(
+    cog: Contests, bot: MagicMock, guild: MagicMock
+) -> None:
+    contest_cache(bot, [])
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    await cog.cog_load()
+
+    with pytest.raises(ContestCogError) as raised:
+        await type(cog).future.callback(cog, ctx)
+    assert str(raised.value) == (
+        "The contest list isn't loaded yet. Try again in a minute."
+    )
+
+
+async def test_each_refresh_reloads_the_lists_and_the_reminders(
+    cog: Contests, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contest_cache(bot, [])
+    bot.event_sys = events.EventSystem()
+    reschedule = AsyncMock()
+    monkeypatch.setattr(cog, '_reschedule_all_tasks', reschedule)
+    await cog.cog_load()
+    contest = coming_contest()
+    bot.cf_cache.contest_cache.contests = [contest]
+
+    bot.event_sys.dispatch(events.ContestListRefresh, [contest])
+    await until(lambda: reschedule.await_count == 1)
+
+    assert cog.future_contests == [contest]
+    assert cog.start_time_map == {contest.startTimeSeconds: [contest]}
+
+
+async def test_once_ready_it_schedules_the_reminders_of_every_server(
+    cog: Contests, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before, the bot knew no server to remind.
+    reschedule = AsyncMock()
+    monkeypatch.setattr(cog, '_reschedule_all_tasks', reschedule)
+
+    await cog.on_ready()
+    await cog.on_ready()  # after a reconnect
+
+    assert reschedule.await_count == 2
+    assert cog._watch_rated_vcs_task.running
+
+
+async def test_unloaded_it_stops_listening_and_watching(
+    cog: Contests, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contest_cache(bot, [])
+    bot.event_sys = events.EventSystem()
+    monkeypatch.setattr(cog, '_reschedule_all_tasks', AsyncMock())
+    await cog.cog_load()
+    await cog.on_ready()
+    reminder = asyncio.create_task(asyncio.sleep(60))
+    cog.task_map[GUILD_ID].append(reminder)
+
+    await cog.cog_unload()
+    await asyncio.sleep(0)
+
+    assert bot.event_sys.listeners_by_event[events.ContestListRefresh] == set()
+    assert not cog._watch_rated_vcs_task.running
+    assert reminder.cancelled()
+
+
+async def test_it_loads_without_tles_caches(bot: MagicMock) -> None:
+    # As in the boot tests, which leave TLE's caches out.
+    del bot.cf_cache
+    cog = Contests(bot)
+
+    await cog.cog_load()
+
+    assert cog.future_contests is None
+    await cog.cog_unload()
+
+
+async def test_two_reschedules_at_once_leave_one_set_of_reminders(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+) -> None:
+    # The bot ready, and a refresh of the contest list, at the same moment:
+    # each used to clear the reminders, then add its own after a read.
+    await user_db.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60, 10])
+    )
+    guild.get_channel.side_effect = {BOT_CHANNEL_ID: make_channel(BOT_CHANNEL_ID)}.get
+    bot.get_guild.side_effect = {GUILD_ID: guild}.get
+    bot.guilds = [guild]
+    contest = coming_contest()
+    cog.start_time_map[contest.startTimeSeconds].append(contest)
+
+    await asyncio.gather(cog._reschedule_all_tasks(), cog._reschedule_all_tasks())
+
+    # One reminder an hour before, one 10 minutes before.
+    assert len(cog.task_map[GUILD_ID]) == 2
+    await asyncio.sleep(0)
+    assert [task.cancelled() for task in cog.task_map[GUILD_ID]] == [False, False]
+
+
+async def test_reminders_stay_while_their_server_cannot_be_seen(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+) -> None:
+    # The bot reconnects while the server is unavailable: none of its channels
+    # or roles are known. Its reminders still work, and are kept.
+    await user_db.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
+    )
+    guild.get_channel.side_effect = {BOT_CHANNEL_ID: make_channel(BOT_CHANNEL_ID)}.get
+    bot.get_guild.side_effect = {GUILD_ID: guild}.get
+    bot.guilds = [guild]
+    contest = coming_contest()
+    cog.start_time_map[contest.startTimeSeconds].append(contest)
+    await cog._reschedule_all_tasks()
+    [reminder] = cog.task_map[GUILD_ID]
+    guild.unavailable = True
+    guild.get_channel.side_effect = lambda channel_id: None
+
+    await cog.on_ready()
+    await asyncio.sleep(0)
+
+    assert cog.task_map[GUILD_ID] == [reminder]
+    assert not reminder.cancelled()
+
+
+@pytest.mark.parametrize('gone', ['channel', 'role'])
+async def test_reminders_stop_once_their_channel_or_role_is_deleted(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    roles: dict[int, discord.Role],
+    pings_role: discord.Role,
+    gone: str,
+) -> None:
+    # The server is there, but the channel or role is not: no more pings.
+    await user_db.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
+    )
+    guild.get_channel.side_effect = {BOT_CHANNEL_ID: make_channel(BOT_CHANNEL_ID)}.get
+    bot.get_guild.side_effect = {GUILD_ID: guild}.get
+    bot.guilds = [guild]
+    contest = coming_contest()
+    cog.start_time_map[contest.startTimeSeconds].append(contest)
+    await cog._reschedule_all_tasks()
+    [reminder] = cog.task_map[GUILD_ID]
+    if gone == 'channel':
+        guild.get_channel.side_effect = lambda channel_id: None
+    else:
+        del roles[PINGS_ROLE_ID]
+
+    await cog._reschedule_all_tasks()
+    await asyncio.sleep(0)
+
+    assert cog.task_map[GUILD_ID] == []
+    assert reminder.cancelled()
+
+
+async def test_reminders_are_cleared_when_none_are_set_any_more(
+    cog: Contests, bot: MagicMock, guild: MagicMock
+) -> None:
+    # ;remind clear: no settings, so whatever was scheduled goes.
+    bot.get_guild.side_effect = {GUILD_ID: guild}.get
+    contest = coming_contest()
+    cog.start_time_map[contest.startTimeSeconds].append(contest)
+    reminder = asyncio.create_task(asyncio.sleep(60))
+    cog.task_map[GUILD_ID].append(reminder)
+
+    await cog._reschedule_tasks(GUILD_ID)
+    await asyncio.sleep(0)
+
+    assert cog.task_map[GUILD_ID] == []
+    assert reminder.cancelled()
