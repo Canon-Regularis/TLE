@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import time
 from contextlib import asynccontextmanager, closing
 
 import pytest
@@ -222,6 +223,28 @@ class TestHandleStatus:
             await user_db.mark_active_members('guild1', ids[:9])
 
         assert (refused.value.count, refused.value.active) == (10, 19)
+
+
+class TestRankUpdates:
+    async def test_the_first_claim_of_a_servers_rank_update_is_the_one(self, user_db):
+        assert await user_db.claim_rank_update(10, 1950)
+        assert not await user_db.claim_rank_update(10, 1950)
+        # Each server, and each contest, on its own.
+        assert await user_db.claim_rank_update(11, 1950)
+        assert await user_db.claim_rank_update(10, 1951)
+
+    async def test_the_servers_that_claimed_a_contest(self, user_db):
+        await user_db.claim_rank_update(10, 1950)
+        await user_db.claim_rank_update(11, 1950)
+        await user_db.claim_rank_update(12, 1951)
+
+        assert await user_db.rank_update_claims(1950) == {10, 11}
+        assert await user_db.rank_update_claims(1952) == set()
+
+    async def test_when_rank_updates_were_first_recorded(self, user_db):
+        before = time.time()
+        # Recorded as the file was made, just before.
+        assert before - 60 < await user_db.rank_update_start() <= before
 
 
 class TestHandleRename:

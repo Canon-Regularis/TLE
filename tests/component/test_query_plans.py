@@ -65,6 +65,12 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
         None,
     ),
     (
+        'rank_update_claims',
+        lambda db: db.rank_update_claims(1950),
+        'sqlite_autoindex_rank_update_1',
+        None,
+    ),
+    (
         'rename_handle',
         lambda db: db.rename_handle(1, 1, 'Tourist', 'tourist'),
         'ix_user_handle_guild_upper_handle',
