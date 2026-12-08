@@ -305,3 +305,70 @@ class TestDecorators:
             pass
 
         assert handler.lock is None
+
+
+# --- Subscriptions ---
+
+
+class TestSubscription:
+    async def test_it_keeps_every_event_sent_since_it_opened_in_order(self):
+        # Sent while nobody waits, which a one-off wait would miss.
+        es = EventSystem()
+        subscription = es.subscribe(ContestListRefresh)
+        es.dispatch(ContestListRefresh, [1])
+        es.dispatch(ContestListRefresh, [2])
+
+        assert (await asyncio.wait_for(subscription.get(), 1)).contests == [1]
+        assert (await asyncio.wait_for(subscription.get(), 1)).contests == [2]
+
+    async def test_it_keeps_nothing_sent_before_it_opened(self):
+        es = EventSystem()
+        es.dispatch(ContestListRefresh, [1])
+        subscription = es.subscribe(ContestListRefresh)
+        es.dispatch(ContestListRefresh, [2])
+
+        assert (await asyncio.wait_for(subscription.get(), 1)).contests == [2]
+
+    async def test_it_keeps_only_its_own_kind_of_event(self):
+        es = EventSystem()
+        subscription = es.subscribe(ContestListRefresh)
+        es.dispatch(RatingChangesUpdate, contest='c', rating_changes=[])
+        es.dispatch(ContestListRefresh, [1])
+
+        assert (await asyncio.wait_for(subscription.get(), 1)).contests == [1]
+
+    async def test_a_closed_one_keeps_nothing_more(self):
+        es = EventSystem()
+        subscription = es.subscribe(ContestListRefresh)
+        subscription.close()
+        subscription.close()  # twice does nothing more
+        es.dispatch(ContestListRefresh, [1])
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(subscription.get(), 0.05)
+        assert es.subscriptions_by_event[ContestListRefresh] == []
+
+    async def test_each_one_gets_every_event(self):
+        es = EventSystem()
+        first = es.subscribe(ContestListRefresh)
+        second = es.subscribe(ContestListRefresh)
+        es.dispatch(ContestListRefresh, [1])
+
+        assert (await asyncio.wait_for(first.get(), 1)).contests == [1]
+        assert (await asyncio.wait_for(second.get(), 1)).contests == [1]
+
+    async def test_listeners_and_one_off_waits_still_get_the_event(self):
+        es = EventSystem()
+        heard = asyncio.Event()
+
+        async def func(event):
+            heard.set()
+
+        es.add_listener(Listener('l', ContestListRefresh, func))
+        es.subscribe(ContestListRefresh)
+        waiting = asyncio.create_task(es.wait_for(ContestListRefresh, timeout=1))
+        await asyncio.sleep(0)
+        es.dispatch(ContestListRefresh, [1])
+
+        assert (await waiting).contests == [1]
+        await asyncio.wait_for(heard.wait(), 1)

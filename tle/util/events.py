@@ -47,13 +47,52 @@ class ListenerNotRegistered(EventError):
 # Event system
 
 
+class Subscription:
+    """The events of one type sent since it was opened, kept in order until
+    taken; see ``EventSystem.subscribe``.
+    """
+
+    def __init__(self, event_sys: 'EventSystem', event_cls: type[Event]) -> None:
+        self.event_cls = event_cls
+        self._event_sys = event_sys
+        self._queue: asyncio.Queue[Event] = asyncio.Queue()
+
+    def put(self, event: Event) -> None:
+        self._queue.put_nowait(event)
+
+    async def get(self) -> Event:
+        """The oldest event not yet taken, once there is one."""
+        return await self._queue.get()
+
+    def close(self) -> None:
+        """Stop keeping events; closing it again does nothing."""
+        self._event_sys.unsubscribe(self)
+
+
 class EventSystem:
-    """Rudimentary event system."""
+    """Rudimentary event system.
+
+    An event reaches each listener and each open subscription, then the
+    one-off waits of ``wait_for``. A subscription keeps the events that come
+    while its owner is busy, which a one-off wait would miss.
+    """
 
     def __init__(self) -> None:
         self.listeners_by_event: dict[type[Event], set[Listener]] = {}
         self.futures_by_event: dict[type[Event], list[asyncio.Future[Event]]] = {}
+        self.subscriptions_by_event: dict[type[Event], list[Subscription]] = {}
         self.logger = logging.getLogger(self.__class__.__name__)
+
+    def subscribe(self, event_cls: type[Event]) -> Subscription:
+        """Keep each event of ``event_cls`` sent from now on, until closed."""
+        subscription = Subscription(self, event_cls)
+        self.subscriptions_by_event.setdefault(event_cls, []).append(subscription)
+        return subscription
+
+    def unsubscribe(self, subscription: Subscription) -> None:
+        subscriptions = self.subscriptions_by_event.get(subscription.event_cls, [])
+        if subscription in subscriptions:
+            subscriptions.remove(subscription)
 
     def add_listener(self, listener: 'Listener') -> None:
         listeners = self.listeners_by_event.setdefault(listener.event_cls, set())
@@ -78,6 +117,8 @@ class EventSystem:
         event = event_cls(*args, **kwargs)
         for listener in self.listeners_by_event.get(event_cls, []):
             listener.trigger(event)
+        for subscription in self.subscriptions_by_event.get(event_cls, []):
+            subscription.put(event)
         futures = self.futures_by_event.pop(event_cls, [])
         for future in futures:
             if not future.done():
