@@ -77,7 +77,11 @@ everything.
   couldn't update, and why; after a round, the log gets one warning for each
   server. The rank changes are posted either way. A handle linked with
   `;handle set`, `/handle identify` or `/link codeforces` stays linked if the
-  rank role can't be given then: the reply says so, and why.
+  rank role can't be given then: the reply says so, and why. A contest rated
+  while the bot was down still gets its rank update and post once the bot is
+  back, if that is within 36 hours of the contest's end (TLE looks for a
+  contest's rating changes that long); each server has it once, and a server
+  the bot joined after the contest was rated is left out.
 - **Renamed handles.** Codeforces' handles ignore case, and so does the bot
   when it matches a member to a rating change or a cached account. A rank
   update, or a post of rank changes, saves a member's new handle when
