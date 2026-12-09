@@ -7,7 +7,7 @@ from discord.ext import commands
 
 import tle.util.codeforces_common as cf_common
 from tle.util import codeforces_api as cf
-from tle.util.events import Event
+from tle.util.events import Event, Subscription
 
 
 class TaskError(commands.CommandError):
@@ -36,23 +36,33 @@ class Waiter:
         *,
         run_first: bool = False,
         needs_instance: bool = False,
+        opens: Callable[[], Subscription] | None = None,
     ) -> None:
         """Initializes a waiter with the given coroutine function `func`.
 
         `run_first` indicates whether this waiter should be run before the task's `func`
         when run for the first time. `needs_instance` indicates whether a self argument
-        is required by the `func`.
+        is required by the `func`. `opens`, if given, opens a subscription as each
+        task that waits with this waiter starts; it is passed to `func`, after any
+        self argument, and closed as the task stops.
         """
         _ensure_coroutine_func(func)
         self.func = func
         self.run_first = run_first
         self.needs_instance = needs_instance
+        self.opens = opens
 
-    async def wait(self, instance: Any = None) -> Any:
-        if self.needs_instance:
-            return await self.func(instance)
-        else:
-            return await self.func()
+    def open(self) -> Subscription | None:
+        """What a task that starts waiting with this waiter keeps; see `opens`."""
+        return None if self.opens is None else self.opens()
+
+    async def wait(
+        self, instance: Any = None, subscription: Subscription | None = None
+    ) -> Any:
+        args = [instance] if self.needs_instance else []
+        if self.opens is not None:
+            args.append(subscription)
+        return await self.func(*args)
 
     @staticmethod
     def fixed_delay(delay: float, run_first: bool = False) -> 'Waiter':
@@ -71,13 +81,18 @@ class Waiter:
     def for_event(event_cls: type[Event], run_first: bool = True) -> 'Waiter':
         """Returns a waiter that waits for the given event.
 
-        The waiter returns the result of the event.
+        The waiter returns the event. Each task that waits with it keeps the
+        events sent from the moment it starts, so one sent while the task
+        runs is waited for next, not missed.
         """
 
-        async def wait_func() -> Event:
-            return await cf_common.event_sys.wait_for(event_cls)
+        def subscribe() -> Subscription:
+            return cf_common.event_sys.subscribe(event_cls)
 
-        return Waiter(wait_func, run_first=run_first)
+        async def wait_func(subscription: Subscription) -> Event:
+            return await subscription.get()
+
+        return Waiter(wait_func, run_first=run_first, opens=subscribe)
 
 
 class ExceptionHandler:
@@ -128,6 +143,7 @@ class Task:
         self._exception_handler = exception_handler
         self.instance = instance
         self.asyncio_task: asyncio.Task[None] | None = None
+        self._subscription: Subscription | None = None
         self.logger = logging.getLogger(self.__class__.__name__)
 
     def waiter(
@@ -161,6 +177,8 @@ class Task:
         if self.running:
             raise TaskAlreadyRunning(self.name)
         self.logger.info(f'Starting up task `{self.name}`.')
+        # Before the task first runs: what is sent meanwhile is kept.
+        self._subscription = self._waiter.open()
         self.asyncio_task = asyncio.create_task(self._task())
 
     async def manual_trigger(self, arg: Any = None) -> None:
@@ -170,6 +188,7 @@ class Task:
 
     async def stop(self) -> None:
         """Stops the task, interrupting the currently running coroutines."""
+        self._close_subscription()
         if self.running and self.asyncio_task is not None:
             self.logger.info(f'Stopping task `{self.name}`.')
             self.asyncio_task.cancel()
@@ -177,14 +196,19 @@ class Task:
                 0
             )  # To ensure cancellation if called from within the task itself.
 
+    def _close_subscription(self) -> None:
+        if self._subscription is not None:
+            self._subscription.close()
+            self._subscription = None
+
     async def _task(self) -> None:
         assert self._waiter is not None
         arg = None
         if self._waiter.run_first:
-            arg = await self._waiter.wait(self.instance)
+            arg = await self._waiter.wait(self.instance, self._subscription)
         while True:
             await self._execute_func(arg)
-            arg = await self._waiter.wait(self.instance)
+            arg = await self._waiter.wait(self.instance, self._subscription)
 
     async def _execute_func(self, arg: Any) -> None:
         try:
