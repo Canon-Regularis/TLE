@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import time
 from contextlib import asynccontextmanager, closing
 
 import pytest
@@ -26,6 +27,8 @@ from tle.util.db.user_db_conn import (
     RatedVC,
     RatedVcBusyError,
     ResultsPost,
+    StatusChange,
+    TooManyInactiveError,
     UniqueConstraintFailed,
     UserDbConn,
     Winner,
@@ -134,10 +137,203 @@ class TestHandleStatus:
         await user_db.set_handle(1, 'guild1', 'alice')
         await user_db.set_handle(2, 'guild1', 'bob')
         await user_db.set_handle(3, 'guild2', 'carol')
-        rc = await user_db.mark_active_members('guild1', [2, 4])
-        assert rc == 1
+        change = await user_db.mark_active_members('guild1', [2, 4])
+        assert change == StatusChange(activated=0, deactivated=1, active=1)
         assert await user_db.get_handles_for_guild('guild1') == [(2, 'bob')]
         assert await user_db.get_handles_for_guild('guild2') == [(3, 'carol')]
+
+    async def test_mark_active_members_marks_members_who_came_back_active(
+        self, user_db
+    ):
+        # Back while the bot was offline: on_member_join never saw them.
+        await user_db.set_handle(1, 'guild1', 'alice')
+        await user_db.set_handle(2, 'guild1', 'bob')
+        await user_db.set_inactive([('guild1', 2)])
+
+        change = await user_db.mark_active_members('guild1', [1, 2])
+
+        assert change == StatusChange(activated=1, deactivated=0, active=2)
+        assert await user_db.get_handles_for_guild('guild1') == [
+            (1, 'alice'),
+            (2, 'bob'),
+        ]
+
+    async def test_mark_active_members_counts_only_what_changes(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'alice')
+        await user_db.set_handle(2, 'guild1', 'bob')
+        await user_db.set_inactive([('guild1', 2)])
+
+        change = await user_db.mark_active_members('guild1', [1])
+
+        assert change == StatusChange(activated=0, deactivated=0, active=1)
+
+    @staticmethod
+    async def server_of(user_db, active: int) -> list[int]:
+        """``active`` members of guild1 with a handle; their ids."""
+        ids = list(range(1, active + 1))
+        for user_id in ids:
+            await user_db.set_handle(user_id, 'guild1', f'handle{user_id}')
+        return ids
+
+    async def test_mark_active_members_refuses_more_than_half_at_once(self, user_db):
+        ids = await self.server_of(user_db, 21)
+
+        with pytest.raises(TooManyInactiveError) as refused:
+            await user_db.mark_active_members('guild1', ids[:10])
+
+        assert (refused.value.count, refused.value.active) == (11, 21)
+        assert len(await user_db.get_handles_for_guild('guild1')) == 21
+
+    async def test_mark_active_members_allows_half(self, user_db):
+        ids = await self.server_of(user_db, 20)
+
+        change = await user_db.mark_active_members('guild1', ids[:10])
+
+        assert change == StatusChange(activated=0, deactivated=10, active=10)
+
+    async def test_mark_active_members_allows_fewer_than_ten(self, user_db):
+        ids = await self.server_of(user_db, 9)
+
+        change = await user_db.mark_active_members('guild1', ids[:0])
+
+        assert change == StatusChange(activated=0, deactivated=9, active=0)
+
+    async def test_mark_active_members_refuses_ten_of_eleven(self, user_db):
+        ids = await self.server_of(user_db, 11)
+
+        with pytest.raises(TooManyInactiveError):
+            await user_db.mark_active_members('guild1', ids[:1])
+
+    async def test_mark_active_members_with_force_marks_them_all(self, user_db):
+        ids = await self.server_of(user_db, 21)
+
+        change = await user_db.mark_active_members('guild1', ids[:1], force=True)
+
+        assert change == StatusChange(activated=0, deactivated=20, active=1)
+        assert await user_db.get_handles_for_guild('guild1') == [(1, 'handle1')]
+
+    async def test_a_refusal_still_counts_the_handles_already_inactive_out(
+        self, user_db
+    ):
+        # More than half of those active, not of all: 10 of 19 active.
+        ids = await self.server_of(user_db, 25)
+        await user_db.set_inactive([('guild1', user_id) for user_id in ids[19:]])
+
+        with pytest.raises(TooManyInactiveError) as refused:
+            await user_db.mark_active_members('guild1', ids[:9])
+
+        assert (refused.value.count, refused.value.active) == (10, 19)
+
+
+class TestRankUpdates:
+    async def test_the_first_claim_of_a_servers_rank_update_is_the_one(self, user_db):
+        assert await user_db.claim_rank_update(10, 1950)
+        assert not await user_db.claim_rank_update(10, 1950)
+        # Each server, and each contest, on its own.
+        assert await user_db.claim_rank_update(11, 1950)
+        assert await user_db.claim_rank_update(10, 1951)
+
+    async def test_the_servers_that_claimed_a_contest(self, user_db):
+        await user_db.claim_rank_update(10, 1950)
+        await user_db.claim_rank_update(11, 1950)
+        await user_db.claim_rank_update(12, 1951)
+
+        assert await user_db.rank_update_claims(1950) == {10, 11}
+        assert await user_db.rank_update_claims(1952) == set()
+
+    async def test_when_rank_updates_were_first_recorded(self, user_db):
+        before = time.time()
+        # Recorded as the file was made, just before.
+        assert before - 60 < await user_db.rank_update_start() <= before
+
+
+class TestHandleRename:
+    async def test_rename_handle(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'old_name')
+
+        assert await user_db.rename_handle(1, 'guild1', 'old_name', 'New_Name')
+
+        assert await user_db.get_handle(1, 'guild1') == 'New_Name'
+
+    async def test_a_handle_changed_meanwhile_is_not_renamed(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'linked_since')
+
+        assert not await user_db.rename_handle(1, 'guild1', 'old_name', 'New_Name')
+
+        assert await user_db.get_handle(1, 'guild1') == 'linked_since'
+
+    @pytest.mark.parametrize('taken', ['New_Name', 'new_name'])
+    async def test_a_handle_another_member_has_is_refused(self, user_db, taken):
+        await user_db.set_handle(1, 'guild1', 'old_name')
+        await user_db.set_handle(2, 'guild1', taken)
+
+        with pytest.raises(UniqueConstraintFailed):
+            await user_db.rename_handle(1, 'guild1', 'old_name', 'New_Name')
+
+        assert await user_db.get_handle(1, 'guild1') == 'old_name'
+
+    async def test_the_case_alone_may_change(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'new_name')
+
+        assert await user_db.rename_handle(1, 'guild1', 'new_name', 'New_Name')
+
+        assert await user_db.get_handle(1, 'guild1') == 'New_Name'
+
+    async def test_another_server_s_member_may_have_it(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'old_name')
+        await user_db.set_handle(2, 'guild2', 'New_Name')
+
+        assert await user_db.rename_handle(1, 'guild1', 'old_name', 'New_Name')
+
+
+def cached(handle: str, rating: int | None = 1500, country: str | None = None):
+    """An account as the cache stores it."""
+    return (handle, None, None, country, None, None, 0, rating, rating, 0, 0, 0, '')
+
+
+class TestCfUsersForGuild:
+    async def test_the_account_is_found_whatever_the_case(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'tourist')
+        await user_db.cache_cf_user(cached('Tourist', 3800))
+
+        [(user_id, user)] = await user_db.get_cf_users_for_guild('guild1')
+
+        assert (user_id, user.handle, user.rating) == (1, 'Tourist', 3800)
+
+    async def test_a_member_without_a_cached_account_keeps_their_handle(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'tourist')
+
+        [(user_id, user)] = await user_db.get_cf_users_for_guild('guild1')
+
+        assert (user_id, user.handle, user.rating, user.country) == (
+            1,
+            'tourist',
+            None,
+            None,
+        )
+
+    @pytest.mark.parametrize('order', ['exact first', 'exact last'])
+    async def test_two_cached_cases_give_one_account_the_exact_one(
+        self, user_db, order
+    ):
+        await user_db.set_handle(1, 'guild1', 'Tourist')
+        accounts = [cached('Tourist', 3800), cached('TOURIST', 1200)]
+        for account in accounts if order == 'exact first' else accounts[::-1]:
+            await user_db.cache_cf_user(account)
+
+        [(user_id, user)] = await user_db.get_cf_users_for_guild('guild1')
+
+        assert (user_id, user.handle, user.rating) == (1, 'Tourist', 3800)
+
+    async def test_only_the_server_s_active_members(self, user_db):
+        await user_db.set_handle(1, 'guild1', 'alice')
+        await user_db.set_handle(2, 'guild1', 'bob')
+        await user_db.set_handle(3, 'guild2', 'carol')
+        await user_db.set_inactive([('guild1', 2)])
+
+        users = await user_db.get_cf_users_for_guild('guild1')
+
+        assert [(user_id, user.handle) for user_id, user in users] == [(1, 'alice')]
 
 
 class TestCfUserCache:
@@ -916,8 +1112,17 @@ class TestFailureLeavesNoTrace:
         async def change():
             await user_db.mark_active_members(10, [2])
 
-        assert await fails_cleanly_at_every_statement(user_db.database, change) == 2
+        assert await fails_cleanly_at_every_statement(user_db.database, change) == 3
         assert await user_db.get_handles_for_guild(10) == [(2, 'bob')]
+
+    async def test_rename_handle(self, user_db):
+        await user_db.set_handle(1, 10, 'old_name')
+
+        async def change():
+            await user_db.rename_handle(1, 10, 'old_name', 'New_Name')
+
+        assert await fails_cleanly_at_every_statement(user_db.database, change) == 2
+        assert await user_db.get_handle(1, 10) == 'New_Name'
 
     async def test_delete_starboard_emoji(self, user_db):
         await user_db.add_starboard_emoji('guild1', 'star', 5, 0xFFAA10)

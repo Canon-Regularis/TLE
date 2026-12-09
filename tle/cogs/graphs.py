@@ -1424,18 +1424,19 @@ class Graphs(commands.Cog):
         )
 
         rating_changes = await cf.contest.ratingChanges(contest_id=contest_id)
+        # Codeforces' handles ignore case; a stored or typed one may not match it.
+        marked = {handle.lower() for handle in handles}
         if in_server:
-            guild_handles = set(
-                handle
-                for discord_id, handle in await self.bot.user_db.get_handles_for_guild(
+            wanted = marked | {
+                handle.lower()
+                for _, handle in await self.bot.user_db.get_handles_for_guild(
                     ctx.guild.id
                 )
-            )
+            }
             rating_changes = [
                 rating_change
                 for rating_change in rating_changes
-                if rating_change.handle in guild_handles
-                or rating_change.handle in handles
+                if rating_change.handle.lower() in wanted
             ]
 
         if not rating_changes:
@@ -1444,7 +1445,7 @@ class Graphs(commands.Cog):
         users_to_mark = {}
         for rating_change in rating_changes:
             user_delta = rating_change.newRating - rating_change.oldRating
-            if rating_change.handle in handles:
+            if rating_change.handle.lower() in marked:
                 users_to_mark[rating_change.handle] = (rating_change.rank, user_delta)
 
         ymargin = 50

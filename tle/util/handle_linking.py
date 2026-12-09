@@ -126,25 +126,43 @@ async def link_handle(
             f'The handle {markdown.code(user.handle)} is already associated with '
             'another user.'
         ) from exc
-    problem = None
-    try:
-        await update_member_rank_role(
-            member, user.rank, reason=reason, user_db=user_db, log=log, roles=roles
-        )
-    except discord_common.RoleRefused as error:
-        problem = error.problem.text
-    except discord.Forbidden:  # taking the other rank roles away
-        problem = discord_common.REFUSED_BY_DISCORD
-    except discord.HTTPException as error:
-        problem = f'Discord failed ({error.status} {error.text})'
-    except HandleLinkError as error:  # its role was deleted meanwhile
-        problem = str(error)
+    problem = await rank_role_problem(
+        member, user.rank, reason=reason, user_db=user_db, log=log, roles=roles
+    )
     if problem is not None:
         log.info(
             f'Member {member.id} linked to {user.handle} in server {guild.id}, '
             f'without their rank role: {problem}'
         )
     return LinkResult(problem)
+
+
+async def rank_role_problem(
+    member: discord.Member,
+    rank: cf.Rank,
+    *,
+    reason: str,
+    user_db: db.UserDbConn,
+    log: logging.Logger = logger,
+    roles: dict[str, discord.Role | bot_roles.RoleChoiceError] | None = None,
+) -> str | None:
+    """Give ``member`` the role for ``rank``, as ``update_member_rank_role``
+    does; why it couldn't, or None. For a member whose handle is saved
+    already, where a role problem is worth saying, not failing over.
+    """
+    try:
+        await update_member_rank_role(
+            member, rank, reason=reason, user_db=user_db, log=log, roles=roles
+        )
+    except discord_common.RoleRefused as error:
+        return error.problem.text
+    except discord.Forbidden:  # taking the other rank roles away
+        return discord_common.REFUSED_BY_DISCORD
+    except discord.HTTPException as error:
+        return f'Discord failed ({error.status} {error.text})'
+    except HandleLinkError as error:  # no role it may give, or deleted meanwhile
+        return str(error)
+    return None
 
 
 async def update_member_rank_role(

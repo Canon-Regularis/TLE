@@ -1,11 +1,14 @@
 import asyncio
 import builtins
 import collections
+import contextlib
 import dataclasses
 import datetime as dt
 import html
 import io
 import logging
+import time
+from collections.abc import Collection
 from typing import Any, Literal
 
 import cairo
@@ -20,6 +23,7 @@ from tle.util import (
     bot_roles,
     codeforces_api as cf,
     codeforces_common as cf_common,
+    db,
     discord_common,
     events,
     handle_linking,
@@ -40,7 +44,19 @@ _NAME_MAX_LEN = 20
 _PAGINATE_WAIT_TIME = 5 * 60  # 5 minutes
 _TOP_DELTAS_COUNT = 10
 _MAX_RATING_CHANGES_PER_EMBED = 15
+# Discord's limit on an embed's description.
+_EMBED_DESCRIPTION_MAX = 4096
 _UPDATE_HANDLE_STATUS_INTERVAL = 6 * 60 * 60  # 6 hours
+# How often rank updates are caught up on, and how long after its rating
+# changes a contest is still caught up on: the changes of one rated while the
+# bot was down, or before it was ready, were sent when nobody listened.
+_CATCH_UP_INTERVAL = 10 * 60
+_CATCH_UP_WINDOW = 48 * 60 * 60
+# How long a rank update waits for a server's member list to load, from when
+# this run of the bot first finds it loading. discord.py's count of a
+# server's members can stay wrong, so after this the update goes ahead with
+# the members known.
+_MEMBER_LIST_GRACE = 30 * 60
 
 # What the options that take a choice accept, by command and option, for a
 # value that is missing or isn't one of them. discord.py's own reply names the
@@ -345,6 +361,26 @@ def _members(count: int) -> str:
     return f'{count} member' if count == 1 else f'{count} members'
 
 
+def _member_list_problem(guild: discord.Guild) -> str | None:
+    """Why ``guild``'s member list can't be trusted now to say who left, or
+    None. discord.py counts a server as chunked once it has all its members.
+    """
+    if guild.unavailable:
+        return 'the server is unavailable'
+    if not guild.chunked:
+        return "its member list hasn't fully loaded"
+    return None
+
+
+def _status_text(change: db.StatusChange) -> str:
+    """/_updatestatus's reply: what it changed."""
+    again = f' ({change.activated} of them again)' if change.activated else ''
+    return (
+        f'Marked {_members(change.active)} with a linked handle as active{again}, '
+        f'and {change.deactivated} who left as inactive.'
+    )
+
+
 def _not_updated_text(report: RankRoleReport) -> str:
     """/roleupdate now's reply when some rank roles weren't updated: how many
     for each reason, and what to do about it.
@@ -396,6 +432,60 @@ def _not_updated_text(report: RankRoleReport) -> str:
     return '\n'.join(lines)
 
 
+@dataclasses.dataclass
+class _Renames:
+    """What ;handle unmagic did, one line for each handle: renamed, skipped
+    and failed.
+    """
+
+    changed: list[str] = dataclasses.field(default_factory=list)
+    skipped: list[str] = dataclasses.field(default_factory=list)
+    failed: list[str] = dataclasses.field(default_factory=list)
+
+    def embed(self) -> discord.Embed:
+        """The reply: the counts, then each handle under its heading, cut to
+        fit an embed. Those that need a look come first, so that a cut drops
+        only handles that changed.
+        """
+        if not (self.changed or self.skipped or self.failed):
+            return discord_common.embed_success(
+                'No linked handle has changed on Codeforces.'
+            )
+        lines = [
+            f'Changed {len(self.changed)}, skipped {len(self.skipped)}, failed '
+            f'{len(self.failed)}.'
+        ]
+        for title, each in (
+            ('Failed', self.failed),
+            ('Skipped', self.skipped),
+            ('Changed', self.changed),
+        ):
+            if each:
+                lines += ['', f'**{title}**', *each]
+        text = _fit(lines, _EMBED_DESCRIPTION_MAX)
+        if self.skipped or self.failed:
+            return discord_common.embed_alert(text)
+        return discord_common.embed_success(text)
+
+
+def _fit(lines: list[str], limit: int) -> str:
+    """``lines``, one per line, as many as fit in ``limit`` characters; if
+    some don't, a last line says how many handles were left out.
+    """
+    kept = list(lines)
+    text = '\n'.join(kept)
+    while len(text) > limit:
+        kept.pop()
+        # No heading, nor the blank line before it, left with nothing under it.
+        while kept and (not kept[-1] or kept[-1].startswith('**')):
+            kept.pop()
+        left_out = sum(
+            1 for line in lines[len(kept) :] if line and not line.startswith('**')
+        )
+        text = '\n'.join([*kept, f'…and {left_out} more'])
+    return text
+
+
 def _linked_handle_line(platform: str, handle: str, url: str) -> str:
     """'**Platform:** handle', the handle linked to its profile."""
     return f'**{platform}:** {markdown.link(handle, url)}'
@@ -406,20 +496,46 @@ class Handles(commands.Cog):
         self.bot: commands.Bot = bot
         self.logger: logging.Logger = logging.getLogger(self.__class__.__name__)
         self.converter: commands.MemberConverter = commands.MemberConverter()
+        # Where rating changes come from, once loaded; none without TLE's
+        # caches, as in tests.
+        self._event_sys: events.EventSystem | None = None
+        # When each server was first found with its member list loading.
+        self._loading_since: dict[int, float] = {}
+
+    async def cog_load(self) -> None:
+        # The caches start before the cogs load, and may send rating changes
+        # before the bot is ready: the listener leaves those to the catch-up.
+        self._event_sys = getattr(self.bot, 'event_sys', None)
+        if self._event_sys is not None:
+            self._event_sys.add_listener(self._on_rating_changes)
+
+    async def cog_unload(self) -> None:
+        if self._event_sys is not None:
+            with contextlib.suppress(events.ListenerNotRegistered):
+                self._event_sys.remove_listener(self._on_rating_changes)
+            self._event_sys = None
+        for task in (self._set_ex_users_inactive_task, self._catch_up_task):
+            assert isinstance(task, tasks.Task)
+            await task.stop()
 
     @commands.Cog.listener()
-    @discord_common.once
     async def on_ready(self) -> None:
-        self.bot.event_sys.add_listener(self._on_rating_changes)
-        assert isinstance(self._set_ex_users_inactive_task, tasks.Task)
-        self._set_ex_users_inactive_task.start()
+        # Once, though the bot is ready again after each reconnect.
+        for task in (self._set_ex_users_inactive_task, self._catch_up_task):
+            assert isinstance(task, tasks.Task)
+            if not task.running:
+                task.start()
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
         await self.bot.user_db.set_inactive([(member.guild.id, member.id)])
 
     @commands.hybrid_command(brief="Mark this server's current members as active")
-    async def _updatestatus(self, ctx: commands.Context) -> None:
+    @app_commands.describe(
+        force='Mark them even if more than half the linked handles here would go '
+        'inactive; no if left out'
+    )
+    async def _updatestatus(self, ctx: commands.Context, force: bool = False) -> None:
         """Mark the linked handles of this server's current members as active,
         and those of members who have left as inactive.
 
@@ -427,15 +543,32 @@ class Handles(commands.Cog):
         this up to date as members join and leave, so you need this only if it
         missed some, for example while it was offline.
 
+        It waits until the server's member list has fully loaded. If at least
+        10 handles, and more than half of the active ones, would go inactive at
+        once, it refuses unless you add force.
+
         Examples:
             /_updatestatus
             ;_updatestatus
+            /_updatestatus force:true
         """
-        rc = await self.bot.user_db.mark_active_members(
-            ctx.guild.id, [m.id for m in ctx.guild.members]
-        )
-        members = 'member' if rc == 1 else 'members'
-        await ctx.send(f'Marked {rc} {members} with a linked handle as active.')
+        problem = _member_list_problem(ctx.guild)
+        if problem is not None:
+            raise HandleCogError(
+                f"I can't update the handles' status now: {problem}. Try again in "
+                'a few minutes.'
+            )
+        try:
+            change = await self.bot.user_db.mark_active_members(
+                ctx.guild.id, [m.id for m in ctx.guild.members], force=force
+            )
+        except db.TooManyInactiveError as e:
+            raise HandleCogError(
+                f'{e.count} of the {e.active} linked handles here would be marked '
+                'inactive. If those members really left, use '
+                '`/_updatestatus force:true`.'
+            ) from e
+        await ctx.send(_status_text(change))
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
@@ -465,18 +598,36 @@ class Handles(commands.Cog):
         waiter=tasks.Waiter.fixed_delay(_UPDATE_HANDLE_STATUS_INTERVAL),
     )
     async def _set_ex_users_inactive_task(self, _: Any) -> None:
-        # To set users inactive in case the bot was dead when they left.
-        to_set_inactive = []
-        for guild in self.bot.guilds:
-            user_id_handle_pairs = await self.bot.user_db.get_handles_for_guild(
-                guild.id
-            )
-            to_set_inactive += [
-                (guild.id, user_id)
-                for user_id, _ in user_id_handle_pairs
-                if guild.get_member(user_id) is None
-            ]
-        await self.bot.user_db.set_inactive(to_set_inactive)
+        # Members who left, or came back, while the bot was offline. Each
+        # server on its own: one that can't be trusted now is left for later.
+        for guild in builtins.list(self.bot.guilds):
+            where = f'server {guild.name} ({guild.id})'
+            problem = _member_list_problem(guild)
+            if problem is not None:
+                self.logger.info(f'Handle status of {where} not updated: {problem}.')
+                continue
+            try:
+                change = await self.bot.user_db.mark_active_members(
+                    guild.id, [member.id for member in guild.members]
+                )
+            except db.DatabaseDisabledError:
+                return
+            except db.TooManyInactiveError as e:
+                self.logger.warning(
+                    f'Handle status of {where} not updated: {e.count} of its '
+                    f'{e.active} active handles would be marked inactive at once. '
+                    'If those members really left, use /_updatestatus force:true '
+                    'there.'
+                )
+                continue
+            except Exception:
+                self.logger.exception(f'Handle status of {where} not updated')
+                continue
+            if change.activated or change.deactivated:
+                self.logger.info(
+                    f'Handle status of {where}: {change.activated} marked active '
+                    f'again, {change.deactivated} marked inactive.'
+                )
 
     @events.listener_spec(
         name='RatingChangesListener',
@@ -484,16 +635,162 @@ class Handles(commands.Cog):
         with_lock=True,
     )
     async def _on_rating_changes(self, event: events.RatingChangesUpdate) -> None:
-        contest, changes = event.contest, event.rating_changes
+        if not self.bot.is_ready():
+            # The servers aren't known yet. The catch-up runs once they are.
+            self.logger.info(
+                f'Rank update for contest {event.contest.id} left to the catch-up: '
+                'the bot is not ready yet.'
+            )
+            return
+        await self._handle_contest(event.contest, event.rating_changes, time.time())
+
+    async def _handle_contest(
+        self,
+        contest: cf.Contest,
+        changes: builtins.list[cf.RatingChange],
+        now: float,
+    ) -> None:
+        """The rank update after ``contest``, rated with ``changes``, in each
+        server that has not had it, at ``now``; see _handle_server.
+        """
         change_by_handle = {change.handle: change for change in changes}
+        rated_at = max(
+            (change.ratingUpdateTimeSeconds for change in changes), default=None
+        )
         guilds = builtins.list(self.bot.guilds)
         # Each server logs its own failures, which stop nothing else.
-        await asyncio.gather(
-            *(self._after_contest(guild, contest, change_by_handle) for guild in guilds)
+        handled = await asyncio.gather(
+            *(
+                self._handle_server(guild, contest, change_by_handle, rated_at, now)
+                for guild in guilds
+            )
         )
         self.logger.info(
-            f'Rank update for contest {contest.id} finished in {len(guilds)} servers.'
+            f'Rank update for contest {contest.id} finished in {sum(handled)} servers.'
         )
+
+    async def _handle_server(
+        self,
+        guild: discord.Guild,
+        contest: cf.Contest,
+        change_by_handle: dict[str, cf.RatingChange],
+        rated_at: int | None,
+        now: float,
+    ) -> bool:
+        """The rank update of ``guild`` after ``contest``, once: it is claimed
+        first, so that neither a restart nor the catch-up does it again, and
+        one cut short is never done twice. A server the bot joined after the
+        rating changes is passed over. One whose members aren't all known now
+        is left unclaimed, to the catch-up: while it is unavailable, or for
+        30 minutes from when this run first found its member list loading;
+        after that, the update goes ahead with the members known, and a
+        warning says so. Whether it was done; a failure is logged.
+        """
+        where = f'server {guild.name} ({guild.id})'
+        problem = _member_list_problem(guild)
+        if problem is not None:
+            # An unavailable server waits until it is back, whatever it was
+            # noted as before.
+            since = None if guild.unavailable else self._loading_since.get(guild.id)
+            if since is None or now - since < _MEMBER_LIST_GRACE:
+                self.logger.info(
+                    f'Rank update of {where} after contest {contest.id} left to '
+                    f'the catch-up: {problem}.'
+                )
+                return False
+        try:
+            joined = guild.me.joined_at if guild.me is not None else None
+            late = (
+                joined is not None
+                and rated_at is not None
+                and joined.timestamp() > rated_at
+            )
+            if not await self.bot.user_db.claim_rank_update(guild.id, contest.id):
+                return False  # done already
+            if late:
+                return False  # the bot wasn't there then
+            if problem is not None:
+                self.logger.warning(
+                    f'Rank update of {where} after contest {contest.id} done with '
+                    f'the members known, as {problem} after 30 minutes.'
+                )
+            await self._after_contest(guild, contest, change_by_handle)
+        except db.DatabaseDisabledError:
+            return False  # --nodb: nothing is recorded, nor done
+        except Exception:
+            self.logger.exception(
+                f'Rank update of server {guild.name} ({guild.id}) after contest '
+                f'{contest.id} failed'
+            )
+            return False
+        return True
+
+    @tasks.task_spec(
+        name='RankUpdateCatchUp',
+        waiter=tasks.Waiter.fixed_delay(_CATCH_UP_INTERVAL),
+    )
+    async def _catch_up_task(self, _: Any) -> None:
+        await self._catch_up(time.time())
+
+    def _note_member_lists(self, now: float) -> None:
+        """Note, as of ``now``, which servers' member lists are loading, and
+        since when in this run of the bot; see _handle_server. A server that is
+        unavailable is not loading yet: its list loads once it is back. Each
+        catch-up notes them, contest or not, so that a list found loading again
+        later starts afresh; until noted, a server whose list is loading waits.
+        """
+        loading = set()
+        for guild in self.bot.guilds:
+            if not guild.unavailable and _member_list_problem(guild) is not None:
+                loading.add(guild.id)
+                self._loading_since.setdefault(guild.id, now)
+        for guild_id in builtins.list(self._loading_since):
+            if guild_id not in loading:
+                del self._loading_since[guild_id]
+
+    async def _catch_up(self, now: float) -> None:
+        """Do the rank updates that were missed: those of contests rated in
+        the last 48 hours, since rank updates were first recorded, in each
+        server that has not had them. Their rating changes were sent while
+        the bot was down or not ready, and are never sent again.
+        """
+        self._note_member_lists(now)
+        cf_cache = getattr(self.bot, 'cf_cache', None)
+        if cf_cache is None:
+            return
+        try:
+            start = await self.bot.user_db.rank_update_start()
+        except db.DatabaseDisabledError:
+            return  # --nodb: no rank update is recorded
+        since = max(start, now - _CATCH_UP_WINDOW)
+        finished = cf_cache.contest_cache.get_contests_in_phase('FINISHED')
+        for contest in builtins.list(finished):
+            # TLE looks for a contest's rating changes for 36 hours after it
+            # ends: one that ended long before can't have been rated since.
+            if contest.end_time is None or contest.end_time < since - _CATCH_UP_WINDOW:
+                continue
+            try:
+                # Done in every server: its changes needn't be read again.
+                claimed = await self.bot.user_db.rank_update_claims(contest.id)
+                if all(guild.id in claimed for guild in self.bot.guilds):
+                    continue
+                changes = (
+                    await cf_cache.rating_changes_cache.get_rating_changes_for_contest(
+                        contest.id
+                    )
+                )
+                if not changes:
+                    continue
+                if max(change.ratingUpdateTimeSeconds for change in changes) < since:
+                    continue
+                self.logger.info(
+                    f'Catching up on the rank update after contest {contest.id}.'
+                )
+                await self._handle_contest(contest, changes, now)
+            except Exception:
+                self.logger.exception(
+                    f'Rank update after contest {contest.id} not caught up on'
+                )
 
     async def _after_contest(
         self,
@@ -507,8 +804,11 @@ class Handles(commands.Cog):
         step nor another server.
         """
         where = f'server {guild.name} ({guild.id})'
+        auto = False
         try:
-            if await self.bot.user_db.has_auto_role_update_enabled(guild.id):
+            auto = await self.bot.user_db.has_auto_role_update_enabled(guild.id)
+            if auto:
+                # It saves renamed handles too, before the post matches them.
                 report = await self._update_ranks_all(guild)
                 self._warn_not_updated(guild, report)
         except cf.CodeforcesApiError as e:
@@ -521,12 +821,68 @@ class Handles(commands.Cog):
             self.logger.exception(
                 f'Rank roles of {where} not updated after contest {contest.id}'
             )
+        if not auto:
+            await self._save_renames_before_post(
+                guild, contest.id, change_by_handle, only_if_posted=True
+            )
         try:
             await self._post_rank_changes(guild, contest, change_by_handle)
         except Exception:
             self.logger.exception(
                 f'Rank changes of contest {contest.id} not posted in {where}'
             )
+
+    async def _save_renames_before_post(
+        self,
+        guild: discord.Guild,
+        contest_id: int,
+        change_by_handle: dict[str, cf.RatingChange],
+        *,
+        only_if_posted: bool,
+    ) -> None:
+        """Save the renamed handles of ``guild``'s members, so that a post of
+        the rank changes of contest ``contest_id`` matches them; with
+        ``only_if_posted``, only if ``guild`` posts them. See _refresh_renames.
+
+        A failure is logged, and the post goes on with the handles stored.
+        """
+        where = f'server {guild.name} ({guild.id})'
+        try:
+            if (
+                only_if_posted
+                and await self.bot.user_db.get_rankup_channel(guild.id) is None
+            ):
+                return
+            await self._refresh_renames(guild, {h.lower() for h in change_by_handle})
+        except cf.CodeforcesApiError as e:
+            self.logger.info(
+                f'Renamed handles of {where} not looked up for contest '
+                f'{contest_id}: {e!r}'
+            )
+        except Exception:
+            self.logger.exception(
+                f'Renamed handles of {where} not looked up for contest {contest_id}'
+            )
+
+    async def _refresh_renames(
+        self, guild: discord.Guild, matched: Collection[str] = ()
+    ) -> None:
+        """Save the new handle of each member of ``guild`` whose account
+        Codeforces now answers under another one; see _save_renames. Handles
+        in ``matched``, in lower case, are found already, and not looked up.
+        """
+        member_by_handle: dict[str, discord.Member] = {}
+        for user_id, handle in await self.bot.user_db.get_handles_for_guild(guild.id):
+            member = guild.get_member(user_id)
+            if member is not None and handle.lower() not in matched:
+                member_by_handle[handle] = member
+        if not member_by_handle:
+            return
+        users = await cf.resolve_redirects(
+            builtins.list(member_by_handle), skip_filter=True
+        )
+        await self.bot.user_db.cache_cf_users(builtins.list(users.values()))
+        await self._save_renames(guild, member_by_handle, users)
 
     async def _post_rank_changes(
         self,
@@ -888,26 +1244,23 @@ class Handles(commands.Cog):
                 "You haven't linked a Codeforces handle, so there is none to update."
             )
         async with ctx.typing():
-            await self._unmagic_handles(ctx, [handle], {handle: member})
+            await self._unmagic_handles(ctx, [(member.id, handle)])
 
     @handle.command(brief='Update every linked handle changed on Codeforces')
     async def unmagic_all(self, ctx: commands.Context) -> None:
         """Update the linked handles of all members who have changed their
         handle on Codeforces, as many do around each New Year.
 
+        Each handle is updated on its own, so one that can't be stops none of
+        the others. The reply counts the handles changed, skipped and failed,
+        and names each with the reason.
+
         Examples:
             ;handle unmagic_all
         """
-        user_id_and_handles = await self.bot.user_db.get_handles_for_guild(ctx.guild.id)
-
-        handles = []
-        rev_lookup = {}
-        for user_id, handle in user_id_and_handles:
-            member = ctx.guild.get_member(user_id)
-            handles.append(handle)
-            rev_lookup[handle] = member
+        pairs = await self.bot.user_db.get_handles_for_guild(ctx.guild.id)
         async with ctx.typing():
-            await self._unmagic_handles(ctx, handles, rev_lookup)
+            await self._unmagic_handles(ctx, pairs)
 
     @handle.command(
         brief='Preview what unmagic would do for the handles you give',
@@ -943,54 +1296,75 @@ class Handles(commands.Cog):
         await ctx.send(embed=discord_common.embed_success('\n'.join(lines)))
 
     async def _unmagic_handles(
-        self,
-        ctx: commands.Context,
-        handles: list[str],
-        rev_lookup: dict[str, discord.Member | None],
+        self, ctx: commands.Context, pairs: builtins.list[tuple[int, str]]
     ) -> None:
-        handle_cf_user_mapping = await cf.resolve_redirects(handles)
-        mapping: dict[tuple[discord.Member | None, str], cf.User | None] = {
-            (rev_lookup[handle], handle): cf_user
-            for handle, cf_user in handle_cf_user_mapping.items()
-        }
-        summary_embed = await self._fix_and_report(ctx, mapping)
-        await ctx.send(embed=summary_embed)
+        """Link each member of ``pairs``, as (member id, handle), whose account
+        Codeforces now answers under another handle to that handle, each on
+        its own, and reply with what changed, what was skipped and what failed.
 
-    async def _fix_and_report(
-        self,
-        ctx: commands.Context,
-        redirections: dict[tuple[discord.Member | None, str], cf.User | None],
-    ) -> discord.Embed:
-        fixed = []
-        failed = []
-        for (member, handle), cf_user in redirections.items():
-            if not cf_user:
-                failed.append(handle)
-            else:
-                result = await self._set(ctx, member, cf_user)
-                note = (
-                    ''
-                    if result.role_problem is None
-                    else f' (rank role not given: {result.role_problem})'
+        It is the same account, so the rename doesn't wait for a rank role the
+        bot may give: a member here then gets the new rank role if they can,
+        and the reply notes why not if they can't.
+        """
+        guild = ctx.guild
+        users = await cf.resolve_redirects(
+            [handle for _, handle in pairs], skip_filter=True
+        )
+        renames = _Renames()
+        roles = None
+        for user_id, handle in pairs:
+            old = markdown.code(handle)
+            user = users.get(handle)
+            if user is None:
+                renames.failed.append(f'{old}: Codeforces has no account by it')
+                continue
+            if user.handle == handle:
+                continue
+            new = markdown.code(user.handle)
+            try:
+                async with self.bot.user_db.transaction():
+                    renamed = await self.bot.user_db.rename_handle(
+                        user_id, guild.id, handle, user.handle
+                    )
+                    if renamed:
+                        await self.bot.user_db.cache_cf_user(user)
+            except db.UniqueConstraintFailed:
+                renames.skipped.append(
+                    f'{old} \N{RIGHTWARDS ARROW} {new}: another member here has '
+                    'linked it'
                 )
-                fixed.append((handle, cf_user.handle + note))
-
-        # Return summary embed
-        lines = []
-        if not fixed and not failed:
-            return discord_common.embed_success(
-                'No linked handle has changed on Codeforces.'
-            )
-        if fixed:
-            lines.append('**Fixed**')
-            lines += (
-                f'{markdown.escape(old)} -> {markdown.escape(new)}'
-                for old, new in fixed
-            )
-        if failed:
-            lines.append('**Failed**')
-            lines += failed
-        return discord_common.embed_success('\n'.join(lines))
+                continue
+            except Exception:
+                self.logger.exception(
+                    f'Handle {handle} of member {user_id} in server {guild.id} not '
+                    f'renamed to {user.handle}'
+                )
+                renames.failed.append(
+                    f'{old} \N{RIGHTWARDS ARROW} {new}: something went wrong'
+                )
+                continue
+            if not renamed:
+                renames.skipped.append(f'{old}: it was changed meanwhile')
+                continue
+            note = ''
+            member = guild.get_member(user_id)
+            if member is not None:  # one who left has no roles here
+                if roles is None:
+                    roles = await bot_roles.rank_roles(
+                        guild, self.bot.user_db, adopt=True
+                    )
+                problem = await handle_linking.rank_role_problem(
+                    member,
+                    user.rank,
+                    reason='Codeforces handle renamed',
+                    user_db=self.bot.user_db,
+                    log=self.logger,
+                    roles=roles,
+                )
+                if problem is not None:
+                    note = f' (rank role not given: {problem})'
+            renames.changed.append(f'{old} \N{RIGHTWARDS ARROW} {new}{note}')
+        await ctx.send(embed=renames.embed())
 
     @commands.hybrid_command(
         brief='Show the members with the most gitgud points', aliases=['gitgudders']
@@ -1121,6 +1495,7 @@ class Handles(commands.Cog):
             builtins.list(member_by_handle), skip_filter=True
         )
         await self.bot.user_db.cache_cf_users(builtins.list(users.values()))
+        await self._save_renames(guild, member_by_handle, users)
 
         def not_updated(member: discord.Member, handle: str, reason: _Reason) -> None:
             report.not_updated[reason] += 1
@@ -1171,6 +1546,37 @@ class Handles(commands.Cog):
             report.updated += 1
         return report
 
+    async def _save_renames(
+        self,
+        guild: discord.Guild,
+        member_by_handle: dict[str, discord.Member],
+        users: dict[str, cf.User],
+    ) -> None:
+        """Link each member of ``guild`` whose account Codeforces now answers
+        under another handle, its case included, to that handle. One that
+        another member here has linked is left as it was, and logged.
+        """
+        for handle, member in member_by_handle.items():
+            user = users.get(handle)
+            if user is None or user.handle == handle:
+                continue
+            where = f'member {member.id} in server {guild.name} ({guild.id})'
+            try:
+                renamed = await self.bot.user_db.rename_handle(
+                    member.id, guild.id, handle, user.handle
+                )
+            except db.UniqueConstraintFailed:
+                self.logger.info(
+                    f'Handle {handle} of {where} not renamed to {user.handle}: '
+                    'another member there has linked it.'
+                )
+                continue
+            if renamed:
+                self.logger.info(
+                    f'Handle {handle} of {where} renamed to {user.handle}, as '
+                    'Codeforces now calls it.'
+                )
+
     async def _make_rankup_embeds(
         self,
         guild: discord.Guild,
@@ -1189,10 +1595,16 @@ class Handles(commands.Cog):
         def ispurg(member: discord.Member) -> bool:
             return discord_common.has_role(member, constants.TLE_PURGATORY)
 
+        # Codeforces' handles ignore case; a stored one may not match it.
+        change_by_key = {
+            handle.lower(): change for handle, change in change_by_handle.items()
+        }
         member_change_pairs = [
-            (member, change_by_handle[handle])
+            (member, change_by_key[handle.lower()])
             for member, handle in member_handle_pairs
-            if member is not None and handle in change_by_handle and not ispurg(member)
+            if member is not None
+            and handle.lower() in change_by_key
+            and not ispurg(member)
         ]
         if not member_change_pairs:
             raise HandleCogError(
@@ -1415,6 +1827,10 @@ class Handles(commands.Cog):
             )
 
         change_by_handle = {change.handle: change for change in changes}
+        # Members renamed since they linked are matched by their new handle.
+        await self._save_renames_before_post(
+            ctx.guild, contest.id, change_by_handle, only_if_posted=False
+        )
         rankup_embeds = await self._make_rankup_embeds(
             ctx.guild, contest, change_by_handle
         )

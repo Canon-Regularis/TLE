@@ -77,7 +77,29 @@ everything.
   couldn't update, and why; after a round, the log gets one warning for each
   server. The rank changes are posted either way. A handle linked with
   `;handle set`, `/handle identify` or `/link codeforces` stays linked if the
-  rank role can't be given then: the reply says so, and why.
+  rank role can't be given then: the reply says so, and why. A contest rated
+  while the bot was down still gets its rank update and post once the bot is
+  back, if that is within 36 hours of the contest's end (TLE looks for a
+  contest's rating changes that long); each server has it once, and a server
+  the bot joined after the contest was rated is left out.
+- **Renamed handles.** Codeforces' handles ignore case, and so does the bot
+  when it matches a member to a rating change or a cached account. A rank
+  update, or a post of rank changes, saves a member's new handle when
+  Codeforces answers their account under one, so the post finds them;
+  `;handle unmagic_all` does it for every linked member at once,
+  and `/handle unmagic` for yourself. Each handle is updated on its own, so
+  one that can't be, as another member here has the new handle or Codeforces
+  no longer has the account, stops none of the others, and the reply counts
+  and lists those changed, skipped and failed. `;handle list` shows a member
+  whose account isn't cached yet, with no rating.
+- **Members who leave.** Rank updates and `;handle list` leave out the
+  handles of members who left. Every 6 hours the bot marks the handles of
+  members who left inactive, and of those who came back active again, in
+  case it missed them while offline; `/_updatestatus` does it now. Both skip
+  a server that is unavailable, or whose member list hasn't fully loaded, and
+  refuse to mark at least 10 handles, and more than half of the active ones,
+  inactive at once: the task logs a warning, and `/_updatestatus force:true`
+  does it anyway.
 - **Ranklists.** Codeforces' public standings list only official
   contestants, and in some rounds, such as Div. 2, Div. 3 and Educational
   rounds, only those it trusts, ranked among themselves. So until a

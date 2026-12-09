@@ -6,7 +6,7 @@ when it fails.
 
 import asyncio
 import logging
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from discord.ext import commands
@@ -15,7 +15,7 @@ from discord.ext import commands
 # codeforces_common loads the caches, which import tasks back.
 import tle.util.codeforces_common  # noqa: F401
 from tle.util import codeforces_api as cf
-from tle.util.events import ContestListRefresh
+from tle.util.events import ContestListRefresh, EventSystem
 from tle.util.tasks import (
     ExceptionHandler,
     Task,
@@ -52,13 +52,16 @@ class TestWaiter:
         assert w.needs_instance is False
 
     @patch('tle.util.tasks.cf_common')
-    async def test_for_event_wait_delegates(self, mock_cf_common):
-        mock_event = ContestListRefresh([1, 2])
-        mock_cf_common.event_sys.wait_for = AsyncMock(return_value=mock_event)
+    async def test_for_event_waits_for_the_next_event_it_kept(self, mock_cf_common):
+        mock_cf_common.event_sys = EventSystem()
         w = Waiter.for_event(ContestListRefresh)
-        result = await w.wait()
-        assert result is mock_event
-        mock_cf_common.event_sys.wait_for.assert_awaited_once_with(ContestListRefresh)
+        subscription = w.open()
+        first, second = ContestListRefresh([1]), ContestListRefresh([2])
+        mock_cf_common.event_sys.dispatch(ContestListRefresh, [1])
+        mock_cf_common.event_sys.dispatch(ContestListRefresh, [2])
+
+        assert (await w.wait(None, subscription)).contests == first.contests
+        assert (await w.wait(None, subscription)).contests == second.contests
 
     def test_requires_coroutine(self):
         def sync_func():
@@ -520,3 +523,73 @@ class TestDecorators:
 
         assert isinstance(my_task, TaskSpec)
         assert my_task.name == 'test'
+
+
+# --- Tasks that wait for events ---
+
+
+class TestTasksThatWaitForEvents:
+    """A task waiting with Waiter.for_event keeps each event sent from the
+    moment it starts: one sent while it runs, or before it first waits, runs
+    it again rather than being missed.
+    """
+
+    @staticmethod
+    def task(event_sys, runs, release=None):
+        async def func(event):
+            await runs.put(event.contests)
+            if release is not None:
+                await release.wait()
+
+        with patch('tle.util.tasks.cf_common') as mock_cf_common:
+            mock_cf_common.event_sys = event_sys
+            waiter = Waiter.for_event(ContestListRefresh)
+            t = Task('ContestCogUpdate', func, waiter)
+            t.start()
+        return t
+
+    async def test_an_event_sent_before_its_first_wait_is_kept(self):
+        es = EventSystem()
+        runs = asyncio.Queue()
+        t = self.task(es, runs)
+        try:
+            # Sent at once: the task has not started waiting yet.
+            es.dispatch(ContestListRefresh, [1])
+            assert await asyncio.wait_for(runs.get(), 5) == [1]
+        finally:
+            await t.stop()
+
+    async def test_an_event_sent_while_it_runs_runs_it_again(self):
+        es = EventSystem()
+        runs = asyncio.Queue()
+        release = asyncio.Event()
+        t = self.task(es, runs, release)
+        try:
+            es.dispatch(ContestListRefresh, [1])
+            assert await asyncio.wait_for(runs.get(), 5) == [1]
+            # Still running the first: no one-off wait is open now.
+            es.dispatch(ContestListRefresh, [2])
+            release.set()
+            assert await asyncio.wait_for(runs.get(), 5) == [2]
+        finally:
+            await t.stop()
+
+    async def test_a_stopped_task_keeps_nothing(self):
+        es = EventSystem()
+        t = self.task(es, asyncio.Queue())
+
+        await t.stop()
+
+        assert es.subscriptions_by_event[ContestListRefresh] == []
+
+    async def test_a_restarted_task_keeps_one_subscription(self):
+        es = EventSystem()
+        t = self.task(es, asyncio.Queue())
+        await t.stop()
+        with patch('tle.util.tasks.cf_common') as mock_cf_common:
+            mock_cf_common.event_sys = es
+            t.start()
+        try:
+            assert len(es.subscriptions_by_event[ContestListRefresh]) == 1
+        finally:
+            await t.stop()

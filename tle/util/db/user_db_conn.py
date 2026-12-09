@@ -1,5 +1,7 @@
 # mypy: disable-error-code="no-any-return"
+import dataclasses
 import sqlite3
+import time
 from collections import namedtuple
 from collections.abc import Collection, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
@@ -80,6 +82,40 @@ class UniqueConstraintFailed(UserDbError):
     def __init__(self, handle: str) -> None:
         super().__init__(f'The handle {handle!r} is linked to another member.')
         self.handle = handle
+
+
+class TooManyInactiveError(UserDbError):
+    """A status update that would mark too many of a server's handles inactive
+    at once (see ``too_many_inactive``); nothing was changed.
+    """
+
+    def __init__(self, count: int, active: int) -> None:
+        super().__init__(f'{count} of the {active} active handles would go inactive.')
+        self.count = count
+        self.active = active
+
+
+# Fewer handles than this may always go inactive at once.
+MASS_INACTIVE_MIN = 10
+
+
+def too_many_inactive(count: int, active: int) -> bool:
+    """Whether marking ``count`` of a server's ``active`` handles inactive at
+    once is too many to trust: at least ``MASS_INACTIVE_MIN``, and more than
+    half. A member list that only partly loaded looks like that.
+    """
+    return count >= MASS_INACTIVE_MIN and count * 2 > active
+
+
+@dataclasses.dataclass(frozen=True)
+class StatusChange:
+    """What a status update changed: handles ``activated`` and
+    ``deactivated``, and how many are ``active`` after it.
+    """
+
+    activated: int
+    deactivated: int
+    active: int
 
 
 class DuelistBusyError(UserDbError):
@@ -403,6 +439,35 @@ class UserDbConn:
             raise UniqueConstraintFailed(handle) from error
         return result.rowcount
 
+    async def rename_handle(
+        self, user_id: int, guild_id: int, old: str, new: str
+    ) -> bool:
+        """Link the member to ``new``, the handle Codeforces now gives their
+        account ``old``; whether it was renamed. A member whose handle is no
+        longer ``old`` is left as they are.
+
+        A handle that another member of the server has linked, in any case,
+        raises ``UniqueConstraintFailed``, and changes nothing.
+        """
+        async with self.transaction() as db:
+            other = await db.fetchone(
+                """
+                SELECT user_id FROM user_handle
+                WHERE guild_id = ? AND UPPER(handle) = UPPER(?) AND user_id != ?
+                """,
+                (guild_id, new, user_id),
+            )
+            if other is not None:
+                raise UniqueConstraintFailed(new)
+            result = await db.execute(
+                """
+                UPDATE user_handle SET handle = ?
+                WHERE user_id = ? AND guild_id = ? AND handle = ?
+                """,
+                (new, user_id, guild_id, old),
+            )
+        return result.rowcount == 1
+
     async def set_inactive(self, guild_id_user_id_pairs: list[tuple[str, str]]) -> int:
         query = """
             UPDATE user_handle SET active = 0
@@ -457,19 +522,34 @@ class UserDbConn:
         return [row.handle for row in await self.database.fetchall(query, (user_id,))]
 
     async def get_cf_users_for_guild(self, guild_id: int) -> list[Any]:
+        """(member id, Codeforces account) of each active member of the server
+        with a handle, from the cache.
+
+        The account is found whatever the handle's case, the exact case first.
+        A member whose account isn't cached comes with their handle alone, and
+        no rating.
+        """
         query = """
             SELECT
-                u.user_id, c.handle, c.first_name, c.last_name, c.country,
-                c.city, c.organization, c.contribution, c.rating, c.maxRating,
-                c.last_online_time, c.registration_time, c.friend_of_count,
-                c.title_photo
+                u.user_id, u.handle AS stored, c.handle, c.first_name,
+                c.last_name, c.country, c.city, c.organization, c.contribution,
+                c.rating, c.maxRating, c.last_online_time, c.registration_time,
+                c.friend_of_count, c.title_photo
             FROM user_handle AS u
             LEFT JOIN cf_user_cache AS c
-            ON u.handle = c.handle
+            ON UPPER(c.handle) = UPPER(u.handle)
             WHERE u.guild_id = ? AND u.active = 1
         """
-        res = await self.database.fetchall(query, (guild_id,))
-        return [(int(t[0]), cf.User._make(t[1:])) for t in res]
+        found: dict[int, cf.User] = {}
+        for row in await self.database.fetchall(query, (guild_id,)):
+            user_id = int(row.user_id)
+            if user_id in found and row.handle != row.stored:
+                continue  # a row of another case; the exact one wins
+            user = cf.User._make(row[2:])
+            if user.handle is None:  # not cached
+                user = user._replace(handle=row.stored)
+            found[user_id] = user
+        return list(found.items())
 
     async def get_reminder_settings(self, guild_id: int) -> Any:
         query = """
@@ -1113,6 +1193,38 @@ class UserDbConn:
         result = await self.database.execute(query, (guild_id,))
         return result.rowcount
 
+    async def claim_rank_update(self, guild_id: int, contest_id: int) -> bool:
+        """Claim the server's rank update after contest ``contest_id``: true
+        if this claim is the first, and the caller is to handle it.
+        """
+        query = """
+            INSERT INTO rank_update (guild_id, contest_id, claimed_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (contest_id, guild_id) DO NOTHING
+        """
+        result = await self.database.execute(
+            query, (str(guild_id), contest_id, time.time())
+        )
+        return result.rowcount == 1
+
+    async def rank_update_claims(self, contest_id: int) -> set[int]:
+        """The servers whose rank update after contest ``contest_id`` is
+        claimed.
+        """
+        query = 'SELECT guild_id FROM rank_update WHERE contest_id = ?'
+        rows = await self.database.fetchall(query, (contest_id,))
+        return {int(row.guild_id) for row in rows}
+
+    async def rank_update_start(self) -> float:
+        """When rank updates were first recorded: a catch-up handles no
+        contest rated before.
+        """
+        row = await self.database.fetchone(
+            'SELECT started_at FROM rank_update_start WHERE id = 1'
+        )
+        assert row is not None, 'migration 7 records the start'
+        return float(row.started_at)
+
     async def enable_auto_role_update(self, guild_id: int) -> int:
         # The update keeps the row as it is, and counts it, as REPLACE did.
         query = """
@@ -1145,19 +1257,44 @@ class UserDbConn:
         return result.rowcount
 
     async def mark_active_members(
-        self, guild_id: int, member_ids: Collection[int]
-    ) -> int:
+        self, guild_id: int, member_ids: Collection[int], *, force: bool = False
+    ) -> StatusChange:
         """Mark the handles of the server's members ``member_ids`` active and
-        all others inactive, in one transaction; how many are active.
+        all others inactive, in one transaction.
+
+        Unless ``force``, a change that would mark too many handles inactive at
+        once (see ``too_many_inactive``) raises ``TooManyInactiveError``, and
+        changes nothing.
         """
+        present = {str(member_id) for member_id in member_ids}
         async with self.transaction() as db:
-            await db.execute(
-                'UPDATE user_handle SET active = 0 WHERE guild_id = ?', (guild_id,)
+            rows = await db.fetchall(
+                'SELECT user_id, active FROM user_handle WHERE guild_id = ?',
+                (guild_id,),
             )
-            return await db.executemany(
-                'UPDATE user_handle SET active = 1 WHERE user_id = ? AND guild_id = ?',
-                [(member_id, guild_id) for member_id in member_ids],
-            )
+            active = [str(row.user_id) for row in rows if row.active == 1]
+            inactive = [str(row.user_id) for row in rows if row.active != 1]
+            to_activate = [user_id for user_id in inactive if user_id in present]
+            to_deactivate = [user_id for user_id in active if user_id not in present]
+            if not force and too_many_inactive(len(to_deactivate), len(active)):
+                raise TooManyInactiveError(len(to_deactivate), len(active))
+            if to_activate:
+                await db.executemany(
+                    'UPDATE user_handle SET active = 1'
+                    ' WHERE user_id = ? AND guild_id = ?',
+                    [(user_id, guild_id) for user_id in to_activate],
+                )
+            if to_deactivate:
+                await db.executemany(
+                    'UPDATE user_handle SET active = 0'
+                    ' WHERE user_id = ? AND guild_id = ?',
+                    [(user_id, guild_id) for user_id in to_deactivate],
+                )
+        return StatusChange(
+            activated=len(to_activate),
+            deactivated=len(to_deactivate),
+            active=len(active) - len(to_deactivate) + len(to_activate),
+        )
 
     # Rated VC stuff
 

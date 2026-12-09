@@ -14,6 +14,7 @@ import logging
 import pkgutil
 import sqlite3
 import sys
+import time
 from collections.abc import Collection, Iterable
 from contextlib import closing
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ import pytest
 from discord import app_commands
 from discord.ext import commands
 
-from tests.kcpc.component.booting import OWNER_ID, Stubs, booted
+from tests.kcpc.component.booting import OWNER_ID, Stubs, attach_user_db, booted
 from tle import constants, extensions
 from tle.__main__ import TLEBot
 from tle.access import slash, table
@@ -45,7 +46,12 @@ from tle.kcpc.features.contests.settings import ContestSettings
 from tle.kcpc.features.problems.settings import WeeklySettings
 from tle.kcpc.features.workshops.settings import WorkshopSettings
 from tle.kcpc.services import KcpcServices
-from tle.util import discord_common
+from tle.util import (
+    codeforces_api as cf,
+    codeforces_common as cf_common,
+    discord_common,
+    events,
+)
 
 COGS_DIR = Path(__file__).resolve().parents[3] / 'tle' / 'cogs'
 TLE_MODULES = frozenset(
@@ -1015,3 +1021,150 @@ async def test_once_ready_the_bot_names_the_servers_that_are_not_allowed(
         f'commands there: Elsewhere ({OTHER_GUILD_ID})'
     )
     assert bot_messages(caplog, logging.WARNING) == ([named_them] if named else [])
+
+
+# Events sent before the bot is ready
+
+MEMBER_ID = 1_200_000_000_000_000_001
+RANKUP_CHANNEL_ID = 1_300_000_000_000_000_001
+
+
+def contest(contest_id: int, phase: str, start: float) -> cf.Contest:
+    return cf.Contest(
+        id=contest_id,
+        name=f'Codeforces Round {contest_id}',
+        startTimeSeconds=int(start),
+        durationSeconds=2 * 60 * 60,
+        type='CF',
+        phase=phase,
+        preparedBy=None,
+    )
+
+
+async def until(condition: Any) -> None:
+    """Wait until ``condition()`` holds, for up to 5 seconds."""
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError('never happened')
+
+
+def club_server() -> tuple[MagicMock, MagicMock]:
+    """A server whose rank changes are posted in a channel, with one member;
+    the server, and the channel, whose posts are recorded.
+    """
+    guild = make_guild(GUILD_ID, 'The club')
+    guild.unavailable = False
+    guild.chunked = True
+    guild.roles = []
+    guild.get_role.return_value = None
+    guild.me = MagicMock(spec=discord.Member)
+    guild.me.joined_at = None  # there all along
+    member = MagicMock(spec=discord.Member, id=MEMBER_ID, guild=guild, roles=[])
+    member.mention = f'<@{MEMBER_ID}>'
+    guild.members = [member]
+    guild.get_member.side_effect = {MEMBER_ID: member}.get
+    channel = MagicMock(spec=discord.TextChannel, id=RANKUP_CHANNEL_ID)
+    channel.send = AsyncMock()
+    guild.get_channel.side_effect = {RANKUP_CHANNEL_ID: channel}.get
+    return guild, channel
+
+
+async def test_events_sent_before_the_bot_is_ready_reach_both_cogs(
+    monkeypatch: pytest.MonkeyPatch, db_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # TLE's caches start before the cogs load, and send what they found then:
+    # the contest list, and a contest rated while the bot was down.
+    now = time.time()
+    coming = contest(2001, 'BEFORE', now + 24 * 60 * 60)
+    rated = contest(2000, 'FINISHED', now - 4 * 60 * 60)
+    changes = [
+        cf.RatingChange(
+            contestId=rated.id,
+            contestName=rated.name,
+            handle='Bobby',
+            rank=1,
+            ratingUpdateTimeSeconds=int(now - 60 * 60),
+            oldRating=1500,
+            newRating=1700,
+        )
+    ]
+    cache = MagicMock()
+    cache.conn.close = AsyncMock()  # as the bot closes
+    cache.contest_cache.contests = [coming, rated]
+    cache.contest_cache.get_contests_in_phase.side_effect = lambda phase: [
+        each for each in cache.contest_cache.contests if each.phase == phase
+    ]
+    cache.rating_changes_cache.get_rating_changes_for_contest = AsyncMock(
+        side_effect=lambda contest_id: changes if contest_id == rated.id else []
+    )
+    cache.rating_changes_cache.get_rating_changes_for_handle = AsyncMock(
+        return_value=[None, None]
+    )
+    event_sys = events.EventSystem()
+    monkeypatch.setattr(cf_common, 'event_sys', event_sys)
+
+    async def initialize(bot: TLEBot, nodb: bool) -> None:
+        await attach_user_db(bot, nodb)
+        # Installed before the contest was rated.
+        await bot.user_db.database.execute(
+            'UPDATE rank_update_start SET started_at = ? WHERE id = 1',
+            (now - 2 * 60 * 60,),
+        )
+        await bot.user_db.set_handle(MEMBER_ID, GUILD_ID, 'Bobby')
+        await bot.user_db.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
+        bot.event_sys = event_sys
+        bot.cf_cache = cache
+        event_sys.dispatch(
+            events.ContestListRefresh, list(cache.contest_cache.contests)
+        )
+        event_sys.dispatch(
+            events.RatingChangesUpdate, contest=rated, rating_changes=changes
+        )
+
+    guild, channel = club_server()
+    monkeypatch.setattr(TLEBot, 'guilds', property(lambda bot: [guild]))
+    monkeypatch.setattr(discord_common, 'presence', AsyncMock())
+    stubs = Stubs(initialize=AsyncMock(side_effect=initialize))
+
+    async with booted(db_path, disabled='kcpc', stubs=stubs) as bot:
+        contests_cog = bot.get_cog('Contests')
+        assert contests_cog is not None
+        # The list the cache had before the cog loaded.
+        assert contests_cog.future_contests == [coming]
+
+        # Sent again once the cogs are loaded, but before the bot is ready.
+        later = contest(2002, 'BEFORE', now + 48 * 60 * 60)
+        cache.contest_cache.contests = [coming, later, rated]
+        event_sys.dispatch(
+            events.ContestListRefresh, list(cache.contest_cache.contests)
+        )
+        caplog.set_level(logging.INFO, logger='Handles')
+        event_sys.dispatch(
+            events.RatingChangesUpdate, contest=rated, rating_changes=changes
+        )
+        # The listener has had the rating changes, and done nothing with them.
+        left = (
+            f'Rank update for contest {rated.id} left to the catch-up: the bot is '
+            'not ready yet.'
+        )
+        await until(lambda: left in caplog.messages)
+        assert contests_cog.future_contests == [coming, later]
+        assert await bot.user_db.rank_update_claims(rated.id) == set()
+        channel.send.assert_not_awaited()
+
+        bot._ready.set()
+        bot.dispatch('ready')
+        # Ready, the bot starts the catch-up, which posts what was missed.
+        await until(lambda: channel.send.await_count > 0)
+        handles_cog = bot.get_cog('Handles')
+        assert handles_cog is not None
+        assert handles_cog._catch_up_task.running
+        # Its next runs do nothing more.
+        await handles_cog._catch_up(time.time())
+        assert await bot.user_db.rank_update_claims(rated.id) == {GUILD_ID}
+
+    channel.send.assert_awaited_once()
+    [embeds] = [sent.kwargs['embeds'] for sent in channel.send.await_args_list]
+    assert any(f'<@{MEMBER_ID}>' in (embed.description or '') for embed in embeds)

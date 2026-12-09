@@ -5,6 +5,8 @@ the version it brings the file to. Never edit a released migration: change the
 schema by adding a new one.
 """
 
+import time
+
 from tle import constants
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.migrations.base import Migration
@@ -461,6 +463,32 @@ async def _remember_the_roles_the_bot_gives(db: Database) -> None:
     """)
 
 
+async def _record_the_rank_updates_of_each_server(db: Database) -> None:
+    """Each server whose rank update after a contest was handled, claimed
+    before it starts, so that a restart never handles it twice; and when
+    this began, so that a catch-up never handles a contest rated before.
+    """
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS rank_update (
+            guild_id TEXT NOT NULL,
+            contest_id INTEGER NOT NULL,
+            claimed_at REAL NOT NULL,
+            PRIMARY KEY (contest_id, guild_id)
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS rank_update_start (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            started_at REAL NOT NULL
+        )
+    """)
+    await db.execute(
+        'INSERT INTO rank_update_start (id, started_at) VALUES (1, ?)'
+        ' ON CONFLICT (id) DO NOTHING',
+        (time.time(),),
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
@@ -476,4 +504,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     ),
     Migration(5, 'keep the posts of rated vcs', _keep_the_posts_of_rated_vcs),
     Migration(6, 'remember the roles the bot gives', _remember_the_roles_the_bot_gives),
+    Migration(
+        7,
+        'record the rank updates of each server',
+        _record_the_rank_updates_of_each_server,
+    ),
 )

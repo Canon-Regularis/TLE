@@ -966,3 +966,50 @@ async def test_the_options_of_the_codeforces_distribution_say_their_defaults(
     # discord.py works the prefix usage out for itself.
     assert command.usage is None
     assert command.signature == '[mode=log] [activity=active] [contest_cutoff=5]'
+
+
+# Handles, whatever their case
+
+
+def rating_change(handle: str, rank: int, old: int, new: int) -> cf.RatingChange:
+    return cf.RatingChange(
+        contestId=1950,
+        contestName='Codeforces Round',
+        handle=handle,
+        rank=rank,
+        ratingUpdateTimeSeconds=1_700_000_000,
+        oldRating=old,
+        newRating=new,
+    )
+
+
+async def test_visualrank_matches_handles_whatever_their_case(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    events: list[str],
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # alice is linked here, and carol named, each in a case of their own.
+    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'alice')
+    changes = [
+        rating_change('ALICE', 1, 1500, 1550),
+        rating_change('Carol', 2, 1400, 1380),
+        rating_change('stranger', 3, 1500, 1400),
+    ]
+    monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=changes))
+    monkeypatch.setattr(
+        graphs.cf_common, 'resolve_handles', AsyncMock(return_value=['carol'])
+    )
+    scatter = MagicMock()
+    annotate = MagicMock()
+    monkeypatch.setattr(graphs.plt, 'scatter', scatter)
+    monkeypatch.setattr(graphs.plt, 'annotate', annotate)
+    ctx = make_context(bot, guild, 'plot visualrank', events, slash=False)
+
+    await Graphs.visualrank.callback(cog, ctx, 1950, 'carol', '+server')
+
+    assert scatter.call_args.args[0] == [1, 2]
+    assert [each.args[0] for each in annotate.call_args_list] == ['Carol']

@@ -127,10 +127,29 @@ of the month and contest results plan their own posts, but publish the same way.
 `ContestCache` sends `ContestListRefresh`, which wakes the caches of rating changes
 and ranklists, and the timers of `;remind`. New rating changes send
 `RatingChangesUpdate`, which updates rank roles and starts KCPC's results posts.
+The caches start in `setup_hook`, before the cogs load, and send what they find at
+once, so the cogs listen from `cog_load`, and the Contests cog reads the contest
+list as it loads. A task that waits for an event (`Waiter.for_event`) has a queue
+of its own from the moment it starts: an event sent while it runs is kept for its
+next wait. Servers are known only once the bot is ready, so rating changes sent
+before then are left to a catch-up that runs every 10 minutes from then on. It
+handles each contest rated in the last 48 hours, and since rank updates were first
+recorded, in each server that has not had it. A server that is unavailable, or whose
+member list hasn't loaded, is left to a later run; one whose list still hasn't
+loaded 30 minutes after this run of the bot first found it loading is updated with
+the members known, with a warning.
+A server's rank update is claimed in
+`rank_update` before it starts (migration 7), so the listener and the catch-up never
+both do it, and one cut short is never done twice.
 Each server's rank roles are updated, and its rank changes posted, on their own: a
 failure in one step or one server stops neither the other step nor another server.
 Members are matched to Codeforces' accounts by the handle asked for, as Codeforces
-answers a renamed account under its new handle. A member whose handle is gone, whose
+answers a renamed account under its new handle; the new handle is then saved
+(`rename_handle`, which refuses one another member of the server has), so that the
+rank changes posted next match it. A server that posts rank changes without
+updating rank roles looks up only its members missing from the rating changes,
+before each post. Handles are compared without regard to case
+everywhere. A member whose handle is gone, whose
 rank has no role, or whom Discord refuses is logged at INFO and skipped, with one
 warning for the server; a bug is logged with its traceback.
 
@@ -228,6 +247,8 @@ which each of the three link paths reports.
 | Compose stops the bot with SIGINT | Python as PID 1 ignores SIGTERM | `TLEBot.close` runs on stop |
 | Triggers keep a member to one active duel and one ongoing rated vc (#21) | A unique index can't: a member is the challenger in one duel and the challengee in another, and a vc's status is in another table | Only new or changed rows are checked, so a file that already breaks the rule keeps working |
 | A copy of a database is made with SQLite's backup call, checked, then renamed (#20) | A copy of the file alone misses what is still in its `-wal` file, and a copy cut short must never count | A file named `<name>.<time>.bak` is whole. Restoring moves the old `-wal` aside, as SQLite would apply it to the restored file |
+| Cogs listen from `cog_load`, rank updates catch up for 48 hours, and each server's is claimed first (#28) | The caches send their first events before `on_ready`, and a contest's rating changes are sent once | A rank update cut short is not done again: `/roleupdate now` finishes it. A server the bot joined after a contest was rated is passed over |
+| Marking who left skips a server that is unavailable or not chunked, and refuses to mark at least 10 handles, and more than half, inactive at once (#27) | A member list that only partly loaded makes members who are there look gone | `mark_active_members` reactivates and deactivates in one transaction; only `/_updatestatus force:true` passes the limit |
 
 ### Inferred
 
