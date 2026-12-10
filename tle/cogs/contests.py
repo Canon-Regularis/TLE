@@ -3,14 +3,16 @@ import contextlib
 import dataclasses
 import datetime as dt
 import functools
+import hashlib
 import json
 import logging
 import re
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from typing import Any, TypeAlias
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -57,6 +59,19 @@ _RESULTS_HISTORY_MARGIN = 10 * 60  # seconds
 # may join it: each costs a Codeforces request every 5 minutes while it runs.
 _RATED_VC_SIGNUP_TIME = 5 * 60  # seconds
 _RATED_VC_MAX_MEMBERS = 25
+# The waits between the tries of a contest reminder that Discord didn't take:
+# from 30 seconds, doubling up to 4 minutes, until the contest starts.
+_REMINDER_FIRST_RETRY = 30  # seconds
+_REMINDER_LONGEST_RETRY = 4 * 60  # seconds
+# What the bot needs in a reminder channel to post a reminder.
+_REMINDER_PERMISSIONS = ('view_channel', 'send_messages', 'embed_links')
+# Failures after which a send may or may not have reached Discord.
+_NETWORK_ERRORS = (asyncio.TimeoutError, aiohttp.ClientError, OSError)
+_NONCE_LENGTH = 25  # the longest nonce Discord accepts
+# How reminders wait: tests replace it.
+_sleep = asyncio.sleep
+# What a try of a reminder says when it can't be sent, which is warned of.
+_NOT_SENT = 'not sent'
 
 NO_REMINDERS_TEXT = "Contest reminders aren't set up in this server."
 REMINDER_CHANNEL_GONE_TEXT = (
@@ -209,17 +224,13 @@ def _get_embed_fields_from_contests(contests: Sequence[Any]) -> list[tuple[str, 
     return fields
 
 
-async def _send_reminder_at(
-    channel: discord.TextChannel,
-    role: discord.Role,
-    contests: list[Any],
-    before_secs: int,
-    send_time: float,
-) -> None:
-    delay = send_time - time.time()
-    if delay <= 0:
-        return
-    await asyncio.sleep(delay)
+# A contest reminder: its channel, its role, the start of its contests, how
+# long before it, and the contests' ids.
+_ReminderKey: TypeAlias = tuple[int, int, int, int, tuple[int, ...]]
+
+
+def _before_text(before_secs: int) -> str:
+    """How long ``before_secs`` is, as in '1 hr 30 mins'."""
     values = cf_common.time_format(before_secs)
 
     def make(value: int, label: str) -> str:
@@ -227,19 +238,109 @@ async def _send_reminder_at(
         return tmp if value == 1 else tmp + 's'
 
     labels = 'day hr min sec'.split()
-    before_str = ' '.join(
+    return ' '.join(
         make(value, label)
         for label, value in zip(labels, values, strict=False)
         if value > 0
     )
-    desc = f'About to start in {before_str}'
-    embed = discord_common.cf_color_embed(description=desc)
+
+
+def _reminder_embed(contests: list[Any], before_secs: int) -> discord.Embed:
+    embed = discord_common.cf_color_embed(
+        description=f'About to start in {_before_text(before_secs)}'
+    )
     for name, value in _get_embed_fields_from_contests(contests):
         embed.add_field(name=name, value=value)
-    # The bot pings no role unless a message allows it: this one pings the
-    # reminder role, and nobody else.
-    mentions = discord.AllowedMentions(roles=[role], everyone=False, users=False)
-    await channel.send(role.mention, embed=embed, allowed_mentions=mentions)
+    return embed
+
+
+def _time_left(start_time: int, before_secs: int) -> int:
+    """How long before ``start_time`` a reminder posted now says it is: its
+    own time, unless it is late, as after a retry; then the whole minutes
+    left, at least one.
+    """
+    left = 60 * max(1, round((start_time - time.time()) / 60))
+    return min(before_secs, left)
+
+
+def _short(text: str, limit: int = 200) -> str:
+    """``text``, cut to ``limit`` characters: an error's body can be a page."""
+    text = ' '.join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + '\N{HORIZONTAL ELLIPSIS}'
+
+
+def _reminder_nonce(key: _ReminderKey) -> str:
+    """The nonce of every try of one reminder: Discord drops a repeat of a nonce
+    that it got in the last few minutes, so a retry after a send that did land
+    doesn't post twice.
+    """
+    channel_id, _, start_time, before_secs, _ = key
+    text = f'remind:{channel_id}:{start_time}:{before_secs}'.encode()
+    return hashlib.sha1(text, usedforsecurity=False).hexdigest()[:_NONCE_LENGTH]
+
+
+def _channel_text(channel: Any) -> str:
+    return f'#{channel.name} ({channel.id})'
+
+
+def _missing_reminder_permissions(guild: discord.Guild, channel: Any) -> list[str]:
+    """The permissions the bot lacks to post reminders in ``channel``, as
+    Discord names them.
+    """
+    permissions = channel.permissions_for(guild.me)
+    return [
+        name.replace('_', ' ').title()
+        for name in _REMINDER_PERMISSIONS
+        if not getattr(permissions, name)
+    ]
+
+
+def _unpingable_text(role: discord.Role, channel: Any) -> str:
+    return (
+        f"their role @{role.name} ({role.id}) can't be pinged in "
+        f"{_channel_text(channel)}: it isn't mentionable, and the bot lacks "
+        'Mention @everyone, @here and All Roles there. Allow anyone to mention it'
+    )
+
+
+# How far what is wrong with a server's reminders stops them: not at all (a role
+# that can't be pinged), from being sent (a permission missing, which an admin
+# may give before the time), or for good (their channel or role is gone).
+_SENDABLE, _UNSENDABLE, _STOPPED = range(3)
+
+
+def _reminder_problems(
+    guild: discord.Guild, channel: Any, role: discord.Role | None
+) -> tuple[list[str], int]:
+    """What is wrong with the reminders of ``guild``, which post in ``channel``
+    and ping ``role`` (each None if gone), and how far it stops them.
+    """
+    again = 'Set them up again with ;remind here'
+    problems = []
+    if channel is None:
+        problems.append(f'their channel is gone, so they stopped. {again}')
+    elif not isinstance(channel, discord.abc.Messageable):
+        problems.append(
+            f"their channel {_channel_text(channel)} can't take posts, so they "
+            f'stopped. {again}'
+        )
+    if role is None:
+        problems.append(f'their role is gone, so they stopped. {again}')
+    if problems:
+        return problems, _STOPPED
+    assert role is not None
+    missing = _missing_reminder_permissions(guild, channel)
+    if missing:
+        problems.append(
+            f'the bot lacks {", ".join(missing)} in {_channel_text(channel)}, so '
+            'they fail until it has them'
+        )
+    level = _UNSENDABLE if missing else _SENDABLE
+    # Discord notifies a role's members only if it is mentionable, or if the
+    # bot may mention every role there.
+    if not (role.mentionable or channel.permissions_for(guild.me).mention_everyone):
+        problems.append(_unpingable_text(role, channel))
+    return problems, level
 
 
 @dataclasses.dataclass(eq=False)
@@ -390,7 +491,18 @@ class Contests(commands.Cog):
         self.active_contests: list[Any] | None = None
         self.finished_contests: list[Any] | None = None
         self.start_time_map: defaultdict[int, list[Any]] = defaultdict(list)
-        self.task_map: defaultdict[int, list[asyncio.Task[None]]] = defaultdict(list)
+        # Each server's reminders, by what they are: a refresh keeps those
+        # still wanted.
+        self.task_map: defaultdict[int, dict[_ReminderKey, asyncio.Task[bool]]] = (
+            defaultdict(dict)
+        )
+        # The reminders being sent now: a refresh leaves them to finish.
+        self._sending_reminders: set[asyncio.Task[bool]] = set()
+        # The send that each reminder handed over to waits for.
+        self._reminder_after: dict[asyncio.Task[bool], asyncio.Task[bool]] = {}
+        # The problems with each server's reminders warned of, each once
+        # until it is gone.
+        self._reminder_problems: dict[int, set[str]] = {}
 
         self.member_converter: commands.MemberConverter = commands.MemberConverter()
         self.role_converter: commands.RoleConverter = commands.RoleConverter()
@@ -428,9 +540,13 @@ class Contests(commands.Cog):
         assert isinstance(self._watch_rated_vcs_task, tasks.Task)
         await self._watch_rated_vcs_task.stop()
         for reminders in self.task_map.values():
-            for task in reminders:
+            for task in reminders.values():
                 task.cancel()
         self.task_map.clear()
+        for task in self._sending_reminders:
+            task.cancel()
+        self._sending_reminders.clear()
+        self._reminder_after.clear()
         for signup in self._signups.values():
             signup.open = False
             if signup.task is not None:
@@ -449,6 +565,19 @@ class Contests(commands.Cog):
             self._watch_rated_vcs_task.start()
         # The servers are known once the bot is ready: their reminders.
         await self._reschedule_all_tasks()
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        # The bot left the server, or it was deleted: its reminders stop. (An
+        # outage makes it unavailable, which is not this.)
+        self._forget_guild(guild.id)
+
+    def _forget_guild(self, guild_id: int) -> None:
+        """Stop the reminders of a server the bot is no longer in."""
+        for task in self.task_map.pop(guild_id, {}).values():
+            if task not in self._sending_reminders:
+                task.cancel()
+        self._reminder_problems.pop(guild_id, None)
 
     @events.listener_spec(
         name='ContestListRefreshListener',
@@ -491,20 +620,34 @@ class Contests(commands.Cog):
         return True
 
     async def _reschedule_all_tasks(self) -> None:
+        # A server left while the bot was disconnected sends no guild_remove.
+        present = {guild.id for guild in self.bot.guilds}
+        for guild_id in set(self.task_map) | set(self._reminder_problems):
+            if guild_id not in present:
+                self._forget_guild(guild_id)
         for guild in self.bot.guilds:
-            await self._reschedule_tasks(guild.id)
+            try:
+                await self._reschedule_tasks(guild.id)
+            except Exception:
+                # One server's problem doesn't keep the others' reminders.
+                self.logger.warning(
+                    f'Contest reminders of server {guild.name} ({guild.id}) not '
+                    'planned',
+                    exc_info=True,
+                )
 
     async def _reschedule_tasks(self, guild_id: int) -> None:
-        # The settings first: from the cancel on, nothing awaits, so two
-        # callers at once (the bot ready, and a refresh) can't both add a set
-        # of reminders. The last to finish leaves its own.
+        # The settings first: from the changes to the tasks on, nothing awaits,
+        # so two callers at once (the bot ready, and a refresh) can't both add
+        # a set of reminders.
         settings = None
         if self.start_time_map:
             with contextlib.suppress(db.DatabaseDisabledError):
                 settings = await self.bot.user_db.get_reminder_settings(guild_id)
+        wanted: dict[_ReminderKey, list[Any]] = {}
         if settings is not None and self.start_time_map:
-            channel_id, role_id, before = settings
-            before = json.loads(before)
+            channel_id, role_id = int(settings[0]), int(settings[1])
+            before = json.loads(settings[2])
             guild = self.bot.get_guild(int(guild_id))
             if guild is None or guild.unavailable:
                 # Such as a server unavailable as the bot reconnects: the
@@ -513,33 +656,206 @@ class Contests(commands.Cog):
                     f"Reminders of guild {guild_id} kept: the server can't be seen now."
                 )
                 return
-            channel = guild.get_channel(int(channel_id))
-            role = guild.get_role(int(role_id))
-            if channel is None or role is None:
-                # Deleted: the reminders stop, as with no settings.
-                self.logger.info(
-                    f'Reminders of guild {guild_id} stopped: its channel or role is '
-                    'gone.'
-                )
-                settings = None
-        for task in self.task_map[guild_id]:
+            channel = guild.get_channel(channel_id)
+            role = guild.get_role(role_id)
+            problems, level = _reminder_problems(guild, channel, role)
+            self._report_reminder_problems(guild, problems)
+            if level != _STOPPED:
+                for start_time, contests in self.start_time_map.items():
+                    ids = tuple(contest.id for contest in contests)
+                    for before_mins in before:
+                        key = (channel_id, role_id, start_time, 60 * before_mins, ids)
+                        wanted[key] = contests
+        elif self.start_time_map:
+            # None set: nothing is wrong with them any more.
+            self._reminder_problems.pop(guild_id, None)
+        # Those still wanted are kept, so that a refresh doesn't stop one that
+        # is due; one being sent finishes. One whose time has come, replaced
+        # (such as by a contest added at its start), hands over to the new one
+        # for the same time: that one tries at once, after the send of the
+        # old one if it is being sent and only if that failed.
+        now = time.time()
+        reminders = self.task_map[guild_id]
+        handed_over: dict[tuple[int, int], asyncio.Task[bool] | None] = {}
+        for key in list(reminders):
+            if key in wanted:
+                continue
+            task = reminders.pop(key)
+            _, _, start_time, before_secs, _ = key
+            if task.done():
+                continue
+            if task in self._sending_reminders:
+                handed_over[start_time, before_secs] = task
+                continue
             task.cancel()
-        self.task_map[guild_id].clear()
-        self.logger.info(f'Tasks for guild {guild_id} cleared')
-        if settings is None or not self.start_time_map:
-            return
-        for start_time, contests in self.start_time_map.items():
-            for before_mins in before:
-                before_secs = 60 * before_mins
+            if now >= start_time - before_secs:
+                # One still waiting for the send it took over passes that on.
+                handed_over[start_time, before_secs] = self._reminder_after.get(task)
+        for key, contests in wanted.items():
+            if key not in reminders:
+                _, _, start_time, before_secs, _ = key
+                due = (start_time, before_secs) in handed_over
+                after = handed_over.get((start_time, before_secs))
                 task = asyncio.create_task(
-                    _send_reminder_at(
-                        channel, role, contests, before_secs, start_time - before_secs
-                    )
+                    self._send_reminder(guild_id, key, contests, due=due, after=after)
                 )
-                self.task_map[guild_id].append(task)
-        self.logger.info(
-            f'{len(self.task_map[guild_id])} tasks scheduled for guild {guild_id}'
+                if after is not None:
+                    self._reminder_after[task] = after
+                    task.add_done_callback(self._forget_reminder_after)
+                reminders[key] = task
+        self.logger.info(f'{len(reminders)} reminders planned for guild {guild_id}')
+
+    def _forget_reminder_after(self, task: 'asyncio.Task[bool]') -> None:
+        self._reminder_after.pop(task, None)
+
+    def _report_reminder_problems(
+        self, guild: discord.Guild, problems: Sequence[str]
+    ) -> None:
+        """Warn of each problem with the reminders of ``guild`` once, and log it
+        at INFO after that, until it is gone. ``problems`` are all there are
+        now, so those not among them are gone.
+        """
+        known = self._reminder_problems.get(guild.id, set())
+        for problem in problems:
+            level = logging.INFO if problem in known else logging.WARNING
+            self.logger.log(
+                level,
+                f'Contest reminders of server {guild.name} ({guild.id}): {problem}.',
+            )
+        self._reminder_problems[guild.id] = set(problems)
+
+    def _reminder_text(
+        self, guild_id: int, contests: list[Any], before_secs: int
+    ) -> str:
+        guild = self.bot.get_guild(guild_id)
+        server = str(guild_id) if guild is None else f'{guild.name} ({guild_id})'
+        names = ', '.join(contest.name for contest in contests)
+        return (
+            f'Contest reminder {_before_text(before_secs)} before {names} in server '
+            f'{server}'
         )
+
+    async def _send_reminder(
+        self,
+        guild_id: int,
+        key: _ReminderKey,
+        contests: list[Any],
+        *,
+        due: bool = False,
+        after: 'asyncio.Task[bool] | None' = None,
+    ) -> bool:
+        """Post one contest reminder at its time; whether it was sent. A send
+        that Discord may not have taken is tried again until the contests
+        start; whatever else stops it is warned of.
+
+        ``due``: it replaces one whose time has come, so it tries at once,
+        after the send of ``after`` (the one replaced, if it was being sent)
+        and only if that failed.
+        """
+        _, _, start_time, before_secs, _ = key
+        try:
+            if after is not None:
+                await asyncio.wait({after})
+                if not after.cancelled() and after.result():
+                    return True
+            elif not due:
+                delay = start_time - before_secs - time.time()
+                if delay <= 0:
+                    return False
+                await _sleep(delay)
+            return await self._send_reminder_until_start(guild_id, key, contests)
+        except Exception:
+            what = self._reminder_text(guild_id, contests, before_secs)
+            self.logger.warning(f'{what} not sent: an unexpected error.', exc_info=True)
+            return False
+
+    async def _send_reminder_until_start(
+        self, guild_id: int, key: _ReminderKey, contests: list[Any]
+    ) -> bool:
+        _, _, start_time, before_secs, _ = key
+        wait = _REMINDER_FIRST_RETRY
+        while True:
+            if time.time() >= start_time:
+                # Such as one that took over from a send that ended after it.
+                what = self._reminder_text(guild_id, contests, before_secs)
+                self.logger.warning(f'{what} not sent: the contest has started.')
+                return False
+            cause = await self._try_reminder(guild_id, key, contests)
+            if cause is None:
+                return True
+            if cause is _NOT_SENT:
+                return False
+            what = self._reminder_text(guild_id, contests, before_secs)
+            if self.task_map.get(guild_id, {}).get(key) is not asyncio.current_task():
+                # Its settings or contests changed as it was sent: a reminder
+                # that replaces it for the same time goes on trying.
+                self.logger.info(f'{what} not sent: {cause}. It is no longer wanted.')
+                return False
+            if time.time() + wait >= start_time:
+                self.logger.warning(
+                    f'{what} not sent: {cause}. The contest starts before another try.'
+                )
+                return False
+            self.logger.info(
+                f'{what} not sent yet: {cause}. Trying again in {wait} seconds.'
+            )
+            await _sleep(wait)
+            wait = min(2 * wait, _REMINDER_LONGEST_RETRY)
+
+    async def _try_reminder(
+        self, guild_id: int, key: _ReminderKey, contests: list[Any]
+    ) -> str | None:
+        """Send one contest reminder. None if it was sent; ``_NOT_SENT`` if it
+        can't be, which is warned of; else the cause of a failure worth
+        another try.
+        """
+        channel_id, role_id, start_time, before_secs, _ = key
+        # The contests at its start as the last refresh found them: one kept
+        # across refreshes shows a new name or duration.
+        current = self.start_time_map.get(start_time)
+        if current:
+            contests = current
+        what = self._reminder_text(guild_id, contests, before_secs)
+        guild = self.bot.get_guild(guild_id)
+        if guild is None or guild.unavailable:
+            return "the server can't be seen now"
+        channel = guild.get_channel(channel_id)
+        role = guild.get_role(role_id)
+        problems, level = _reminder_problems(guild, channel, role)
+        if level != _SENDABLE:
+            self.logger.warning(f'{what} not sent: {"; ".join(problems)}.')
+            return _NOT_SENT
+        # At most a role that can't be pinged: sent all the same.
+        self._report_reminder_problems(guild, problems)
+        assert isinstance(channel, discord.abc.Messageable)
+        assert role is not None
+        # The bot pings no role unless a message allows it: this one pings the
+        # reminder role, and nobody else.
+        mentions = discord.AllowedMentions(roles=[role], everyone=False, users=False)
+        task = asyncio.current_task()
+        assert task is not None
+        self._sending_reminders.add(task)
+        try:
+            await channel.send(
+                role.mention,
+                embed=_reminder_embed(contests, _time_left(start_time, before_secs)),
+                allowed_mentions=mentions,
+                nonce=_reminder_nonce(key),
+            )
+        except discord.HTTPException as exc:
+            if exc.status >= 500 or exc.status == 429:
+                return f'Discord answered {exc.status} {_short(exc.text)}'.rstrip()
+            refusal = f'{exc.status} {_short(exc.text)}'
+            self.logger.warning(f'{what} not sent: Discord refused it ({refusal}).')
+            return _NOT_SENT
+        except _NETWORK_ERRORS as exc:
+            return f'Discord gave no answer ({type(exc).__name__})'
+        # Anything else, such as an error after the message was made, is
+        # warned of by _send_reminder, and not tried again.
+        finally:
+            self._sending_reminders.discard(task)
+        self.logger.info(f'{what} sent.')
+        return None
 
     @staticmethod
     def _make_contest_pages(
