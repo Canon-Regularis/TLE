@@ -4694,3 +4694,28 @@ async def test_reminders_of_a_server_left_while_disconnected_stop(
     assert OTHER_GUILD_ID not in cog._reminder_problems
     assert list(cog.task_map[GUILD_ID].values()) == [kept]
     assert not kept.cancelled()
+
+
+async def test_a_reminder_being_sent_stops_when_the_cog_unloads(
+    cog: Contests,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+) -> None:
+    # A refresh lets a send finish, but the cog going away doesn't.
+    sent = asyncio.Event()
+
+    async def send(*args: Any, **kwargs: Any) -> None:
+        sent.set()
+        await asyncio.Event().wait()
+
+    reminder_channel.send.side_effect = send
+    [reminder] = await plan_reminders(cog, user_db)
+    await asyncio.wait_for(sent.wait(), 5)
+    await user_db.clear_reminder_settings(GUILD_ID)
+    await cog._reschedule_all_tasks()  # dropped, and left to finish
+    assert cog.task_map[GUILD_ID] == {}
+
+    await cog.cog_unload()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(reminder, 5)
