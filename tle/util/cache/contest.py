@@ -25,19 +25,24 @@ class ContestCache:
     _EXCEPTION_CONTEST_RELOAD_DELAY = 5 * 60
     _ACTIVE_CONTEST_RELOAD_DELAY = 5 * 60
     _ACTIVATE_BEFORE = 20 * 60
+    # The shortest wait between reloads. Codeforces may still list a contest
+    # as coming after its start, and the wait until then is over.
+    _MIN_CONTEST_RELOAD_DELAY = 60
 
     _RUNNING_PHASES = ('CODING', 'PENDING_SYSTEM_TEST', 'SYSTEM_TEST')
 
     def __init__(self, cache_master: 'CacheSystem') -> None:
         self.cache_master = cache_master
 
-        self.contests: list[cf.Contest] = []
+        # Tuples, which every reader shares: none may change them.
+        self.contests: tuple[cf.Contest, ...] = ()
         self.contest_by_id: dict[int, cf.Contest] = {}
-        self.contests_by_phase: dict[str, list[cf.Contest]] = {
-            phase: [] for phase in cf.CONTEST_PHASES
+        self.contests_by_phase: dict[str, tuple[cf.Contest, ...]] = {
+            phase: () for phase in (*cf.CONTEST_PHASES, '_RUNNING')
         }
-        self.contests_by_phase['_RUNNING'] = []
         self.contests_last_cache: float = 0
+        # Set once contests have loaded, from disk or from Codeforces.
+        self.loaded = asyncio.Event()
 
         self.reload_lock = asyncio.Lock()
         self.reload_exception: Exception | None = None
@@ -72,7 +77,7 @@ class ContestCache:
     async def get_problemset(self, contest_id: int) -> list[cf.Problem]:
         return await self.cache_master.conn.get_problemset_from_contest(contest_id)
 
-    def get_contests_in_phase(self, phase: str) -> list[cf.Contest]:
+    def get_contests_in_phase(self, phase: str) -> tuple[cf.Contest, ...]:
         return self.contests_by_phase[phase]
 
     async def _try_disk(self) -> None:
@@ -107,7 +112,16 @@ class ContestCache:
         self.logger.info(
             f'{len(contests)} contests fetched from {"API" if from_api else "disk"}'
         )
-        contests.sort(key=lambda contest: (contest.startTimeSeconds, contest.id))
+        if not contests:
+            # Codeforces always has contests: a list of none is its fault,
+            # and the contests known stay.
+            self.logger.warning(
+                f'Codeforces sent no contests; the {len(self.contests)} known are kept.'
+            )
+            return self._EXCEPTION_CONTEST_RELOAD_DELAY
+        contests = sorted(
+            contests, key=lambda contest: (contest.startTimeSeconds, contest.id)
+        )
 
         if from_api:
             rc = await self.cache_master.conn.cache_contests(contests)
@@ -140,11 +154,15 @@ class ContestCache:
         if contests_by_phase['_RUNNING']:
             delay = min(delay, self._ACTIVE_CONTEST_RELOAD_DELAY)
 
-        self.contests = contests
-        self.contests_by_phase = contests_by_phase
+        self.contests = tuple(contests)
+        self.contests_by_phase = {
+            phase: tuple(phase_contests)
+            for phase, phase_contests in contests_by_phase.items()
+        }
         self.contest_by_id = contest_by_id
         self.contests_last_cache = time.time()
+        self.loaded.set()
 
-        cf_common.event_sys.dispatch(events.ContestListRefresh, self.contests.copy())
+        cf_common.event_sys.dispatch(events.ContestListRefresh, list(self.contests))
 
-        return delay
+        return max(delay, self._MIN_CONTEST_RELOAD_DELAY)

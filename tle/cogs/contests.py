@@ -597,19 +597,23 @@ class Contests(commands.Cog):
         if cf_cache is None or not cf_cache.contest_cache.contests:
             return False
         contest_cache = cf_cache.contest_cache
-        self.future_contests = contest_cache.get_contests_in_phase('BEFORE')
-        self.active_contests = (
-            contest_cache.get_contests_in_phase('CODING')
-            + contest_cache.get_contests_in_phase('PENDING_SYSTEM_TEST')
-            + contest_cache.get_contests_in_phase('SYSTEM_TEST')
+        # The cache's lists are shared, so the cog sorts copies. Future
+        # contests are in order of start already.
+        self.future_contests = list(contest_cache.get_contests_in_phase('BEFORE'))
+        self.active_contests = sorted(
+            (
+                *contest_cache.get_contests_in_phase('CODING'),
+                *contest_cache.get_contests_in_phase('PENDING_SYSTEM_TEST'),
+                *contest_cache.get_contests_in_phase('SYSTEM_TEST'),
+            ),
+            key=lambda contest: contest.startTimeSeconds,
         )
-        self.finished_contests = contest_cache.get_contests_in_phase('FINISHED')
-
-        # Future contests already sorted by start time.
-        self.active_contests.sort(key=lambda contest: contest.startTimeSeconds)
-        self.finished_contests.sort(key=lambda contest: contest.end_time, reverse=True)
-        # Keep most recent _FINISHED_LIMIT
-        self.finished_contests = self.finished_contests[:_FINISHED_CONTESTS_LIMIT]
+        # The most recent _FINISHED_CONTESTS_LIMIT.
+        self.finished_contests = sorted(
+            contest_cache.get_contests_in_phase('FINISHED'),
+            key=lambda contest: contest.end_time,
+            reverse=True,
+        )[:_FINISHED_CONTESTS_LIMIT]
 
         self.logger.info('Refreshed cache')
         self.start_time_map.clear()
