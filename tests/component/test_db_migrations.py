@@ -409,9 +409,11 @@ async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
         ('unversioned', cache_migrations.MIGRATIONS[:1], 11),
         ('new', cache_migrations.MIGRATIONS[:1], 11),
         # The version read, then the table, 3 statements and the version row.
-        ('at version 1', cache_migrations.MIGRATIONS, 7),
+        ('at version 1', cache_migrations.MIGRATIONS[:2], 7),
+        # The version read, then the table, 4 statements and the version row.
+        ('at version 2', cache_migrations.MIGRATIONS[:3], 8),
     ],
-    ids=['1 on a file just before versions', '1 on a new file', '2'],
+    ids=['1 on a file just before versions', '1 on a new file', '2', '3'],
 )
 async def test_a_failed_cache_db_migration_leaves_the_file_as_it_was(
     tmp_path: Path, kind: str, migrations: Any, statements: int
@@ -421,8 +423,9 @@ async def test_a_failed_cache_db_migration_leaves_the_file_as_it_was(
         load(CACHE_DB_BEFORE_VERSIONS, path)
     db = await bare(path, row_factory=None)
     try:
-        if kind == 'at version 1':
-            await migrate(db, cache_migrations.MIGRATIONS[:1])
+        if kind.startswith('at version '):
+            done = int(kind.removeprefix('at version '))
+            await migrate(db, cache_migrations.MIGRATIONS[:done])
 
         async def upgrade() -> None:
             await migrate(db, migrations)
@@ -499,6 +502,40 @@ async def test_a_cache_db_loses_the_duplicate_indexes(tmp_path: Path) -> None:
             )
         }
     assert indexes == {'ix_rating_change_handle_time_rating'}
+
+
+async def test_a_cache_db_keys_its_problems_by_contest_and_index(
+    tmp_path: Path,
+) -> None:
+    # Once by name: of problems with one name in different contests, one.
+    path = tmp_path / 'cache.db'
+    load(CACHE_DB_BEFORE_VERSIONS, path)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executemany(
+            'INSERT INTO problem VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                (1, None, 'A', 'Game', 'PROGRAMMING', None, 1500, '[]'),
+                (2, None, 'C', 'Array', 'PROGRAMMING', None, 1800, '["dp"]'),
+                # Never kept by the cache: it is of no contest.
+                (None, 'acmsguru', '100', 'A+B', 'PROGRAMMING', None, None, '[]'),
+            ],
+        )
+        conn.commit()
+
+    await open_and_close(CacheDbConn(str(path)))
+
+    with closing(sqlite3.connect(path)) as conn:
+        columns = conn.execute('PRAGMA table_info(problem)').fetchall()
+        key = [name for _, name, *_, pk in sorted(columns, key=lambda c: c[-1]) if pk]
+        rows = conn.execute(
+            'SELECT contest_id, [index], name, rating, tags FROM problem'
+            ' ORDER BY contest_id'
+        ).fetchall()
+        conn.execute(
+            "INSERT INTO problem (contest_id, [index], name) VALUES (2, 'B', 'Game')"
+        )
+    assert key == ['contest_id', 'index']
+    assert rows == [(1, 'A', 'Game', 1500, '[]'), (2, 'C', 'Array', 1800, '["dp"]')]
 
 
 async def _break(db: Database) -> None:

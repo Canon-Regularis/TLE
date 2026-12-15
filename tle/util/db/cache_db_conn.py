@@ -104,22 +104,17 @@ class CacheDbConn:
         )
 
     async def cache_problems(self, problems: list[cf.Problem]) -> int:
+        """Replace the stored problem list with ``problems``, one per contest
+        and index, in one transaction; the number stored.
+        """
         query = """
             INSERT INTO problem (
                 contest_id, problemset_name, [index], name, type, points, rating, tags
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (name) DO UPDATE SET
-                contest_id = excluded.contest_id,
-                problemset_name = excluded.problemset_name,
-                [index] = excluded.[index],
-                type = excluded.type,
-                points = excluded.points,
-                rating = excluded.rating,
-                tags = excluded.tags
         """
-        return await self.database.executemany(
-            query, list(map(self._squish_tags, problems))
-        )
+        async with self.transaction() as db:
+            await db.execute('DELETE FROM problem')
+            return await db.executemany(query, list(map(self._squish_tags, problems)))
 
     @staticmethod
     def _unsquish_tags(problem: tuple[Any, ...]) -> cf.Problem:

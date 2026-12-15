@@ -103,7 +103,40 @@ async def _drop_the_duplicate_indexes(db: Database) -> None:
     await db.execute('DROP INDEX IF EXISTS ix_problem2_contest_id')
 
 
+async def _key_problems_by_contest_and_index(db: Database) -> None:
+    """One problem per contest and index, rather than per name: problems of
+    one name in different contests are different problems. Each problem kept
+    so far stays.
+    """
+    await db.execute("""
+        CREATE TABLE problem_by_contest (
+            contest_id       INTEGER NOT NULL,
+            problemset_name  TEXT,
+            [index]          TEXT NOT NULL,
+            name             TEXT NOT NULL,
+            type             TEXT,
+            points           REAL,
+            rating           INTEGER,
+            tags             TEXT,
+            PRIMARY KEY (contest_id, [index])
+        )
+    """)
+    await db.execute("""
+        INSERT OR IGNORE INTO problem_by_contest
+        SELECT contest_id, problemset_name, [index], name, type, points, rating, tags
+        FROM problem
+        WHERE contest_id IS NOT NULL AND [index] IS NOT NULL
+    """)
+    await db.execute('DROP TABLE problem')
+    await db.execute('ALTER TABLE problem_by_contest RENAME TO problem')
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the duplicate indexes', _drop_the_duplicate_indexes),
+    Migration(
+        3,
+        'key problems by contest and index',
+        _key_problems_by_contest_and_index,
+    ),
 )
