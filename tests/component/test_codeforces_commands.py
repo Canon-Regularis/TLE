@@ -729,3 +729,28 @@ async def test_skipping_the_challenge_of_a_member_without_one_says_so(
     posted.assert_awaited_once()
     embed = posted.await_args.kwargs['embed']
     assert embed.description == f'<@{OTHER_ID}> has no gitgud challenge to skip.'
+
+
+# gitlog: each challenge's problem, among those of one name.
+
+
+async def test_gitlog_shows_the_problem_of_each_challenge_s_contest(
+    bot: TLEBot, guild: MagicMock, posted: AsyncMock
+) -> None:
+    from tle.util.cache.problem import ProblemCache
+
+    first = PROBLEM._replace(name='Game')
+    second = PROBLEM._replace(contestId=2, index='B', name='Game', rating=2100)
+    cache = ProblemCache(MagicMock())
+    cache._set([first, second], {(1, 'A'): first, (2, 'B'): second})
+    bot.cf_cache.problem_cache = cache
+    member = make_member(guild, MEMBER_ID)
+    member.display_name = 'Alice'
+    await bot.user_db.new_challenge(MEMBER_ID, ISSUED, second, 0)
+
+    await use_prefix(bot, member, BOT_CHANNEL_ID, ';gitlog')
+
+    posted.assert_awaited_once()
+    description = posted.await_args.kwargs['embed'].description
+    assert f'[Game]({second.url})' in description
+    assert '[2100]' in description

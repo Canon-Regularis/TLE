@@ -4719,3 +4719,38 @@ async def test_a_reminder_being_sent_stops_when_the_cog_unloads(
     await cog.cog_unload()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(reminder, 5)
+
+
+async def test_the_lists_the_cog_sorts_are_copies_of_the_cache_s(
+    cog: Contests, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The cache's lists are shared, and its other readers count on their order
+    # by start: once, the cog sorted the cache's own list of finished contests.
+    from tle.util.cache.contest import ContestCache
+
+    def contest(contest_id: int, phase: str, start: int, duration: int) -> Contest:
+        return Contest(
+            id=contest_id,
+            name=f'Round {contest_id}',
+            startTimeSeconds=start,
+            durationSeconds=duration,
+            type='CF',
+            phase=phase,
+            preparedBy=None,
+        )
+
+    long_ago = contest(1, 'FINISHED', 1_000_000, 2 * 60 * 60)
+    lately = contest(2, 'FINISHED', 1_100_000, 2 * 60 * 60)
+    coding = contest(3, 'CODING', 3_000_000, 2 * 60 * 60)
+    testing = contest(4, 'SYSTEM_TEST', 2_990_000, 2 * 60 * 60)
+    monkeypatch.setattr(cf_common, 'event_sys', events.EventSystem())
+    cache = ContestCache(MagicMock())
+    await cache._update([testing, lately, coding, long_ago], from_api=False)
+    bot.cf_cache.contest_cache = cache
+
+    assert cog._load_contest_lists()
+
+    assert cog.finished_contests == [lately, long_ago]  # the last to end first
+    assert cog.active_contests == [testing, coding]
+    assert cache.get_contests_in_phase('FINISHED') == (long_ago, lately)
+    assert cache.contests == (long_ago, lately, testing, coding)

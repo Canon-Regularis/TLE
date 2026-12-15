@@ -465,8 +465,16 @@ class Codeforces(commands.Cog):
 
         def make_line(entry: tuple) -> str:
             issue, finish, name, contest, index, delta, status = entry
-            problem = self.bot.cf_cache.problem_cache.problem_by_name[name]
-            line = f'{markdown.link(name, problem.url)}\N{EN SPACE}[{problem.rating}]'
+            # The index is stored in a column of numbers, but is text.
+            index = None if index is None else str(index)
+            problem = self.bot.cf_cache.problem_cache.find(name, contest, index)
+            if problem is None:
+                # Gone from the cache: what the challenge stored, unrated.
+                problem = cf.Problem(
+                    contest, None, str(index), name, 'PROGRAMMING', None, None, []
+                )
+            rating = '?' if problem.rating is None else problem.rating
+            line = f'{markdown.link(name, problem.url)}\N{EN SPACE}[{rating}]'
             if finish:
                 time_str = cf_common.days_ago(finish)
                 points = f'{_GITGUD_SCORE_DISTRIB[delta // 100 + 3]:+}'

@@ -35,6 +35,7 @@ from tle.cogs.duel import (
 )
 from tle.util import codeforces_api as cf, codeforces_common as cf_common, paginator
 from tle.util.cache import ContestNotFound
+from tle.util.cache.problem import ProblemCache
 from tle.util.db.user_db_conn import (
     Duel,
     DuelType,
@@ -94,6 +95,18 @@ class DuelBot(commands.Bot):
     access: AccessService
 
 
+class FakeProblemCache(SimpleNamespace):
+    """The problem cache's lookups, over the problems by name given; none by
+    contest and index, unless given.
+    """
+
+    find = ProblemCache.find
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault('problem_by_key', {})
+        super().__init__(**kwargs)
+
+
 @pytest.fixture
 async def bot(
     user_db: UserDbConn, problem: cf.Problem, make_contest: Any
@@ -102,7 +115,7 @@ async def bot(
     bot = DuelBot(command_prefix=';', intents=discord.Intents.none())
     bot.user_db = user_db
     bot.cf_cache = SimpleNamespace(
-        problem_cache=SimpleNamespace(problem_by_name={problem.name: problem}),
+        problem_cache=FakeProblemCache(problem_by_name={problem.name: problem}),
         contest_cache=SimpleNamespace(get_contest=lambda _: make_contest(id=1)),
     )
     bot.access = AccessService(bot)
@@ -768,9 +781,13 @@ RATING_REFUSAL = (
 class CountingProblemCache:
     """A problem cache that counts how often its problems are read."""
 
+    find = ProblemCache.find
+
     def __init__(self, problems: list[cf.Problem]) -> None:
         self._problems = problems
         self.reads = 0
+        self.problem_by_key: dict[Any, cf.Problem] = {}
+        self.problem_by_name = {problem.name: problem for problem in problems}
 
     @property
     def problems(self) -> list[cf.Problem]:
@@ -2102,3 +2119,23 @@ async def test_complete_wont_guess_between_handles_linked_elsewhere(
 
     status.assert_not_awaited()
     assert await status_of(user_db, duelid) is Duel.ONGOING
+
+
+def test_a_duel_s_problem_is_the_one_of_its_contest_among_those_of_one_name() -> None:
+    # Problems of one name in different contests are different problems.
+    first = cf.Problem(1, None, 'A', 'Game', 'PROGRAMMING', None, 1500, [])
+    second = cf.Problem(2, None, 'B', 'Game', 'PROGRAMMING', None, 2100, [])
+    bot = SimpleNamespace(
+        cf_cache=SimpleNamespace(
+            problem_cache=FakeProblemCache(
+                problem_by_name={'Game': first},
+                problem_by_key={(1, 'A'): first, (2, 'B'): second},
+            )
+        )
+    )
+
+    assert duel._duel_problem(bot, 'Game', 2, 'B') is second
+    # Gone from the cache: what the duel stored, without a rating.
+    assert duel._duel_problem(bot, 'Lost', 5, 'C') == cf.Problem(
+        5, None, 'C', 'Lost', 'PROGRAMMING', None, None, []
+    )
