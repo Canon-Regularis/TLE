@@ -277,16 +277,16 @@ def rated() -> set[int]:
 
 
 @pytest.fixture
-def contest_list() -> dict[str, list[Contest]]:
+def contest_list() -> dict[str, tuple[Contest, ...]]:
     """The running and the finished contests that the bot's last refresh of
-    its contest list found: none at first.
+    its contest list found: none at first. Tuples, as the contest cache keeps.
     """
-    return {'_RUNNING': [], 'FINISHED': []}
+    return {'_RUNNING': (), 'FINISHED': ()}
 
 
 @pytest.fixture
 def cache(
-    clock: Clock, rated: set[int], contest_list: dict[str, list[Contest]]
+    clock: Clock, rated: set[int], contest_list: dict[str, tuple[Contest, ...]]
 ) -> RanklistCache:
     """The ranklist cache of a bot that knows CONTESTS, and whose last refresh
     of its contest list found ``contest_list``. Of its finished contests, those
@@ -995,20 +995,20 @@ async def test_the_monitor_drops_a_contest_whose_rating_changes_are_saved(
 async def test_a_contest_list_refresh_drops_the_contests_it_stops_monitoring(
     cache: RanklistCache,
     codeforces: FakeCodeforces,
-    contest_list: dict[str, list[Contest]],
+    contest_list: dict[str, tuple[Contest, ...]],
     rated: set[int],
 ) -> None:
     # A Div. 1 and its parallel Div. 2, monitored from while they ran.
     add_finished(codeforces, DIV1, DIV2)
-    contest_list['_RUNNING'] = [
+    contest_list['_RUNNING'] = tuple(
         CONTESTS[contest_id]._replace(phase='CODING') for contest_id in (DIV1, DIV2)
-    ]
+    )
     assert await update(cache)
     await refresh(cache)
     div2 = cache.get_ranklist(CONTESTS[DIV2], False)
     # Both have finished, and the Div. 1's rating changes are saved first.
-    contest_list['_RUNNING'] = []
-    contest_list['FINISHED'] = [CONTESTS[DIV1], CONTESTS[DIV2]]
+    contest_list['_RUNNING'] = ()
+    contest_list['FINISHED'] = (CONTESTS[DIV1], CONTESTS[DIV2])
     rated.add(DIV1)
 
     assert await update(cache)

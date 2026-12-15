@@ -164,10 +164,13 @@ def _duel_problem(
     """The problem of a duel: from the cache, or, if the cache no longer has
     it, from what the duel stored, without a rating.
     """
-    problem: cf.Problem | None = bot.cf_cache.problem_cache.problem_by_name.get(name)
+    # The index is stored in a column of numbers, but is text, such as 'A'.
+    index = None if index is None else str(index)
+    problem: cf.Problem | None = bot.cf_cache.problem_cache.find(
+        name, contest_id, index
+    )
     if problem is not None:
         return problem
-    # The index is stored in a column of numbers, but is text, such as 'A'.
     return cf.Problem(contest_id, None, str(index), name, 'PROGRAMMING', None, None, [])
 
 

@@ -153,6 +153,31 @@ everywhere. A member whose handle is gone, whose
 rank has no role, or whom Discord refuses is logged at INFO and skipped, with one
 warning for the server; a bug is logged with its traceback.
 
+Each `;remind` reminder is a task of the Contests cog, kept by its channel, role,
+contests and time: a refresh keeps those still wanted, and never cancels one being
+sent. One replaced after its time, as when a contest is added at its start, hands
+over to the new one for that time, which tries at once: after the send in flight,
+if any, and only if that failed. A late post gives the time left. Leaving a server
+drops its reminders. A server's channel, role and the bot's permissions are checked
+when its reminders are planned and again when each is sent. A deleted channel or
+role stops them; a missing permission, or a role that can't be pinged, is warned of
+once per server until it is fixed. A send that Discord may not have taken (5xx,
+429, a timeout or a network error) is tried again, from 30 seconds to every 4 minutes,
+until the contest starts, with the same nonce, so that Discord drops a repeat of
+one it took in the last few minutes. Anything else that stops a reminder is one
+warning with the server and the cause, and one server's problem stops no other's.
+
+The caches' lists of contests and problems are tuples that every reader shares,
+so none can sort or change them for the others. The contest list waits at least a
+minute between reloads, even around a contest's start, and an empty answer never
+replaces the contests known; nor does a problem list with no problem of a known
+contest replace the problems known. The problem list keeps problems only of the
+contests known, so its first load waits for the contest list. It keeps one problem
+per contest and index (migration 3 of `cache.db`): problems of one name in
+different contests are different, but one set in contests that start together,
+such as both divisions of a round, is one. Whether a member solved a problem is
+still told by its name.
+
 ### Data
 
 | File in `data/db` | Holds | Schema | Safe to delete |
@@ -248,6 +273,8 @@ which each of the three link paths reports.
 | Triggers keep a member to one active duel and one ongoing rated vc (#21) | A unique index can't: a member is the challenger in one duel and the challengee in another, and a vc's status is in another table | Only new or changed rows are checked, so a file that already breaks the rule keeps working |
 | A copy of a database is made with SQLite's backup call, checked, then renamed (#20) | A copy of the file alone misses what is still in its `-wal` file, and a copy cut short must never count | A file named `<name>.<time>.bak` is whole. Restoring moves the old `-wal` aside, as SQLite would apply it to the restored file |
 | Cogs listen from `cog_load`, rank updates catch up for 48 hours, and each server's is claimed first (#28) | The caches send their first events before `on_ready`, and a contest's rating changes are sent once | A rank update cut short is not done again: `/roleupdate now` finishes it. A server the bot joined after a contest was rated is passed over |
+| `;remind` keeps its own timers, checked, kept by time and retried, rather than moving to KCPC's reminder engine (#29) | The move needs a contest source over TLE's cache, and every server's settings moved from `user.db` to KCPC's | No record of sends: a restart forgets them, and a timed-out send retried minutes later can post twice. "One reminder system" stays open |
+| A problem is one per contest and index, but solved by its name (#30) | Problems of one name in different contests are different, and the list kept only one of each name | A member who solved one problem of a name isn't offered another of it: never a solved problem, at the cost of a few unsolved ones |
 | Marking who left skips a server that is unavailable or not chunked, and refuses to mark at least 10 handles, and more than half, inactive at once (#27) | A member list that only partly loaded makes members who are there look gone | `mark_active_members` reactivates and deactivates in one transaction; only `/_updatestatus force:true` passes the limit |
 
 ### Inferred

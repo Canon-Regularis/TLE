@@ -92,6 +92,25 @@ def warned(caplog):
     return [record for record in caplog.records if record.levelno >= logging.WARNING]
 
 
+async def update_contests(cache_system, contests, from_api=False, refreshes=None):
+    """Give the contest cache ``contests``, as from disk unless ``from_api``;
+    the wait until its next reload. Each refresh it sends goes in
+    ``refreshes``.
+    """
+    events = EventSystem()
+    if refreshes is not None:
+
+        async def on_refresh(event):
+            refreshes.append(event)
+
+        events.add_listener(Listener('test', ContestListRefresh, on_refresh))
+    with patch('tle.util.cache.contest.cf_common') as common:
+        common.event_sys = events
+        delay = await cache_system.contest_cache._update(contests, from_api=from_api)
+    await asyncio.sleep(0)
+    return delay
+
+
 # --- CacheSystem init ---
 
 
@@ -247,6 +266,89 @@ class TestContestCache:
         assert warned(caplog)[0].exc_info[1] is error
         assert contest_cache.next_delay == contest_cache._EXCEPTION_CONTEST_RELOAD_DELAY
 
+    # The lists are shared: none may change them, and the cache keeps its own.
+
+    async def test_its_lists_are_tuples_that_no_reader_can_change(self, cache_system):
+        await update_contests(
+            cache_system, [_make_contest(id=1), _make_contest(id=2, phase='BEFORE')]
+        )
+
+        contest_cache = cache_system.contest_cache
+        assert isinstance(contest_cache.contests, tuple)
+        assert all(
+            isinstance(contests, tuple)
+            for contests in contest_cache.contests_by_phase.values()
+        )
+        with pytest.raises(AttributeError):
+            contest_cache.get_contests_in_phase('FINISHED').sort()  # type: ignore[attr-defined]
+
+    async def test_the_list_it_is_given_is_not_sorted_in_place(self, cache_system):
+        later = _make_contest(id=2, start=2_000_000)
+        earlier = _make_contest(id=1, start=1_000_000)
+        given = [later, earlier]
+
+        await update_contests(cache_system, given)
+
+        assert given == [later, earlier]
+        assert cache_system.contest_cache.contests == (earlier, later)
+
+    # The wait until the next reload, around a contest's start.
+
+    @pytest.mark.parametrize(
+        ('starts_in', 'delay'),
+        [
+            # 5 minutes until 20 minutes before it.
+            (25 * 60, 5 * 60),
+            (10 * 60, 5 * 60),
+            # Its start is near, or past while Codeforces still lists it as
+            # coming: once, the wait was 10 seconds, none, or -10 seconds,
+            # and the cache reloaded without a pause.
+            (10, 60),
+            (0, 60),
+            (-10, 60),
+        ],
+    )
+    async def test_a_contest_about_to_start_never_reloads_without_a_pause(
+        self, cache_system, starts_in, delay
+    ):
+        now = 2_000_000_000
+        coming = _make_contest(id=1, phase='BEFORE', start=now + starts_in)
+
+        with patch('tle.util.cache.contest.time', SimpleNamespace(time=lambda: now)):
+            assert await update_contests(cache_system, [coming]) == delay
+
+    # An empty answer.
+
+    async def test_no_contests_from_codeforces_keep_the_contests_known(
+        self, cache_system, caplog
+    ):
+        contest_cache = cache_system.contest_cache
+        known = _make_contest(id=1)
+        await update_contests(cache_system, [known], from_api=True)
+        refreshes = []
+
+        with caplog.at_level(logging.INFO):
+            delay = await update_contests(
+                cache_system, [], from_api=True, refreshes=refreshes
+            )
+
+        assert contest_cache.contests == (known,)
+        assert contest_cache.contest_by_id == {1: known}
+        assert delay == contest_cache._EXCEPTION_CONTEST_RELOAD_DELAY
+        assert refreshes == []
+        assert [record.getMessage() for record in warned(caplog)] == [
+            'Codeforces sent no contests; the 1 known are kept.'
+        ]
+        assert [each.id for each in await cache_system.conn.fetch_contests()] == [1]
+
+    async def test_it_counts_as_loaded_once_it_has_contests(self, cache_system):
+        contest_cache = cache_system.contest_cache
+
+        await update_contests(cache_system, [])
+        assert not contest_cache.loaded.is_set()
+        await update_contests(cache_system, [_make_contest()])
+        assert contest_cache.loaded.is_set()
+
 
 # --- ProblemCache ---
 
@@ -255,6 +357,7 @@ class TestProblemCache:
     @pytest.fixture
     def cache_with_contests(self, cache_system):
         cache_system.contest_cache.contest_by_id = {1: _make_contest(id=1)}
+        cache_system.contest_cache.loaded.set()
         return cache_system
 
     async def test_update_filters_problems(self, cache_with_contests):
@@ -303,6 +406,136 @@ class TestProblemCache:
         assert warned(caplog) == []
         assert all(record.exc_info is None for record in caplog.records)
         assert [problem.name for problem in problem_cache.problems] == ['Kept']
+
+    # One problem per contest and index.
+
+    @pytest.fixture
+    def two_rounds(self, cache_system):
+        """Contests 1 and 2, a day apart, and contests 3 and 4, the two
+        divisions of a round, which start together.
+        """
+        contest_cache = cache_system.contest_cache
+        contest_cache.contest_by_id = {
+            1: _make_contest(id=1, start=1_000_000),
+            2: _make_contest(id=2, start=1_086_400),
+            3: _make_contest(id=3, start=2_000_000),
+            4: _make_contest(id=4, start=2_000_000),
+        }
+        contest_cache.loaded.set()
+        return cache_system
+
+    async def test_problems_of_one_name_in_different_contests_are_all_kept(
+        self, two_rounds
+    ):
+        # Once only one was kept, whichever Codeforces listed last.
+        problem_cache = two_rounds.problem_cache
+        first = _make_problem(contestId=1, index='A', name='Game')
+        second = _make_problem(contestId=2, index='B', name='Game')
+
+        await problem_cache._update([second, first])
+
+        assert problem_cache.problems == (first, second)
+        assert problem_cache.problem_by_key == {(1, 'A'): first, (2, 'B'): second}
+        # By name, the earliest.
+        assert problem_cache.problem_by_name == {'Game': first}
+        stored = await two_rounds.conn.fetch_problems()
+        assert {problem.contestId for problem in stored} == {1, 2}
+
+    async def test_a_problem_of_both_divisions_of_a_round_is_one(self, two_rounds):
+        problem_cache = two_rounds.problem_cache
+        div1 = _make_problem(contestId=3, index='C', name='Shared')
+        div2 = _make_problem(contestId=4, index='E', name='Shared')
+
+        await problem_cache._update([div2, div1])
+
+        assert problem_cache.problems == (div1,)
+        assert problem_cache.problem_by_key == {(3, 'C'): div1, (4, 'E'): div1}
+
+    async def test_a_problem_is_found_by_contest_and_index_then_by_name(
+        self, two_rounds
+    ):
+        problem_cache = two_rounds.problem_cache
+        first = _make_problem(contestId=1, index='A', name='Game')
+        second = _make_problem(contestId=2, index='B', name='Game')
+        await problem_cache._update([first, second])
+
+        assert problem_cache.find('Game', 2, 'B') is second
+        # Gone from the list, or stored without its contest: by name.
+        assert problem_cache.find('Game', 2, 'Z') is first
+        assert problem_cache.find('Game', None, None) is first
+        assert problem_cache.find('Other', 1, 'Z') is None
+
+    # The contest list first.
+
+    async def test_the_first_load_waits_for_the_contest_list(self, cache_system):
+        # Problems are kept only for the contests known: once, the first load
+        # could come before them, and the list stayed empty for 6 hours.
+        problem = _make_problem(contestId=1, name='Kept')
+        fetch = AsyncMock(return_value=([problem], []))
+
+        problem_cache = cache_system.problem_cache
+        task = problem_cache._update_task
+        with patch.object(cf.problemset, 'problems', fetch):
+            load = asyncio.create_task(task.func(problem_cache, None))
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert fetch.await_count == 0
+
+            await update_contests(cache_system, [_make_contest(id=1)])
+            await asyncio.wait_for(load, 5)
+
+        assert cache_system.problem_cache.problems == (problem,)
+
+    async def test_a_reload_asked_for_before_the_contest_list_is_refused(
+        self, cache_system
+    ):
+        # Its task started, as the bot starts it, and waits for the contest
+        # list: once, holding the lock that a manual reload waited for.
+        from tle.util.cache import CacheError
+
+        problem_cache = cache_system.problem_cache
+        fetch = AsyncMock(return_value=([], []))
+        with patch.object(cf.problemset, 'problems', fetch):
+            await problem_cache.run()
+            try:
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                with pytest.raises(CacheError) as refused:
+                    # As ;cache problems does.
+                    await asyncio.wait_for(problem_cache.reload_now(), 5)
+            finally:
+                await problem_cache._update_task.stop()
+
+        assert str(refused.value) == (
+            "The contest list isn't loaded yet. Try again in a minute."
+        )
+        fetch.assert_not_awaited()
+
+    # An empty answer.
+
+    @pytest.mark.parametrize(
+        'fetched',
+        [[], [_make_problem(contestId=999, name='Unknown contest')]],
+        ids=['none', 'none of a known contest'],
+    )
+    async def test_an_empty_list_keeps_the_problems_known(
+        self, cache_with_contests, caplog, fetched
+    ):
+        problem_cache = cache_with_contests.problem_cache
+        known = _make_problem(contestId=1, name='Known')
+        await problem_cache._update([known])
+
+        with caplog.at_level(logging.INFO):
+            await problem_cache._update(fetched)
+
+        assert problem_cache.problems == (known,)
+        assert problem_cache.problem_by_name == {'Known': known}
+        assert [record.getMessage() for record in warned(caplog)] == [
+            f'No problem of the {len(fetched)} fetched is of a known contest; the 1 '
+            'known are kept.'
+        ]
+        stored = await cache_with_contests.conn.fetch_problems()
+        assert [each.name for each in stored] == ['Known']
 
 
 # --- RatingChangesCache ---

@@ -6,6 +6,10 @@ from typing import Any
 from discord import app_commands
 from discord.ext import commands
 
+# codeforces_common first: it brings the cache in, which imports it back.
+from tle.util import codeforces_common, discord_common  # noqa: F401
+from tle.util.cache import CacheError
+
 # The replies when the contest given isn't one that the commands can fetch.
 NOT_A_RATING_CHANGES_MODE = 'Give a contest ID, `all` or `missing`.'
 NOT_A_PROBLEMSETS_MODE = 'Give a contest ID or `all`.'
@@ -166,6 +170,14 @@ class CacheControl(commands.Cog):
                 contest_id_int
             )
             await ctx.send(f'Done, fetched {count} problems')
+
+    @discord_common.send_error_if(CacheError)
+    async def cog_command_error(
+        self, ctx: commands.Context, error: commands.CommandError
+    ) -> None:
+        # Such as the problem list asked for before the contest list: the
+        # cache's reason, rather than an error logged as unexpected.
+        pass
 
 
 async def setup(bot: commands.Bot) -> None:

@@ -32,6 +32,7 @@ from tle.cogs.cache_control import (
 # codeforces_common is imported before tle.util.cache: it is the module that
 # brings the cache in, and importing the cache first runs into their cycle.
 from tle.util import codeforces_api as cf, codeforces_common  # noqa: F401
+from tle.util.cache import CacheError
 from tle.util.cache.problemset import ProblemsetUpdate
 
 # A contest in the bot's Codeforces contest list.
@@ -351,3 +352,19 @@ def test_the_help_and_options_write_id_in_capitals(cog: CacheControl) -> None:
 
     assert [text for text in texts if 'contest ID' in text]
     assert [text for text in texts if re.search(r'\bid\b', text)] == []
+
+
+async def test_problems_before_the_contest_list_says_why_it_did_nothing(
+    cog: CacheControl, bot: MagicMock, ctx: commands.Context[Any]
+) -> None:
+    # Not 'Something went wrong', with the error logged as unexpected.
+    text = "The contest list isn't loaded yet. Try again in a minute."
+    bot.cf_cache.problem_cache.reload_now = AsyncMock(side_effect=CacheError(text))
+    with pytest.raises(CacheError) as refused:
+        await callback('problems')(cog, ctx)
+
+    await cog.cog_command_error(ctx, refused.value)
+
+    assert refused.value.handled  # type: ignore[attr-defined]
+    send: AsyncMock = ctx.send  # type: ignore[assignment]
+    assert send.await_args.kwargs['embed'].description == text

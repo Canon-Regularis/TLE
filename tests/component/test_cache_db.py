@@ -104,7 +104,7 @@ class TestProblemCache:
         fetched = await cache_db.fetch_problems()
         assert fetched[0].tags == []
 
-    async def test_a_problem_cached_again_is_updated(self, cache_db):
+    async def test_the_problem_list_replaces_the_one_stored(self, cache_db):
         await cache_db.cache_problems([self._make_problem(rating=1500)])
         await cache_db.cache_problems(
             [self._make_problem(contestId=2, index='B', rating=1700, tags=[])]
@@ -116,6 +116,20 @@ class TestProblemCache:
             1700,
             [],
         )
+
+    async def test_problems_of_one_name_in_different_contests_are_both_stored(
+        self, cache_db
+    ):
+        await cache_db.cache_problems(
+            [self._make_problem(), self._make_problem(contestId=2, index='B')]
+        )
+
+        fetched = await cache_db.fetch_problems()
+
+        assert sorted((each.contestId, each.index) for each in fetched) == [
+            (1, 'A'),
+            (2, 'B'),
+        ]
 
 
 class TestRatingChanges:

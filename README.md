@@ -62,7 +62,10 @@ everything.
   stored role that has become unsuitable. `/remind off` refuses only a role
   whose removal could raise a member's rights, such as one of TLE's roles or
   one that a channel denies permissions. Reminders ping that role and nobody
-  else.
+  else. A reminder that Discord didn't take, after a server error or a
+  timeout, is tried again until the contest starts. One that can't be posted,
+  as its channel or role was deleted or the bot lacks a permission there, is
+  reported in the log with the server and the cause.
 - **The trusted role** is the one `TLE_TRUSTED` names (by ID or name; if
   several roles have that name, the bot gives none, so set the ID).
   `/handle refer`, `;handle grandfather` and a handle rated 1900 or more

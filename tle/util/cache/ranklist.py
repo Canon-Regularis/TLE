@@ -149,7 +149,7 @@ class RanklistCache:
             and await rating_cache.is_newly_finished_without_rating_changes(contest)
         ]
 
-        to_monitor = running_contests + finished_contests
+        to_monitor = [*running_contests, *finished_contests]
         cur_ids = {contest.id for contest in self.monitored_contests}
         new_ids = {contest.id for contest in to_monitor}
         if new_ids != cur_ids:
