@@ -168,9 +168,9 @@ def feature_registry() -> FeatureRegistry:
 
 @pytest.fixture
 def publisher(
-    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger
+    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger, clock: FakeClock
 ) -> FakePublisher:
-    return FakePublisher(guild_settings, ledger)
+    return FakePublisher(guild_settings, ledger, clock=clock)
 
 
 @pytest.fixture

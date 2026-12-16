@@ -550,3 +550,12 @@ async def test_a_hung_shutdown_step_is_logged_and_the_rest_still_run(
     assert record.getMessage() == (
         'KCPC shutdown: could not close the HTTP client within 0.5 seconds'
     )
+
+
+async def test_the_publisher_and_the_reminders_share_the_services_resend_checks(
+    services: KcpcServices,
+) -> None:
+    # The checks the features and the reminders register are the ones the
+    # publisher asks: one registry for all.
+    assert services.publisher._checks is services.resend_checks
+    assert services.reminders._checks is services.resend_checks

@@ -16,6 +16,7 @@ without anything going out twice.
 """
 
 import asyncio
+import functools
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Hashable, Mapping, Sequence
@@ -33,10 +34,23 @@ from tle.kcpc.core.ledger import (
     DeliveryStatus,
 )
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome, Publisher
+from tle.kcpc.core.publishing import (
+    RESEND,
+    PublishOutcome,
+    Publisher,
+    ResendChecks,
+    ResendDecision,
+    give_up,
+    wait,
+)
 from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo
 
 logger = logging.getLogger(__name__)
+
+# The prefixes of the delivery keys of reminders and of notices, by which the
+# publisher finds the engine's resend check (see core.publishing).
+REMINDER_PREFIX = 'remind'
+NOTICE_PREFIX = 'notice'
 
 # The offset of the start announcement.
 _AT_START = timedelta(0)
@@ -44,6 +58,9 @@ _ONE_MINUTE = timedelta(minutes=1)
 
 # Why a due reminder is skipped: a shorter one is due already, or due soon.
 _SUPERSEDED = 'superseded'
+# The reason a post is given up with when its occurrence changed after it was
+# claimed and it never arrived (see ReminderEngine._resend_decision).
+_CHANGED = 'changed'
 _LATE = 'late'
 
 # A failure that keeps happening is logged at WARNING, which reaches the Discord
@@ -205,6 +222,23 @@ class ReminderSource(Protocol):
         """
         ...
 
+    async def current_revision(
+        self,
+        guild_id: int,
+        settings: FeatureSettings,
+        subject: str,
+        subject_id: str,
+    ) -> int | None:
+        """The revision of the occurrence (subject, subject_id) as the guild
+        with ``settings`` would hear of it now; None while that can't be told:
+        the source hasn't loaded its occurrences yet, the guild doesn't follow
+        it, or it isn't known.
+
+        The publisher asks before sending a post again whose first send may
+        not have arrived: one about another revision is out of date.
+        """
+        ...
+
 
 class ActionKind(str, Enum):
     SEND = 'send'
@@ -280,7 +314,9 @@ def plan(
        until S + start_window. A due reminder is handled already if the ledger
        has one of its kind, under any revision and in any status, for a start
        less than max(o, min_tolerance) away: a start postponed by 10 minutes
-       doesn't re-arm its 1h reminder, while a move of a week does. Otherwise
+       doesn't re-arm its 1h reminder, while a move of a week does. One given
+       up as 'changed' doesn't count, unless of the occurrence's revision: it
+       never arrived, and was not resent as it was out of date. Otherwise
        it gives way to the next shorter positive offset: it is skipped as
        'superseded' if that one is due, or as 'late' if it is due within
        late_window, and else sent.
@@ -312,7 +348,7 @@ def plan(
         for offset in planner.offsets:
             if not planner.is_due(start, offset):
                 continue
-            if planner.is_handled(start, offset, records):
+            if planner.is_handled(occurrence, offset, records):
                 continue
             reason = planner.skip_reason(start, offset)
             if reason is None:
@@ -350,15 +386,22 @@ class _Planner:
         return start - offset <= self._now < start
 
     def is_handled(
-        self, start: datetime, offset: timedelta, records: Sequence[DeliveryRecord]
+        self,
+        occurrence: Occurrence,
+        offset: timedelta,
+        records: Sequence[DeliveryRecord],
     ) -> bool:
-        """Whether the ledger has the reminder at ``offset`` for nearly ``start``."""
+        """Whether the ledger has the reminder at ``offset`` for nearly the
+        occurrence's start. One that never arrived and was given up because
+        the occurrence changed doesn't count, unless it is of this revision.
+        """
         kind = reminder_kind(offset)
         tolerance = max(offset, self._policy.min_tolerance)
         return any(
             record.kind == kind
             and record.occurrence_start is not None
-            and abs(start - record.occurrence_start) < tolerance
+            and abs(occurrence.start - record.occurrence_start) < tolerance
+            and not _given_up_as_changed(record, occurrence.revision)
             for record in records
         )
 
@@ -394,7 +437,7 @@ class _Planner:
         expiry = self._policy.start_window if offset == _AT_START else timedelta(0)
         deliveries = [
             self._delivery(
-                'remind',
+                REMINDER_PREFIX,
                 reminder_kind(offset),
                 occurrence,
                 expires_at=occurrence.start + expiry,
@@ -412,7 +455,10 @@ class _Planner:
         """Post ``notice`` about its occurrence, until that starts."""
         deliveries = [
             self._delivery(
-                'notice', notice.kind.value, occurrence, expires_at=occurrence.start
+                NOTICE_PREFIX,
+                notice.kind.value,
+                occurrence,
+                expires_at=occurrence.start,
             )
             for occurrence in notice.occurrences
         ]
@@ -473,6 +519,17 @@ def _notice(
     if needed is NoticeKind.MOVED:
         return Notice(needed, (occurrence,), previous_start=told.occurrence_start)
     return Notice(needed, (occurrence,))
+
+
+def _given_up_as_changed(record: DeliveryRecord, revision: int) -> bool:
+    """Whether ``record`` never arrived and was given up as being about an
+    earlier revision than ``revision``: it told members nothing.
+    """
+    return (
+        record.status is DeliveryStatus.SKIPPED
+        and record.reason == _CHANGED
+        and record.revision != revision
+    )
 
 
 def _last_sent(records: Sequence[DeliveryRecord]) -> DeliveryRecord | None:
@@ -550,7 +607,8 @@ class TickReport:
       nothing was recorded, so later ticks try again.
     - undeliverable: the channel is missing, the bot can't post there or the
       guild is unavailable; nothing was recorded, so later ticks try again.
-    - rejected: Discord refused the post, which is recorded as skipped.
+    - rejected: Discord refused the post, or it expired before it could be
+      sent; either is recorded as skipped.
     - pending: the outcome is unknown, and the reconciler settles it.
     - failed: listing a source's guilds, planning a guild's posts, or making
       one post or skip raised an error, which was logged.
@@ -603,11 +661,17 @@ class ReminderEngine:
         ledger: DeliveryLedger,
         publisher: Publisher,
         clock: Clock,
+        *,
+        checks: ResendChecks | None = None,
     ) -> None:
+        """``checks`` are the publisher's resend checks: each source's reminders
+        and notices get one (see ``_resend_decision``).
+        """
         self._guild_settings = guild_settings
         self._ledger = ledger
         self._publisher = publisher
         self._clock = clock
+        self._checks = ResendChecks() if checks is None else checks
         self._sources: dict[str, ReminderSource] = {}
         # Ticks run one at a time. Overlapping ones would plan from the same
         # history and try the same posts twice: the ledger would refuse the
@@ -626,11 +690,57 @@ class ReminderEngine:
             raise ValueError(f'Unknown feature {feature!r}: register its spec first')
         if feature in self._sources:
             raise ValueError(f'A reminder source for {feature!r} is already registered')
+        registered: list[str] = []
+        try:
+            for prefix in (REMINDER_PREFIX, NOTICE_PREFIX):
+                check = functools.partial(self._resend_decision, source, prefix)
+                self._checks.register(feature, prefix, check)
+                registered.append(prefix)
+        except BaseException:
+            for prefix in registered:
+                self._checks.unregister(feature, prefix)
+            raise
         self._sources[feature] = source
 
     def unregister(self, feature: str) -> None:
         """Stop posting about the feature's occurrences. An unknown one is ignored."""
-        self._sources.pop(feature, None)
+        if self._sources.pop(feature, None) is not None:
+            for prefix in (REMINDER_PREFIX, NOTICE_PREFIX):
+                self._checks.unregister(feature, prefix)
+
+    async def _resend_decision(
+        self,
+        source: ReminderSource,
+        prefix: str,
+        records: Sequence[DeliveryRecord],
+        settings: FeatureSettings,
+    ) -> ResendDecision:
+        """Whether a reminder or notice that may not have arrived is sent again:
+        only if each occurrence it is about still has the revision it was made
+        for, and, for a reminder, the guild still wants reminders at its offset.
+        A change to any one gives the post up; one the source can't tell yet
+        waits.
+        """
+        policy = source.policy(settings)
+        kinds = {reminder_kind(offset) for offset in policy.offsets}
+        if policy.announce_start:
+            kinds.add(reminder_kind(_AT_START))
+        waiting: ResendDecision | None = None
+        for record in records:
+            if record.subject is None or record.subject_id is None:
+                return give_up('unknown')
+            if record.revision is None:
+                return give_up('unknown')
+            if prefix == REMINDER_PREFIX and record.kind not in kinds:
+                return give_up('not-wanted')
+            current = await source.current_revision(
+                record.guild_id, settings, record.subject, record.subject_id
+            )
+            if current is None:
+                waiting = waiting or wait('unknown-revision')
+            elif current != record.revision:
+                return give_up(_CHANGED)
+        return waiting or RESEND
 
     @property
     def features(self) -> list[str]:

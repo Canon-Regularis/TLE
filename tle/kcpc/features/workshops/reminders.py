@@ -166,6 +166,22 @@ class WorkshopReminders:
         )
         return [WorkshopOccurrence.from_event(event) for event in events]
 
+    async def current_revision(
+        self,
+        guild_id: int,
+        settings: FeatureSettings,
+        subject: str,
+        subject_id: str,
+    ) -> int | None:
+        """The revision of the server's calendar's workshop ``subject_id`` (a
+        Luma ID); None before its calendar is synced, or if it isn't there.
+        """
+        calendar_id = self.calendar_for(settings)
+        if subject != SUBJECT or calendar_id is None or not self.is_synced(calendar_id):
+            return None
+        event = await self._repo.event(calendar_id, subject_id)
+        return None if event is None else event.revision
+
     def render(self, notice: Notice) -> OutgoingMessage:
         """The post for ``notice``. It mentions the workshops role."""
         if notice.kind is NoticeKind.REMINDER:

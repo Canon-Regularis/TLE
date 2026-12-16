@@ -81,6 +81,7 @@ def record(
     status: DeliveryStatus = SENT,
     subject_id: str = 'evt-1',
     subject: str = EVENT,
+    reason: str | None = None,
 ) -> DeliveryRecord:
     """A ledger row of ``kind`` about ``subject_id``, for a start at ``start``."""
     return DeliveryRecord(
@@ -96,7 +97,7 @@ def record(
         status=status,
         channel_id=None,
         message_id=None,
-        reason=None,
+        reason=reason,
         payload=None,
         claimed_at=CLAIMED_AT,
         sent_at=None,
@@ -337,6 +338,36 @@ def test_a_reminder_in_the_ledger_in_any_status_is_handled(
     records = [record('60m', status=status)]
 
     assert brief(S - HOUR, occurrence(), records=records, policy=HOURLY) == []
+
+
+@pytest.mark.parametrize(
+    ('moved_by', 'revision'),
+    [(10 * MINUTE, 1), (timedelta(0), 2)],  # moved; cancelled and reinstated
+)
+def test_a_reminder_given_up_as_changed_does_not_handle_the_new_revision(
+    moved_by: timedelta, revision: int
+) -> None:
+    # It never arrived, and wasn't resent as it was out of date.
+    records = [record('60m', start=S, status=SKIPPED, reason='changed')]
+    now = S - 30 * MINUTE
+    changed = occurrence(start=S + moved_by, revision=revision)
+
+    assert brief(now, changed, records=records, policy=HOURLY) == ['send 60m evt-1']
+
+
+def test_a_reminder_given_up_as_changed_handles_its_own_revision() -> None:
+    # Given up with another occurrence of its group, which changed.
+    records = [record('60m', status=SKIPPED, reason='changed')]
+
+    assert brief(S - 30 * MINUTE, occurrence(), records=records, policy=HOURLY) == []
+
+
+@pytest.mark.parametrize('reason', ['expired', 'lost', 'disabled', 'not-wanted'])
+def test_a_reminder_given_up_otherwise_handles_a_new_revision(reason: str) -> None:
+    records = [record('60m', status=SKIPPED, reason=reason)]
+    moved = occurrence(start=S + 10 * MINUTE, revision=1)
+
+    assert brief(S - 30 * MINUTE, moved, records=records, policy=HOURLY) == []
 
 
 @pytest.mark.parametrize(

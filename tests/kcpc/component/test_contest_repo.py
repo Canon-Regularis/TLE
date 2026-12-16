@@ -940,3 +940,21 @@ class TestContestSettings:
             start_posts=True,
             results_posts=False,
         )
+
+
+async def test_by_key_finds_a_contest_by_platform_and_external_id(
+    repo: ContestRepo,
+) -> None:
+    await repo.add(
+        [contest('100', at(days=1)), contest('100', at(days=2), platform='codeforces')],
+        now=NOW,
+    )
+
+    found = await repo.by_key('atcoder', '100')
+
+    assert found is not None
+    assert (found.platform, found.start) == ('atcoder', at(days=1))
+    other = await repo.by_key('codeforces', '100')
+    assert other is not None
+    assert (other.platform, other.start) == ('codeforces', at(days=2))
+    assert await repo.by_key('atcoder', '101') is None

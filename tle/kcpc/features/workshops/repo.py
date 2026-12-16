@@ -151,6 +151,13 @@ class EventRepo:
         rows = await self._db.fetchall(f'{sql} {_BY_START}', params)
         return [_stored_event(row) for row in rows]
 
+    async def event(self, calendar_id: str, luma_id: str) -> StoredEvent | None:
+        """The calendar's event ``luma_id``, cancelled or not; None if unknown."""
+        row = await self._db.fetchone(
+            f'{_SELECT_EVENTS} AND luma_id = ?', (calendar_id, luma_id)
+        )
+        return None if row is None else _stored_event(row)
+
     async def next_from(self, calendar_id: str, when: datetime) -> StoredEvent | None:
         """The calendar's first scheduled event that starts at or after ``when``."""
         row = await self._db.fetchone(
