@@ -15,6 +15,7 @@ from tle.kcpc.core.errors import KcpcDisabledError
 from tle.kcpc.core.handles import HandleRegistry
 from tle.kcpc.core.http import HttpClient
 from tle.kcpc.core.ledger import DeliveryLedger
+from tle.kcpc.core.publishing import ResendChecks
 from tle.kcpc.core.reminders import ReminderEngine
 from tle.kcpc.core.scheduler import Scheduler
 from tle.kcpc.core.settings import FeatureRegistry, GuildSettingsRepo
@@ -38,6 +39,11 @@ class KcpcServices:
     with ``reminders``, which posts through ``publisher`` every minute. A
     feature that keeps members' handles on a platform registers a source with
     ``handles``, through which the other features read them.
+
+    A feature that posts through ``publisher`` itself registers a check in
+    ``resend_checks``, which the publisher asks before sending a post again
+    whose first send may not have arrived; a post without one is never sent
+    again. ``reminders`` registers its sources' checks itself.
     """
 
     settings: Settings
@@ -52,6 +58,8 @@ class KcpcServices:
     scheduler: Scheduler
     # Empty until the features that keep handles load.
     handles: HandleRegistry = field(default_factory=HandleRegistry)
+    # The publisher's, filled as the features load (see ResendChecks).
+    resend_checks: ResendChecks = field(default_factory=ResendChecks)
 
     async def shutdown(self) -> bool:
         """Stop the jobs, then close the HTTP client, then the database; whether

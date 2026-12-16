@@ -10,7 +10,7 @@ import asyncio
 import functools
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -40,8 +40,17 @@ from tle.kcpc.core.ledger import (
 )
 from tle.kcpc.core.messages import OutgoingMessage
 from tle.kcpc.core.migrations import open_database
-from tle.kcpc.core.publishing import PublishOutcome, PublishResult
-from tle.kcpc.core.settings import GuildSettingsRepo, default_registry
+from tle.kcpc.core.publishing import (
+    RESEND,
+    PublishOutcome,
+    PublishResult,
+    ResendChecks,
+    ResendDecision,
+    always_resend,
+    give_up,
+    wait,
+)
+from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo, default_registry
 
 E = TypeVar('E', bound=discord.HTTPException)
 
@@ -94,13 +103,16 @@ class FakeDiscord:
     Sends create messages in their channel. A channel's history returns that
     channel's messages after the given snowflake, as discord.py does: oldest
     first unless ``oldest_first`` is False, and at most ``limit`` of them. It
-    raises instead while ``history_errors`` holds an error for the next call.
+    raises instead while ``history_errors`` holds an error for the next call,
+    or every time while ``history_always_fails`` is set. Without Read Message
+    History in the channel it returns nothing, as Discord does.
     """
 
     def __init__(self, clock: FakeClock) -> None:
         self._clock = clock
         self.posts: list[MagicMock] = []
         self.history_errors: list[BaseException] = []
+        self.history_always_fails: BaseException | None = None
         self._authors: dict[int, MagicMock] = {}
         self.guild = MagicMock(spec=discord.Guild, id=GUILD_ID, unavailable=False)
         self.guild.me = MagicMock(spec=discord.Member)
@@ -185,6 +197,11 @@ class FakeDiscord:
     ) -> AsyncIterator[MagicMock]:
         if self.history_errors:
             raise self.history_errors.pop(0)
+        if self.history_always_fails is not None:
+            raise self.history_always_fails
+        permissions = self.channels[channel_id].permissions_for.return_value
+        if not permissions.read_message_history:
+            return  # Discord's answer: no messages, and no error
         found = [
             post
             for post in self.posts
@@ -205,18 +222,48 @@ def fake(clock: FakeClock) -> FakeDiscord:
     return FakeDiscord(clock)
 
 
+class ScriptedCheck:
+    """A feature's resend check that answers ``decision``, and records what it
+    is asked: each batch's keys, and the settings it is given.
+    """
+
+    def __init__(self) -> None:
+        self.decision: ResendDecision = RESEND
+        self.calls: list[tuple[list[str], FeatureSettings]] = []
+
+    async def __call__(
+        self, records: Sequence[DeliveryRecord], settings: FeatureSettings
+    ) -> ResendDecision:
+        self.calls.append(([record.key for record in records], settings))
+        return self.decision
+
+
+@pytest.fixture
+def check() -> ScriptedCheck:
+    return ScriptedCheck()
+
+
+@pytest.fixture
+def checks(check: ScriptedCheck) -> ResendChecks:
+    """The resend checks, with ``check`` for the workshops' reminders."""
+    made = ResendChecks()
+    made.register(FEATURE, 'remind', check)
+    return made
+
+
 @pytest.fixture
 async def publisher(
     fake: FakeDiscord,
     guild_settings: GuildSettingsRepo,
     ledger: DeliveryLedger,
     clock: FakeClock,
+    checks: ResendChecks,
 ) -> DiscordPublisher:
     """A publisher for a guild that posts workshops in the channel, with a role."""
     await guild_settings.update(
         GUILD_ID, FEATURE, enabled=True, channel_id=CHANNEL_ID, role_id=ROLE_ID
     )
-    return DiscordPublisher(fake.bot, guild_settings, ledger, clock)
+    return DiscordPublisher(fake.bot, guild_settings, ledger, clock, checks=checks)
 
 
 def delivery(
@@ -1105,6 +1152,7 @@ async def test_reconcile_gives_up_an_expired_post_as_lost(
     ledger: DeliveryLedger,
     clock: FakeClock,
     caplog: pytest.LogCaptureFixture,
+    check: ScriptedCheck,
     expires_in: timedelta,
 ) -> None:
     reminder = delivery(expires_at=clock.now() + expires_in)
@@ -1115,10 +1163,39 @@ async def test_reconcile_gives_up_an_expired_post_as_lost(
     assert await publisher.reconcile() == ReconcileReport(lost=1)
 
     assert fake.posts == []
+    assert check.calls == []
     row = await record(ledger)
     assert (row.status, row.reason) == (SKIPPED, 'lost')
     (warning,) = logged(caplog, logging.WARNING)
     assert 'never arrived' in warning and 'it expired' in warning
+
+
+async def test_reconcile_never_resends_a_post_that_expired_while_it_was_checked(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+) -> None:
+    # A long search, or a slow check, must not let a stale post out.
+    item = delivery(expires_at=clock.now() + STALE + timedelta(seconds=1))
+    await publish_pending(publisher, fake, item, created=False)
+    await clock.advance(STALE)
+
+    async def slow_check(
+        records: Sequence[DeliveryRecord], settings: FeatureSettings
+    ) -> ResendDecision:
+        await clock.advance(timedelta(seconds=1))
+        return RESEND
+
+    checks.unregister(FEATURE, 'remind')
+    checks.register(FEATURE, 'remind', slow_check)
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'lost')
 
 
 async def test_reconcile_gives_up_a_post_whose_message_was_not_stored(
@@ -1222,25 +1299,527 @@ async def test_reconcile_settles_a_post_in_the_channel_it_was_claimed_for(
     other.send.assert_not_awaited()
 
 
-async def test_reconcile_skips_a_post_it_cannot_verify(
+def revoke(fake: FakeDiscord, *names: str) -> None:
+    """Take the permissions ``names`` away from the bot in the channel."""
+    kept = dict(fake.channel.permissions_for.return_value)
+    kept.update(dict.fromkeys(names, False))
+    fake.channel.permissions_for.return_value = discord.Permissions(**kept)
+
+
+# A post that can't be checked is never sent again.
+
+PERMISSION_NAMES = {
+    'read_message_history': 'Read Message History',
+    'view_channel': 'View Channel',
+}
+
+
+@pytest.mark.parametrize('created', [True, False], ids=['created', 'not created'])
+@pytest.mark.parametrize('missing', list(PERMISSION_NAMES))
+async def test_reconcile_never_resends_a_post_it_cannot_search_for(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    check: ScriptedCheck,
+    missing: str,
+    created: bool,
+) -> None:
+    # Without Read Message History, Discord answers with an empty history,
+    # not an error: once, that read as a post that never arrived, and it went
+    # out again.
+    await publish_pending(publisher, fake, delivery(), created=created)
+    revoke(fake, missing)
+    await clock.advance(STALE)
+    caplog.clear()
+
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+
+    assert len(fake.posts) == (1 if created else 0)
+    assert (await record(ledger)).status is CLAIMED
+    fake.channel.history.assert_not_called()
+    assert check.calls == []
+    # Once a day, as a warning; at INFO in between.
+    (warning,) = logged(caplog, logging.WARNING)
+    assert PERMISSION_NAMES[missing] in warning
+    assert 'never sent again unchecked' in warning
+
+
+async def test_reconcile_gives_up_a_post_it_cannot_search_for_once_it_expires(
     publisher: DiscordPublisher,
     fake: FakeDiscord,
     ledger: DeliveryLedger,
     clock: FakeClock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    revoke(fake, 'read_message_history')
+    await clock.advance(STALE)
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+    await clock.advance(timedelta(hours=1))
+    caplog.clear()
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'expired')
+    # It may be missing: admins hear of it.
+    (warning,) = logged(caplog, logging.WARNING)
+    assert 'expired before KCPC could check' in warning
+
+
+@pytest.mark.parametrize('cause', ['cannot search', 'cannot send', 'no check'])
+async def test_reconcile_warns_once_per_channel_of_the_posts_it_holds(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    caplog: pytest.LogCaptureFixture,
+    cause: str,
+) -> None:
+    # Two batches, one channel: admins fix the channel once.
+    await publish_pending(publisher, fake, delivery(), created=False)
+    await publish_pending(publisher, fake, delivery(KEY + ':2'), created=False)
+    if cause == 'cannot search':
+        revoke(fake, 'read_message_history')
+    elif cause == 'cannot send':
+        revoke(fake, 'send_messages')
+    else:
+        checks.unregister(FEATURE, 'remind')
+    await clock.advance(STALE)
+    caplog.clear()
+
+    assert await publisher.reconcile() == ReconcileReport(pending=2)
+
+    assert fake.posts == []
+    assert len(logged(caplog, logging.WARNING)) == 1
+
+
+@pytest.mark.parametrize(
+    ('created', 'report'),
+    [(True, ReconcileReport(confirmed=1)), (False, ReconcileReport(resent=1))],
+    ids=['created', 'not created'],
+)
+async def test_reconcile_settles_a_post_once_it_can_search_again(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    clock: FakeClock,
+    created: bool,
+    report: ReconcileReport,
+) -> None:
+    await publish_pending(publisher, fake, delivery(), created=created)
+    revoke(fake, 'read_message_history')
+    await clock.advance(STALE)
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+    fake.channel.permissions_for.return_value = POST_PERMISSIONS
+
+    assert await publisher.reconcile() == report
+
+    assert len(fake.posts) == 1
+
+
+async def test_reconcile_waits_for_a_post_whose_history_discord_forbids(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Discord may refuse what discord.py's cache thinks the bot may read.
     await publish_pending(publisher, fake, delivery(), created=False)
     fake.history_errors.append(http_error(discord.Forbidden, 403, 'Missing Access'))
     await clock.advance(STALE)
     caplog.clear()
 
-    assert await publisher.reconcile() == ReconcileReport(skipped=1)
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+
+    assert fake.posts == []
+    assert (await record(ledger)).status is CLAIMED
+    (warning,) = logged(caplog, logging.WARNING)
+    assert 'View Channel and Read Message History' in warning
+
+
+@pytest.mark.parametrize(
+    ('changes', 'reason'),
+    [({'enabled': False}, 'disabled'), ({'channel_id': None}, 'no-channel')],
+)
+@pytest.mark.parametrize('cause', ['no permission', 'forbidden'])
+async def test_reconcile_gives_up_a_post_it_cannot_search_for_once_its_feature_is_off(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    guild_settings: GuildSettingsRepo,
+    clock: FakeClock,
+    check: ScriptedCheck,
+    changes: dict[str, Any],
+    reason: str,
+    cause: str,
+) -> None:
+    # Not worth waiting for: it would never be sent again anyway.
+    await publish_pending(publisher, fake, delivery(), created=False)
+    if cause == 'forbidden':
+        fake.history_always_fails = http_error(discord.Forbidden, 403, 'Missing Access')
+    else:
+        revoke(fake, 'read_message_history')
+    await guild_settings.update(GUILD_ID, FEATURE, **changes)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
 
     assert fake.posts == []
     row = await record(ledger)
-    assert (row.status, row.reason) == (SKIPPED, 'unverifiable')
+    assert (row.status, row.reason) == (SKIPPED, reason)
+    assert check.calls == []
+
+
+async def test_reconcile_gives_up_a_post_whose_history_discord_forbids_once_it_expires(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+) -> None:
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    fake.history_always_fails = http_error(discord.Forbidden, 403, 'Missing Access')
+    await clock.advance(STALE)
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+    await clock.advance(timedelta(hours=1))
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'expired')
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        http_error(discord.DiscordServerError, 503),
+        asyncio.TimeoutError(),
+        aiohttp.ClientConnectionError(),
+    ],
+)
+async def test_reconcile_gives_up_a_search_that_keeps_failing_once_it_expires(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    error: Exception,
+) -> None:
+    # Once, the claim was kept for ever.
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    fake.history_always_fails = error
+    await clock.advance(STALE)
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+    await clock.advance(timedelta(hours=1))
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'expired')
+
+
+async def test_reconcile_gives_up_a_post_whose_guild_was_unavailable_until_expiry(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+) -> None:
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    delete_channel(fake)
+    fake.guild.unavailable = True
+    await clock.advance(STALE)
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+    await clock.advance(timedelta(hours=1))
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    assert (await record(ledger)).reason == 'expired'
+
+
+# Before a resend: the feature on, and still wanting the post.
+
+
+@pytest.mark.parametrize(
+    ('changes', 'reason'),
+    [({'enabled': False}, 'disabled'), ({'channel_id': None}, 'no-channel')],
+)
+async def test_reconcile_gives_up_a_post_whose_feature_was_turned_off(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    guild_settings: GuildSettingsRepo,
+    clock: FakeClock,
+    check: ScriptedCheck,
+    changes: dict[str, Any],
+    reason: str,
+) -> None:
+    await publish_pending(publisher, fake, delivery(), created=False)
+    await guild_settings.update(GUILD_ID, FEATURE, **changes)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, reason)
+    assert check.calls == []
+
+
+async def test_reconcile_confirms_a_post_that_arrived_after_its_feature_was_turned_off(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    guild_settings: GuildSettingsRepo,
+    clock: FakeClock,
+) -> None:
+    await publish_pending(publisher, fake, delivery(), created=True)
+    await guild_settings.update(GUILD_ID, FEATURE, enabled=False)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(confirmed=1)
+
+    assert (await record(ledger)).status is SENT
+
+
+async def test_reconcile_confirms_an_expired_post_that_arrived(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+) -> None:
+    item = delivery(expires_at=clock.now() + timedelta(minutes=1))
+    await publish_pending(publisher, fake, item, created=True)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(confirmed=1)
+
+    assert (await record(ledger)).status is SENT
+
+
+async def test_reconcile_asks_the_features_check_with_its_current_settings(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    guild_settings: GuildSettingsRepo,
+    clock: FakeClock,
+    check: ScriptedCheck,
+) -> None:
+    await publish_pending(publisher, fake, delivery(), created=False)
+    fake.add_role(NEW_ROLE_ID)
+    await guild_settings.update(GUILD_ID, FEATURE, role_id=NEW_ROLE_ID)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(resent=1)
+
+    [(keys, settings)] = check.calls
+    assert keys == [KEY]
+    assert settings.role_id == NEW_ROLE_ID
+
+
+async def test_reconcile_asks_the_check_about_every_delivery_of_the_batch(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    clock: FakeClock,
+    check: ScriptedCheck,
+) -> None:
+    # Reminders of several workshops share a post: each may have changed.
+    fake.channel.send.side_effect = failing_send(
+        fake, asyncio.TimeoutError(), created=False
+    )
+    result = await publisher.publish([delivery(), delivery(KEY + ':2')], MESSAGE)
+    assert result.outcome is PublishOutcome.PENDING
+    fake.channel.send.side_effect = fake.post
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(resent=1)
+
+    [(keys, _)] = check.calls
+    assert sorted(keys) == [KEY, KEY + ':2']
+
+
+async def test_reconcile_gives_up_a_post_its_feature_no_longer_wants(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    check: ScriptedCheck,
+) -> None:
+    # Such as a reminder of a workshop that has since moved: its stored text
+    # gives the old time.
+    check.decision = give_up('changed')
+    await publish_pending(publisher, fake, delivery(), created=False)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'changed')
+
+
+async def test_reconcile_waits_while_the_feature_cannot_tell(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    check: ScriptedCheck,
+) -> None:
+    # Such as just after a restart, before the feature has synced.
+    check.decision = wait('unknown-revision')
+    await publish_pending(publisher, fake, delivery(), created=False)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+    assert fake.posts == []
+    assert (await record(ledger)).status is CLAIMED
+    check.decision = RESEND
+    assert await publisher.reconcile() == ReconcileReport(resent=1)
+    assert len(fake.posts) == 1
+
+
+async def test_reconcile_waits_for_a_feature_without_a_check(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Such as one whose extension isn't loaded: nothing can tell whether its
+    # stored post is still right.
+    checks.unregister(FEATURE, 'remind')
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    await clock.advance(STALE)
+    caplog.clear()
+
+    assert await publisher.reconcile() == ReconcileReport(pending=1)
+
+    assert fake.posts == []
     (warning,) = logged(caplog, logging.WARNING)
-    assert 'Read Message History' in warning
+    assert 'No resend check' in warning
+    await clock.advance(timedelta(hours=1))
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+    assert fake.posts == []
+
+
+async def test_reconcile_does_not_ask_the_check_about_a_post_that_arrived(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    clock: FakeClock,
+    check: ScriptedCheck,
+) -> None:
+    check.decision = give_up('changed')
+    await publish_pending(publisher, fake, delivery(), created=True)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(confirmed=1)
+
+    assert check.calls == []
+
+
+@pytest.mark.parametrize(
+    ('created', 'report'),
+    [(True, ReconcileReport(confirmed=1)), (False, ReconcileReport(pending=1))],
+    ids=['created', 'not created'],
+)
+async def test_reconcile_waits_while_it_cannot_send_a_resend(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    created: bool,
+    report: ReconcileReport,
+) -> None:
+    await publish_pending(publisher, fake, delivery(), created=created)
+    revoke(fake, 'send_messages')
+    await clock.advance(STALE)
+    caplog.clear()
+
+    assert await publisher.reconcile() == report
+
+    assert len(fake.posts) == (1 if created else 0)
+    warnings = logged(caplog, logging.WARNING)
+    assert len(warnings) == (0 if created else 1)
+    assert all('Send Messages' in warning for warning in warnings)
+
+
+# publish never sends an expired post.
+
+
+@pytest.mark.parametrize(
+    'expires_in',
+    [timedelta(minutes=-1), timedelta(0)],
+    ids=['earlier', 'now'],
+)
+async def test_an_expired_delivery_is_recorded_as_skipped_and_not_sent(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    expires_in: timedelta,
+) -> None:
+    # Such as a weekly problem whose slot the bot catches up on late.
+    item = delivery(expires_at=clock.now() + expires_in)
+
+    result = await publisher.publish([item], MESSAGE)
+
+    assert result == PublishResult(
+        PublishOutcome.SKIPPED, reason='expired', keys=(KEY,)
+    )
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'expired')
+    again = await publisher.publish([item], MESSAGE)
+    assert again.outcome is PublishOutcome.ALREADY_HANDLED
+    assert fake.posts == []
+
+
+async def test_a_group_with_one_expired_delivery_is_skipped_whole(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+) -> None:
+    items = [
+        delivery(KEY, expires_at=clock.now() + timedelta(hours=1)),
+        delivery(OTHER_KEY, expires_at=clock.now() - timedelta(minutes=1)),
+    ]
+
+    result = await publisher.publish(items, MESSAGE)
+
+    assert (result.outcome, result.keys) == (PublishOutcome.SKIPPED, (KEY, OTHER_KEY))
+    assert fake.posts == []
+    assert [(await record(ledger, key)).status for key in (KEY, OTHER_KEY)] == [
+        SKIPPED,
+        SKIPPED,
+    ]
+
+
+async def test_an_expired_delivery_of_an_unconfigured_feature_records_nothing(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    guild_settings: GuildSettingsRepo,
+    clock: FakeClock,
+) -> None:
+    await guild_settings.update(GUILD_ID, FEATURE, enabled=False)
+    item = delivery(expires_at=clock.now() - timedelta(minutes=1))
+
+    result = await publisher.publish([item], MESSAGE)
+
+    assert result.outcome is PublishOutcome.NOT_CONFIGURED
+    assert await ledger_is_empty(ledger)
 
 
 @pytest.mark.parametrize(
@@ -1377,7 +1956,9 @@ class Run:
         db = await open_database(path)
         settings = GuildSettingsRepo(db, clock, default_registry())
         ledger = DeliveryLedger(db, clock)
-        publisher = DiscordPublisher(fake.bot, settings, ledger, clock)
+        checks = ResendChecks()
+        checks.register(FEATURE, 'remind', always_resend)
+        publisher = DiscordPublisher(fake.bot, settings, ledger, clock, checks=checks)
         return cls(db, settings, ledger, publisher)
 
     async def crash_while_sending(

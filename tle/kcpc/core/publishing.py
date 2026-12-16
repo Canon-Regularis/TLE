@@ -3,15 +3,20 @@
 A feature describes a post as ``Delivery`` rows plus an ``OutgoingMessage`` and
 hands them to a ``Publisher``. ``tle.kcpc.bot.publisher.DiscordPublisher`` is the
 real one; tests use fakes. ``ledger`` explains how deliveries are recorded.
+
+A post whose send may not have arrived is resent only if its feature still
+wants it: each feature that posts registers a ``ResendCheck`` in the shared
+``ResendChecks``, under its name and its keys' prefix (see ``key_prefix``).
 """
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol
+from typing import Protocol, TypeAlias
 
-from tle.kcpc.core.ledger import Delivery
+from tle.kcpc.core.ledger import Delivery, DeliveryRecord
 from tle.kcpc.core.messages import OutgoingMessage
+from tle.kcpc.core.settings import FeatureSettings
 
 
 class PublishOutcome(str, Enum):
@@ -25,7 +30,8 @@ class PublishOutcome(str, Enum):
       alert, while Discord hasn't sent the guild's channels (reason
       'guild-unavailable', e.g. just after the bot reconnects): try again later.
     - SKIPPED: claimed, then Discord refused it (403, 404 or another 4xx);
-      recorded as skipped.
+      recorded as skipped. Also returned, with reason 'expired', for a post
+      whose ``expires_at`` has passed: recorded as skipped, never sent.
     - PENDING: claimed, but the outcome is unknown (a timeout, a 5xx, or an
       unexpected error once the send began); the reconciler resolves it, as it
       does for a publish cancelled mid-send.
@@ -64,3 +70,83 @@ class Publisher(Protocol):
         fake can check ``Database.in_transaction()`` to do the same.
         """
         ...
+
+
+class Verdict(str, Enum):
+    """What a feature says of a post that may not have arrived."""
+
+    RESEND = 'resend'  # still wanted as it was: send it again
+    GIVE_UP = 'give-up'  # no longer wanted, or out of date: never send it
+    WAIT = 'wait'  # the feature can't tell yet: ask again later
+
+
+@dataclass(frozen=True)
+class ResendDecision:
+    """A ``Verdict``, and why: the reason a post given up is recorded with."""
+
+    verdict: Verdict
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.verdict is Verdict.GIVE_UP and not self.reason:
+            raise ValueError('A post given up needs a reason')
+
+
+RESEND = ResendDecision(Verdict.RESEND)
+
+
+def give_up(reason: str) -> ResendDecision:
+    return ResendDecision(Verdict.GIVE_UP, reason)
+
+
+def wait(reason: str) -> ResendDecision:
+    return ResendDecision(Verdict.WAIT, reason)
+
+
+# Whether a batch whose post wasn't found in its channel may be sent again:
+# asked only while its feature is on and it hasn't expired, with the feature's
+# settings as they are now. The records are the batch's, one per delivery.
+ResendCheck: TypeAlias = Callable[
+    [Sequence[DeliveryRecord], FeatureSettings], Awaitable[ResendDecision]
+]
+
+
+async def always_resend(
+    records: Sequence[DeliveryRecord], settings: FeatureSettings
+) -> ResendDecision:
+    """For posts that nothing can change once claimed."""
+    return RESEND
+
+
+def key_prefix(key: str) -> str:
+    """The prefix of a delivery key: the part before its first colon, which
+    names what made it, such as 'remind' or 'results'.
+    """
+    return key.partition(':')[0]
+
+
+class ResendChecks:
+    """Each feature's ``ResendCheck``, by feature and key prefix: one feature
+    can make posts of several kinds, such as contest reminders and results.
+    """
+
+    def __init__(self) -> None:
+        self._checks: dict[tuple[str, str], ResendCheck] = {}
+
+    def register(self, feature: str, prefix: str, check: ResendCheck) -> None:
+        """``ValueError`` if the feature has a check for that prefix already."""
+        if (feature, prefix) in self._checks:
+            raise ValueError(
+                f'A resend check for {feature!r} posts {prefix!r} is already registered'
+            )
+        self._checks[feature, prefix] = check
+
+    def unregister(self, feature: str, prefix: str) -> None:
+        """Remove the check; one that isn't registered is ignored."""
+        self._checks.pop((feature, prefix), None)
+
+    def check_for(self, record: DeliveryRecord) -> ResendCheck | None:
+        """The check for the batch ``record`` is in; None if none is
+        registered, as when its feature's extension isn't loaded.
+        """
+        return self._checks.get((record.feature, key_prefix(record.key)))
