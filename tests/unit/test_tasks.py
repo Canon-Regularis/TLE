@@ -6,6 +6,7 @@ when it fails.
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -14,12 +15,13 @@ from discord.ext import commands
 # Imported before tle.util.tasks, which can't be imported first: its import of
 # codeforces_common loads the caches, which import tasks back.
 import tle.util.codeforces_common  # noqa: F401
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, tasks as tle_tasks
 from tle.util.events import ContestListRefresh, EventSystem
 from tle.util.tasks import (
     ExceptionHandler,
     Task,
     TaskAlreadyRunning,
+    TaskPhase,
     TaskSpec,
     Waiter,
     WaiterRequired,
@@ -593,3 +595,490 @@ class TestTasksThatWaitForEvents:
             assert len(es.subscriptions_by_event[ContestListRefresh]) == 1
         finally:
             await t.stop()
+
+
+# --- Supervision: retried waits, waiting stops, and the status of each task ---
+
+
+NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def now(monkeypatch):
+    monkeypatch.setattr(tle_tasks, '_now', lambda: NOW)
+    return NOW
+
+
+@pytest.fixture
+def pauses(monkeypatch):
+    """The pauses after failed waits, in seconds; each ends at once."""
+    paused = []
+
+    async def pause(seconds):
+        paused.append(seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(tle_tasks, '_pause', pause)
+    return paused
+
+
+async def until(condition):
+    for _ in range(1000):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError('never happened')
+
+
+async def noop(arg):
+    pass
+
+
+class Boom(BaseException):
+    """An error no handler catches: it ends a task."""
+
+
+def waiter_failing(outcomes):
+    """A waiter that runs first, and whose waits go as ``outcomes`` says, in
+    turn: an exception to raise, or None to end. Once they are used up it
+    waits for good.
+    """
+    outcomes = list(outcomes)
+
+    async def wait():
+        if not outcomes:
+            await asyncio.Event().wait()
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+
+    return Waiter(wait, run_first=True)
+
+
+class TestRetriedWaits:
+    async def test_a_failed_wait_is_tried_again_after_a_pause_that_doubles(
+        self, pauses
+    ):
+        # Once, a wait that failed ended the task, with nothing logged.
+        runs = []
+
+        async def func(arg):
+            runs.append(arg)
+
+        t = Task('Waits', func, waiter_failing([OSError('down')] * 7))
+        t.start()
+        try:
+            await until(lambda: len(pauses) == 7)
+        finally:
+            await t.stop()
+
+        # From a minute, doubling, at most half an hour.
+        assert pauses == [60, 120, 240, 480, 960, 1800, 1800]
+        assert runs == []
+
+    async def test_a_wait_that_succeeds_starts_the_pauses_again(self, pauses):
+        runs = []
+
+        async def func(arg):
+            runs.append(arg)
+
+        failure = OSError('down')
+        outcomes = [failure, failure, None, failure, failure]
+        t = Task('Waits', func, waiter_failing(outcomes))
+        t.start()
+        try:
+            await until(lambda: len(pauses) == 4)
+        finally:
+            await t.stop()
+
+        assert pauses == [60, 120, 60, 120]
+        assert len(runs) == 1
+
+    async def test_the_first_failure_is_a_warning_and_the_rest_information(
+        self, pauses, caplog
+    ):
+        async def func(arg):
+            pass
+
+        t = Task('Waits', func, waiter_failing([OSError('a'), OSError('b'), None]))
+        with caplog.at_level(logging.INFO, logger='Task'):
+            t.start()
+            try:
+                await until(lambda: 'waits again, after' in caplog.text)
+            finally:
+                await t.stop()
+
+        failures = [
+            (record.levelno, record.getMessage(), record.exc_info is not None)
+            for record in caplog.records
+            if 'could not wait' in record.getMessage()
+            or 'waits again' in record.getMessage()
+        ]
+        assert failures == [
+            (
+                logging.WARNING,
+                'Task `Waits` could not wait for its next run; it waits again in 1 '
+                'minute.',
+                True,
+            ),
+            (
+                logging.INFO,
+                'Task `Waits` could not wait for its next run; it waits again in 2 '
+                'minutes.',
+                True,
+            ),
+            (logging.INFO, 'Task `Waits` waits again, after 2 failed waits.', False),
+        ]
+
+    async def test_while_it_pauses_its_status_says_when_it_waits_again(
+        self, monkeypatch, now
+    ):
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def pause(seconds):
+            paused.set()
+            await resume.wait()
+
+        monkeypatch.setattr(tle_tasks, '_pause', pause)
+
+        async def func(arg):
+            pass
+
+        t = Task('Waits', func, waiter_failing([OSError('down')]))
+        t.start()
+        try:
+            await asyncio.wait_for(paused.wait(), 5)
+            status = t.status()
+        finally:
+            await t.stop()
+
+        assert status.phase is TaskPhase.RETRYING
+        assert status.next_run == now + timedelta(seconds=60)
+        assert (status.failures, status.last_error) == (1, 'OSError: down')
+
+
+class TestExceptionHandlers:
+    async def test_a_handler_that_fails_is_logged_and_the_task_goes_on(self, caplog):
+        runs = asyncio.Queue()
+        turns = asyncio.Queue()
+
+        async def func(arg):
+            await runs.put(arg)
+            raise ValueError('run failed')
+
+        async def handle(ex):
+            raise RuntimeError('handler failed')
+
+        async def wait():
+            return await turns.get()
+
+        t = Task(
+            'Handled', func, Waiter(wait, run_first=True), ExceptionHandler(handle)
+        )
+        t.start()
+        try:
+            await turns.put(1)
+            assert await asyncio.wait_for(runs.get(), 5) == 1
+            await turns.put(2)
+            # Once, the handler's error ended the task.
+            assert await asyncio.wait_for(runs.get(), 5) == 2
+        finally:
+            await t.stop()
+
+        handler_failures = [
+            record
+            for record in caplog.records
+            if record.getMessage()
+            == 'The exception handler of task `Handled` failed, ignoring.'
+        ]
+        assert len(handler_failures) == 2
+        assert all(record.levelno == logging.WARNING for record in handler_failures)
+        assert all(record.exc_info is not None for record in handler_failures)
+
+
+class TestStopping:
+    @staticmethod
+    def slow_to_end(name, started):
+        """A task whose run takes a few turns of the event loop to end once
+        cancelled, as one closing a connection does.
+        """
+
+        async def func(arg):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                for _ in range(5):
+                    await asyncio.sleep(0)
+
+        return Task(name, func, Waiter.fixed_delay(3600, run_first=False))
+
+    async def test_stop_returns_once_the_task_has_ended(self):
+        started = asyncio.Event()
+        t = self.slow_to_end('Slow', started)
+        t.start()
+        await asyncio.wait_for(started.wait(), 5)
+
+        await t.stop()
+
+        assert not t.running
+        assert t.asyncio_task.done()
+
+    async def test_a_task_stopped_by_another_starts_again_at_once(self):
+        # As the ranklist cache stops and starts its monitor from its update
+        # task: once, the monitor was still ending, and start() refused.
+        started = asyncio.Event()
+        t = self.slow_to_end('Monitor', started)
+        t.start()
+        await asyncio.wait_for(started.wait(), 5)
+
+        async def restart():
+            await t.stop()
+            t.start()
+
+        await asyncio.wait_for(asyncio.create_task(restart()), 5)
+
+        assert t.running
+        await t.stop()
+
+    async def test_a_task_that_stops_itself_ends_quietly(self, caplog):
+        # As the monitors do once nothing is left to monitor.
+        ran = asyncio.Event()
+        t = None
+
+        async def func(arg):
+            ran.set()
+            await t.stop()
+
+        t = Task('Monitor', func, Waiter.fixed_delay(3600))
+        with caplog.at_level(logging.INFO, logger='Task'):
+            t.start()
+            await asyncio.wait_for(ran.wait(), 5)
+            await until(lambda: not t.running)
+            # Its done callback runs a turn after it ends.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        assert t.status().phase is TaskPhase.STOPPED
+        assert 'unexpectedly' not in caplog.text
+        assert 'without being stopped' not in caplog.text
+
+
+class TestUnexpectedEnds:
+    async def test_a_task_that_ends_by_an_error_is_logged_and_its_status_says_so(
+        self, caplog
+    ):
+        t = Task('Doomed', noop, waiter_failing([Boom('gone')]))
+        t.start()
+        # Its done callback runs a turn after it ends.
+        await until(lambda: t.status().phase is TaskPhase.ENDED)
+
+        [record] = [r for r in caplog.records if 'unexpectedly' in r.getMessage()]
+        assert (record.levelno, record.getMessage()) == (
+            logging.ERROR,
+            'Task `Doomed` ended unexpectedly.',
+        )
+        assert record.exc_info[0] is Boom
+        status = t.status()
+        assert status.phase is TaskPhase.ENDED
+        assert (status.failures, status.last_error) == (1, 'Boom: gone')
+
+    async def test_a_task_cancelled_without_stop_is_information(self, caplog):
+        # As the event loop closes, say.
+        t = Task('Cancelled', noop, Waiter.fixed_delay(3600))
+        with caplog.at_level(logging.INFO, logger='Task'):
+            t.start()
+            await asyncio.sleep(0)
+            t.asyncio_task.cancel()
+            await until(lambda: t.status().phase is TaskPhase.ENDED)
+
+        assert (
+            logging.INFO,
+            'Task `Cancelled` was cancelled without being stopped.',
+        ) in logged(caplog)
+        assert t.status().phase is TaskPhase.ENDED
+
+    async def test_one_that_ended_starts_again_with_one_subscription(self):
+        es = EventSystem()
+        with patch('tle.util.tasks.cf_common') as mock_cf_common:
+            mock_cf_common.event_sys = es
+            t = Task('Ending', noop, Waiter.for_event(ContestListRefresh))
+            t.start()
+            await asyncio.sleep(0)
+            # Ended without stop(): its subscription stayed open.
+            t.asyncio_task.cancel()
+            await until(lambda: not t.running)
+            t.start()
+        try:
+            assert len(es.subscriptions_by_event[ContestListRefresh]) == 1
+        finally:
+            await t.stop()
+        assert es.subscriptions_by_event[ContestListRefresh] == []
+
+
+class TestStatus:
+    async def test_the_statuses_are_of_the_tasks_started_here_by_name(self):
+        tasks = [Task(name, noop, Waiter.fixed_delay(3600)) for name in 'BAC']
+        tasks[0].start()
+        tasks[1].start()
+        await tasks[1].stop()
+        # Started on another event loop, as in another test.
+        other_loop = asyncio.new_event_loop()
+        try:
+            tasks[2]._loop = other_loop
+            tle_tasks._started.add(tasks[2])
+
+            listed = [(s.name, s.phase) for s in tle_tasks.statuses()]
+        finally:
+            other_loop.close()
+            await tasks[0].stop()
+
+        assert listed == [('A', TaskPhase.STOPPED), ('B', TaskPhase.WAITING)]
+
+    async def test_the_statuses_are_in_order_of_name(self, monkeypatch):
+        tasks = [Task(name, noop, Waiter.fixed_delay(3600)) for name in 'CAB']
+        monkeypatch.setattr(tle_tasks, '_here', lambda: tasks)
+
+        assert [s.name for s in tle_tasks.statuses()] == ['A', 'B', 'C']
+
+    async def test_a_task_never_started_is_not_listed(self):
+        idle = Task('Idle', noop, Waiter.fixed_delay(3600))
+        started = Task('Started', noop, Waiter.fixed_delay(3600))
+        started.start()
+        try:
+            listed = [status.name for status in tle_tasks.statuses()]
+        finally:
+            await started.stop()
+
+        assert listed == ['Started']
+        assert idle.status().phase is TaskPhase.STOPPED  # kept until here
+
+    async def test_a_fixed_delay_tells_the_next_run(self, now):
+        t = Task('Timed', noop, Waiter.fixed_delay(90))
+        t.start()
+        try:
+            # After its first run.
+            await until(lambda: t.status().next_run is not None)
+            status = t.status()
+        finally:
+            await t.stop()
+
+        assert status.next_run == now + timedelta(seconds=90)
+        assert status.waits_for is None
+
+    async def test_an_event_waiter_tells_the_event(self):
+        es = EventSystem()
+        with patch('tle.util.tasks.cf_common') as mock_cf_common:
+            mock_cf_common.event_sys = es
+            t = Task('Evented', noop, Waiter.for_event(ContestListRefresh))
+            t.start()
+        try:
+            await until(lambda: t.status().phase is TaskPhase.WAITING)
+            status = t.status()
+        finally:
+            await t.stop()
+
+        assert (status.next_run, status.waits_for) == (None, 'ContestListRefresh')
+
+    async def test_a_waiter_s_delay_can_come_from_its_instance(self, now):
+        class Cache:
+            next_delay = 300
+
+            @task_spec(name='CacheUpdate')
+            async def update(self, _):
+                pass
+
+            @update.waiter(delay=lambda cache: cache.next_delay)
+            async def wait(self):
+                await asyncio.Event().wait()
+
+        cache = Cache()
+        cache.update.start()
+        try:
+            await until(lambda: cache.update.status().next_run is not None)
+            first = cache.update.status().next_run
+        finally:
+            await cache.update.stop()
+
+        assert first == now + timedelta(seconds=300)
+
+    async def test_a_run_s_outcome_is_kept_until_one_succeeds(self, now):
+        outcomes = [ValueError('boom'), None]
+
+        async def func(arg):
+            outcome = outcomes.pop(0)
+            if outcome is not None:
+                raise outcome
+
+        t = Task('Kept', func, Waiter.fixed_delay(3600))
+        await t.manual_trigger()
+        failed = t.status()
+        await t.manual_trigger()
+        succeeded = t.status()
+
+        assert (failed.failures, failed.last_error, failed.last_run) == (
+            1,
+            'ValueError: boom',
+            now,
+        )
+        assert (succeeded.failures, succeeded.last_error) == (0, None)
+
+    async def test_a_run_going_on_is_running(self, now):
+        release = asyncio.Event()
+
+        async def func(arg):
+            await release.wait()
+
+        t = Task('Busy', func, Waiter.fixed_delay(3600))
+        run = asyncio.create_task(t.manual_trigger())
+        await asyncio.sleep(0)
+        status = t.status()
+        release.set()
+        await run
+
+        assert (status.phase, status.running_since) == (TaskPhase.RUNNING, now)
+
+    def test_a_long_error_is_cut_to_500_characters(self):
+        text = tle_tasks.describe_error(ValueError('x' * 1000))
+
+        assert len(text) == 500
+        assert text.startswith('ValueError: xxx')
+        assert text.endswith('\N{HORIZONTAL ELLIPSIS}')
+        assert tle_tasks.describe_error(KeyError()) == 'KeyError'
+
+    async def test_stop_all_stops_every_task_running_here(self):
+        # Each in its run, which takes a few turns to end once cancelled.
+        started = [asyncio.Event(), asyncio.Event()]
+        tasks = [
+            TestStopping.slow_to_end(name, event)
+            for name, event in zip('AB', started, strict=True)
+        ]
+        for t in tasks:
+            t.start()
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started)), 5)
+
+        await tle_tasks.stop_all()
+
+        assert [t.asyncio_task.done() for t in tasks] == [True, True]
+
+    async def test_stop_all_stops_a_task_started_as_it_stops(self):
+        # As an update task can start its monitor just as the bot closes.
+        later = Task('Monitor', noop, Waiter.fixed_delay(3600))
+        started = asyncio.Event()
+
+        async def func(arg):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                later.start()
+
+        first = Task('Update', func, Waiter.fixed_delay(3600))
+        first.start()
+        await asyncio.wait_for(started.wait(), 5)
+
+        await asyncio.wait_for(tle_tasks.stop_all(), 5)
+
+        assert not first.running
+        assert not later.running

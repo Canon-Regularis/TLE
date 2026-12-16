@@ -94,7 +94,7 @@ class ContestCache:
             self.next_delay = await self._reload_contests()
         self.reload_exception = None
 
-    @_update_task.waiter()
+    @_update_task.waiter(delay=lambda cache: cache.next_delay)
     async def _update_task_waiter(self) -> None:
         await asyncio.sleep(self.next_delay)
 
