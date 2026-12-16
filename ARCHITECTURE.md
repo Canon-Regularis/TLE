@@ -307,6 +307,7 @@ which each of the three link paths reports.
 | A task's wait that fails is tried again, and `stop()` waits for the task to end (#31) | A failed wait ended a task with no trace, and a monitor stopped and started again found itself still running | `;meta tasks` shows each task's failures and last error |
 | A post is resent only after a search that could find it, and only if its feature's check still wants it (#32) | An empty history was read as a post not sent, and a bot without Read Message History sees only empty histories, so posts went out twice; old text was resent for features turned off or events that had moved | A post that can't be checked waits until it expires, then counts as lost. `;algo reroll` waits until this month's post is checked. A grouped reminder with one changed occurrence is given up whole |
 | A listing that can't be read, but whose ID can, counts as listed and unchanged (#33) | Adapters dropped a contest or workshop with a garbled time, so three reads later it was announced as cancelled while its site still listed it; and a few malformed answers (a time out of range, a charset such as `base64`, deeply nested JSON) raised errors other than `ExternalServiceError`, which a sync doesn't record as a failed read | It is never moved, reinstated or added from such a listing: a cancelled one stays cancelled, and a new one waits until it can be read. The first unreadable listing of each ID warns in the log channel, once per process |
+| KCPC's HTTP client limits what it accepts: a body per host, redirects to hosts with a policy over HTTPS at public addresses, names that resolve to public addresses, and a pause of the whole host after a 429 (#34) | aiohttp followed redirects anywhere, plain HTTP and the bot's own network included, with the first host's headers; it read a body of any size, and 65 KB of gzip could grow to 64 MiB; a 429 slowed only the call that got it | A new site needs a policy before a redirect may lead to it, and a body limit if it sends more than 2 MiB. During a pause of over a minute, requests to that site fail at once, unsent |
 | A problem is one per contest and index, but solved by its name (#30) | Problems of one name in different contests are different, and the list kept only one of each name | A member who solved one problem of a name isn't offered another of it: never a solved problem, at the cost of a few unsolved ones |
 | Marking who left skips a server that is unavailable or not chunked, and refuses to mark at least 10 handles, and more than half, inactive at once (#27) | A member list that only partly loaded makes members who are there look gone | `mark_active_members` reactivates and deactivates in one transaction; only `/_updatestatus force:true` passes the limit |
 
@@ -360,8 +361,10 @@ Update `test_access_table.py`, `test_command_catalog.py` and, for a slash form,
    of a TLE command.
 
 **Contest site.** On clist.by, add a `ClistSource` to `clist_sources`. Otherwise write
-an adapter in `platforms`, and a source in `features/contests/sources.py`. Then add it
-to `PLATFORMS`, `_PLATFORM_NAMES` and `_SYNC_INTERVALS`. Problems or results from a new
+an adapter in `platforms`, and a source in `features/contests/sources.py`, and give its
+host a policy in `DEFAULT_POLICIES` (`core/http.py`), with a `max_body_bytes` if its
+answers can pass 2 MiB. Then add it to `PLATFORMS`, `_PLATFORM_NAMES` and
+`_SYNC_INTERVALS`. Problems or results from a new
 site also need a migration, as the tables allow only `codeforces` and `atcoder`.
 
 **Migration of a database.** For `kcpc.db`, add a module to `core/migrations` and list
@@ -388,6 +391,14 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
 - **An adapter must report every ID it lists but can't read** (its `unreadable`), and
   catch whatever reading one entry raises. An entry it drops silently counts as
   missing, and three missing reads announce it as cancelled.
+- **A host's policy also says where redirects may lead and how much it may send.**
+  KCPC's HTTP client follows a redirect only to a host in `DEFAULT_POLICIES`, and
+  gives every other host 2 MiB. `local` lets a policy's host use plain HTTP and
+  private addresses: it is for test servers only.
+- **DNS that answers with private addresses blocks every KCPC fetch.** A name that
+  resolves to one, as some VPNs, split-horizon DNS and filters that answer `0.0.0.0`
+  make them, fails with "is at an address the bot doesn't connect to", which the log
+  channel shows with the addresses.
 - **Event waits are one-shot.** An event sent while its task is running is missed.
 - **`tasks`, `codeforces_common` and `cache` import each other.** Import `tasks`
   lazily in `discord_common`.

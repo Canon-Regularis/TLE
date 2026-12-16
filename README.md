@@ -1013,16 +1013,24 @@ log file, `logs/tle.log` in the container.
 - **KCPC.** KCPC reads Codeforces through TLE, as above. It reads the other
   sites (AtCoder, AtCoder Problems at kenkoooo.com, clist.by, icpc.global
   and Luma) through its own HTTP client, which tries each request 3 times.
-  When a request to one of them fails, the client posts a line at once, then
-  at most one an hour for that site while the failures go on, so even a
-  short outage of those sites posts a line. The jobs that read a list, of
-  problems, contests or workshops, also warn once, at their 3rd failure in a
-  row: a problem list about an hour in, Codeforces' too, the workshop
-  calendar about 20 minutes in, and each contest list on its own, so the
-  four from clist.by warn apart. The refresh of members' ratings, every 6
-  hours, warns at its first run that can't reach a site other than
-  Codeforces, even in a short outage, then at most once a day; it leaves
-  Codeforces' failures to TLE.
+  When a request to one of these sites fails, the client posts a line at
+  once, then at most one an hour for that site while the failures go on,
+  so even a short outage of those sites posts a line. A site that answers
+  "too many requests" (HTTP 429) is left alone for as long as it asks, at
+  most 15 minutes, with a warning if it asked for longer. A request that
+  would wait more than a minute for that fails at once, telling the member
+  when to try again. A request also fails at once, without another try, if
+  its answer is too large to be a real one (over 2 MiB; 8 MiB from Luma
+  and 32 MiB from AtCoder Problems), or if the site redirects it anywhere
+  but to one of these sites or codeforces.com, over HTTPS, at a public
+  address. The bot doesn't connect to a site whose name leads to a private
+  address. The jobs that read a list, of problems, contests or workshops,
+  also warn once, at their 3rd failure in a row: a problem list about an
+  hour in, Codeforces' too, the workshop calendar about 20 minutes in, and
+  each contest list on its own, so the four from clist.by warn apart. The
+  refresh of members' ratings, every 6 hours, warns at its first run that
+  can't reach a site other than Codeforces, even in a short outage, then
+  at most once a day; it leaves Codeforces' failures to TLE.
 - **A channel the bot can't post in**, deleted or closed to it, is tried
   again every 10 minutes. The next post says how many records it couldn't
   post; the log file has them. A warning or error whose own post failed,
