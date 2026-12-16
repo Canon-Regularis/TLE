@@ -42,7 +42,7 @@ from tle.kcpc.features.workshops.reminders import (
 from tle.kcpc.features.workshops.repo import EventRepo, EventStatus
 from tle.kcpc.features.workshops.settings import SPEC, WORKSHOPS, WorkshopSettings
 from tle.kcpc.features.workshops.sync import EventSync
-from tle.kcpc.platforms.luma import CalendarNotFound, LumaEvent
+from tle.kcpc.platforms.luma import CalendarNotFound, LumaEvent, LumaFeed
 
 CALENDAR = 'cal-ClubWorkshops01'
 OTHER_CALENDAR = 'cal-OtherClub000002'
@@ -110,10 +110,10 @@ class FakeFeed:
     def serve(self, calendar_id: str, events: Sequence[LumaEvent]) -> None:
         self._events[calendar_id] = list(events)
 
-    async def fetch(self, calendar_id: str) -> list[LumaEvent]:
+    async def fetch(self, calendar_id: str) -> LumaFeed:
         if calendar_id not in self._events:
             raise CalendarNotFound(calendar_id)
-        return list(self._events[calendar_id])
+        return LumaFeed(tuple(self._events[calendar_id]))
 
 
 @pytest.fixture

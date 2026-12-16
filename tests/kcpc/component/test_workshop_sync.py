@@ -24,7 +24,12 @@ from tle.kcpc.features.workshops.repo import (
     StoredEvent,
 )
 from tle.kcpc.features.workshops.sync import EventSync, SyncReport
-from tle.kcpc.platforms.luma import CalendarNotFound, LumaEvent, parse_calendar
+from tle.kcpc.platforms.luma import (
+    CalendarNotFound,
+    LumaEvent,
+    LumaFeed,
+    parse_calendar,
+)
 
 CALENDAR = 'cal-ExampleClub001'
 OTHER_CALENDAR = 'cal-OtherClub0002'
@@ -68,24 +73,27 @@ class FakeFeed:
 
     def __init__(self) -> None:
         self.fetches: list[str] = []
-        self._events: dict[str, list[LumaEvent]] = {}
+        self._feeds: dict[str, LumaFeed] = {}
         self._errors: dict[str, Exception] = {}
 
-    def serve(self, calendar_id: str, events: Sequence[LumaEvent]) -> None:
-        self._events[calendar_id] = list(events)
+    def serve(self, calendar_id: str, events: Sequence[LumaEvent] | LumaFeed) -> None:
+        """Serve ``events``, or a whole feed with the events it couldn't read."""
+        if not isinstance(events, LumaFeed):
+            events = LumaFeed(tuple(events))
+        self._feeds[calendar_id] = events
         self._errors.pop(calendar_id, None)
 
     def fail(self, calendar_id: str, error: Exception) -> None:
         self._errors[calendar_id] = error
 
-    async def fetch(self, calendar_id: str) -> list[LumaEvent]:
+    async def fetch(self, calendar_id: str) -> LumaFeed:
         self.fetches.append(calendar_id)
         error = self._errors.get(calendar_id)
         if error is not None:
             raise error
-        if calendar_id not in self._events:
+        if calendar_id not in self._feeds:
             raise CalendarNotFound(calendar_id)
-        return list(self._events[calendar_id])
+        return self._feeds[calendar_id]
 
 
 class SlowFeed(FakeFeed):
@@ -99,7 +107,7 @@ class SlowFeed(FakeFeed):
         super().__init__()
         self.release = asyncio.Event()
 
-    async def fetch(self, calendar_id: str) -> list[LumaEvent]:
+    async def fetch(self, calendar_id: str) -> LumaFeed:
         events = await super().fetch(calendar_id)
         if len(self.fetches) == 1:
             await self.release.wait()
@@ -130,7 +138,9 @@ class Syncer:
         self.clock = clock
 
     async def now(
-        self, events: Sequence[LumaEvent] | None = None, calendar_id: str = CALENDAR
+        self,
+        events: Sequence[LumaEvent] | LumaFeed | None = None,
+        calendar_id: str = CALENDAR,
     ) -> SyncReport:
         """Sync at the current time, serving ``events`` first if given."""
         if events is not None:
@@ -139,7 +149,7 @@ class Syncer:
 
     async def later(
         self,
-        events: Sequence[LumaEvent] | None = None,
+        events: Sequence[LumaEvent] | LumaFeed | None = None,
         calendar_id: str = CALENDAR,
         *,
         after: timedelta = SYNC_INTERVAL,
@@ -530,6 +540,163 @@ class TestReinstating:
         row = await stored(repo, 'evt-a')
         assert (row.revision, row.start_time, row.name) == (2, at(days=10), 'Back on')
         assert row.fingerprint == back.fingerprint()
+
+
+WHY = 'event evt-b has no usable DTSTART'
+
+
+def listing(*events: LumaEvent, unreadable: Sequence[str] = ()) -> LumaFeed:
+    """A feed of ``events`` that also lists ``unreadable``, which can't be read."""
+    return LumaFeed(events, dict.fromkeys(unreadable, WHY))
+
+
+class TestUnreadableEvents:
+    """An event the feed lists but can't read counts as listed and unchanged."""
+
+    async def test_a_known_event_is_never_cancelled(
+        self, syncer: Syncer, repo: EventRepo
+    ) -> None:
+        kept, garbled = luma_event('evt-a', at(days=3)), luma_event('evt-b', at(days=4))
+        await syncer.now([kept, garbled])
+        before = await stored(repo, 'evt-b')
+
+        # Far longer than even a shrunken feed's patience.
+        reports = [
+            await syncer.later(listing(kept, unreadable=['evt-b'])) for _ in range(12)
+        ]
+
+        assert [(r.ok, r.cancelled, r.changed) for r in reports] == [
+            (True, 0, False)
+        ] * 12
+        assert await stored(repo, 'evt-b') == replace(
+            before, last_synced=at(minutes=120)
+        )
+
+    async def test_its_misses_start_again(
+        self, syncer: Syncer, repo: EventRepo
+    ) -> None:
+        kept, garbled = luma_event('evt-a', at(days=3)), luma_event('evt-b', at(days=4))
+        await syncer.now([kept, garbled])
+        await syncer.later([kept])
+        await syncer.later([kept])
+        assert (await stored(repo, 'evt-b')).miss_count == 2
+
+        await syncer.later(listing(kept, unreadable=['evt-b']))
+        assert (await stored(repo, 'evt-b')).miss_count == 0
+
+        await syncer.later([kept])
+        await syncer.later([kept])
+        row = await stored(repo, 'evt-b')
+        assert (row.miss_count, row.status) == (2, EventStatus.SCHEDULED)
+
+    async def test_a_cancelled_event_stays_cancelled(
+        self, syncer: Syncer, repo: EventRepo
+    ) -> None:
+        await cancel_by_three_misses(syncer, luma_event('evt-b', at(days=3)))
+        cancelled = await stored(repo, 'evt-b')
+        assert cancelled.cancelled
+
+        report = await syncer.later(listing(unreadable=['evt-b']))
+
+        assert (report.reinstated, report.changed) == (0, False)
+        assert await stored(repo, 'evt-b') == cancelled
+
+    async def test_a_new_event_is_not_added(
+        self, syncer: Syncer, repo: EventRepo
+    ) -> None:
+        kept = luma_event('evt-a', at(days=3))
+        await syncer.now([kept])
+
+        report = await syncer.later(listing(kept, unreadable=['evt-b']))
+
+        assert (report.added, report.changed) == (0, False)
+        assert [event.luma_id for event in await repo.events(CALENDAR)] == ['evt-a']
+
+    async def test_an_event_that_can_be_read_wins(
+        self, syncer: Syncer, repo: EventRepo, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        await syncer.now([luma_event('evt-b', at(days=3))])
+        moved = luma_event('evt-b', at(days=3, hours=1))
+        caplog.set_level(logging.WARNING, logger=SYNC_LOGGER)
+
+        report = await syncer.later(listing(moved, unreadable=['evt-b']))
+
+        assert (report.moved, report.future_count) == (1, 1)
+        assert [r for r in caplog.records if r.name == SYNC_LOGGER] == []
+        assert (await stored(repo, 'evt-b')).start_time == moved.start
+
+    async def test_they_count_toward_the_health_check(
+        self, syncer: Syncer, repo: EventRepo
+    ) -> None:
+        events = upcoming(6)
+        await syncer.now(events)
+        garbled = [event.luma_id for event in events[1:]]
+
+        report = await syncer.later(listing(events[0], unreadable=garbled))
+
+        assert (report.ok, report.future_count) == (True, 6)
+        assert (await state_of(repo)).last_future_count == 6
+
+    async def test_only_those_still_upcoming_count_toward_the_health_check(
+        self, syncer: Syncer, repo: EventRepo
+    ) -> None:
+        events = [*upcoming(6), luma_event('evt-soon', at(minutes=5))]
+        await syncer.now(events)
+        for _ in range(3):  # cancels the last of upcoming(6)
+            await syncer.later([*events[:5], events[6]])
+        last = events[5].luma_id
+        assert (await stored(repo, last)).cancelled
+        # evt-soon has started, the last is cancelled, and evt-new is new.
+        garbled = ['evt-soon', events[4].luma_id, last, 'evt-new']
+
+        report = await syncer.later(listing(*events[:4], unreadable=garbled))
+
+        assert report.future_count == 5
+
+    async def test_the_first_listing_of_each_warns(
+        self, syncer: Syncer, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        await syncer.now([luma_event('evt-b', at(days=3))])
+        caplog.set_level(logging.DEBUG, logger=SYNC_LOGGER)
+
+        await syncer.later(listing(unreadable=['evt-b']))
+        await syncer.later(listing(unreadable=['evt-b', 'evt-c']))
+        await syncer.later(listing(unreadable=['evt-b', 'evt-c']))
+
+        logged = [
+            (record.levelno, record.getMessage())
+            for record in caplog.records
+            if record.name == SYNC_LOGGER and 'could not be read' in record.getMessage()
+        ]
+        assert [level for level, _ in logged] == [
+            logging.WARNING,
+            logging.DEBUG,
+            logging.WARNING,
+            logging.DEBUG,
+            logging.DEBUG,
+        ]
+        assert logged[0][1] == (
+            f'Luma calendar {CALENDAR} lists event evt-b, but it could not be read '
+            f'({WHY}): it is kept as it was'
+        )
+        assert logged[2][1] == (
+            f'Luma calendar {CALENDAR} lists event evt-c, but it could not be read '
+            f"({WHY}): it isn't added until it can be read"
+        )
+
+    async def test_each_calendar_warns_of_its_own(
+        self, syncer: Syncer, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=SYNC_LOGGER)
+
+        await syncer.now(listing(unreadable=['evt-b']))
+        await syncer.now(listing(unreadable=['evt-b']), OTHER_CALENDAR)
+
+        assert [
+            record.levelno
+            for record in caplog.records
+            if 'could not be read' in record.getMessage()
+        ] == [logging.WARNING] * 2
 
 
 class TestHealthCheck:

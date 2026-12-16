@@ -27,6 +27,7 @@ from tle.kcpc.platforms.luma import (
     CalendarNotFound,
     LumaCalendarClient,
     LumaEvent,
+    LumaFeed,
     calendar_id_from,
     parse_calendar,
 )
@@ -65,14 +66,24 @@ UID = 'UID:evt-Example0001@events.lu.ma'
 START = 'DTSTART:20261008T170000Z'
 
 
+def read_calendar(ics: bytes | str, *, tz: ZoneInfo) -> list[LumaEvent]:
+    """The events that ``parse_calendar`` reads in ``ics``."""
+    return list(parse_calendar(ics, tz=tz).events)
+
+
+async def fetched(client: LumaCalendarClient) -> list[LumaEvent]:
+    """The events that ``client.fetch`` reads of the calendar."""
+    return list((await client.fetch(CALENDAR_ID)).events)
+
+
 def parse_one(*lines: str, tz: ZoneInfo = LONDON) -> LumaEvent:
     """The one event of a feed with a VEVENT of ``lines``."""
-    [event] = parse_calendar(feed(vevent(*lines)), tz=tz)
+    [event] = read_calendar(feed(vevent(*lines)), tz=tz)
     return event
 
 
 def parse_lines(*lines: str) -> list[LumaEvent]:
-    return parse_calendar(feed(vevent(*lines)), tz=LONDON)
+    return read_calendar(feed(vevent(*lines)), tz=LONDON)
 
 
 EXPECTED_FIXTURE_EVENTS = [
@@ -140,7 +151,7 @@ EXPECTED_FIXTURE_EVENTS = [
 
 class TestTheFixtureFeed:
     def test_parses_to_exactly_these_events(self) -> None:
-        assert parse_calendar(fixture('calendar.ics'), tz=LONDON) == (
+        assert read_calendar(fixture('calendar.ics'), tz=LONDON) == (
             EXPECTED_FIXTURE_EVENTS
         )
 
@@ -158,11 +169,11 @@ class TestTheFixtureFeed:
 
     def test_crlf_line_endings_read_the_same(self) -> None:
         data = fixture('calendar.ics').replace(b'\n', b'\r\n')
-        assert parse_calendar(data, tz=LONDON) == EXPECTED_FIXTURE_EVENTS
+        assert read_calendar(data, tz=LONDON) == EXPECTED_FIXTURE_EVENTS
 
     def test_a_str_reads_the_same_as_bytes(self) -> None:
         data = fixture('calendar.ics')
-        assert parse_calendar(data.decode(), tz=LONDON) == EXPECTED_FIXTURE_EVENTS
+        assert read_calendar(data.decode(), tz=LONDON) == EXPECTED_FIXTURE_EVENTS
 
     def test_a_str_without_line_breaks_is_never_read_as_a_file_path(
         self, tmp_path: Path
@@ -171,7 +182,7 @@ class TestTheFixtureFeed:
         path = tmp_path / 'calendar.ics'
         path.write_bytes(fixture('calendar.ics'))
         with pytest.raises(ExternalServiceError, match=UNREADABLE):
-            parse_calendar(str(path), tz=LONDON)
+            read_calendar(str(path), tz=LONDON)
 
 
 class TestEventFields:
@@ -320,7 +331,7 @@ class TestEventFields:
         assert parse_lines(*lines, 'SUMMARY:Kept out') == []
 
     def test_a_date_out_of_range_in_utc_is_skipped(self) -> None:
-        events = parse_calendar(
+        events = read_calendar(
             feed(vevent(UID, 'DTSTART;VALUE=DATE:00010101')),
             tz=ZoneInfo('Asia/Tokyo'),
         )
@@ -330,7 +341,7 @@ class TestEventFields:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         caplog.set_level(logging.DEBUG, logger=LUMA_LOGGER)
-        parse_calendar(
+        read_calendar(
             feed(
                 vevent(START),
                 vevent(UID, 'DTSTART:not-a-date'),
@@ -344,7 +355,7 @@ class TestEventFields:
         assert levels == [logging.DEBUG] * 4
 
     def test_the_first_of_two_events_with_one_uid_is_kept(self) -> None:
-        events = parse_calendar(
+        events = read_calendar(
             feed(
                 vevent(UID, START, 'SUMMARY:First'),
                 vevent('UID:evt-Example0002@events.lu.ma', START),
@@ -358,7 +369,7 @@ class TestEventFields:
         ]
 
     def test_events_keep_the_feeds_order(self) -> None:
-        events = parse_calendar(
+        events = read_calendar(
             feed(
                 vevent('UID:evt-B@events.lu.ma', 'DTSTART:20261009T170000Z'),
                 vevent('UID:evt-A@events.lu.ma', 'DTSTART:20261008T170000Z'),
@@ -372,11 +383,107 @@ class TestEventFields:
             'BEGIN:VTODO\nUID:todo-1\nDTSTART:20261008T170000Z\nEND:VTODO\n',
             vevent(UID, START),
         )
-        [event] = parse_calendar(data, tz=LONDON)
+        [event] = read_calendar(data, tz=LONDON)
         assert event.luma_id == 'evt-Example0001'
 
     def test_an_empty_calendar_has_no_events(self) -> None:
-        assert parse_calendar(feed(), tz=LONDON) == []
+        assert read_calendar(feed(), tz=LONDON) == []
+
+
+class TestUnreadableEvents:
+    """An event with a UID that can't be read otherwise is reported: the
+    calendar still lists it, so it isn't gone."""
+
+    @pytest.mark.parametrize(
+        'start_line',
+        [
+            None,
+            'DTSTART:not-a-date',
+            'DTSTART;VALUE=PERIOD:20261008T170000Z/PT1H',
+            'DTSTART;TZID=America/New_York:99991231T230000',
+        ],
+        ids=['no-dtstart', 'broken-dtstart', 'period', 'out-of-range'],
+    )
+    def test_an_event_without_a_usable_start_is_reported(
+        self, start_line: str | None
+    ) -> None:
+        lines = [UID] if start_line is None else [UID, start_line]
+        other = vevent('UID:evt-Example0002@events.lu.ma', START)
+
+        listed = parse_calendar(feed(vevent(*lines), other), tz=LONDON)
+
+        assert [event.luma_id for event in listed.events] == ['evt-Example0002']
+        assert listed.unreadable == {
+            'evt-Example0001': 'event evt-Example0001 has no usable DTSTART'
+        }
+
+    @pytest.mark.parametrize(
+        'lines',
+        [[START], ['UID:', START], ['UID:@events.lu.ma', START]],
+        ids=['no-uid', 'empty-uid', 'only-the-suffix'],
+    )
+    def test_an_event_without_a_uid_is_not_reported(self, lines: list[str]) -> None:
+        assert parse_calendar(feed(vevent(*lines)), tz=LONDON).unreadable == {}
+
+    def test_a_cancelled_event_is_not_reported(self) -> None:
+        # It counts as missing, so that it is cancelled.
+        listed = parse_calendar(feed(vevent(UID, START, 'STATUS:CANCELLED')), tz=LONDON)
+        assert listed == LumaFeed((), {})
+
+    @pytest.mark.parametrize('readable_first', [True, False])
+    def test_an_event_also_listed_readably_is_not_reported(
+        self, readable_first: bool
+    ) -> None:
+        events = [vevent(UID, START), vevent(UID, 'DTSTART:not-a-date')]
+        if not readable_first:
+            events.reverse()
+
+        listed = parse_calendar(feed(*events), tz=LONDON)
+
+        assert [event.luma_id for event in listed.events] == ['evt-Example0001']
+        assert listed.unreadable == {}
+
+    def test_an_event_that_trips_up_the_reading_costs_only_itself(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        make_url = luma._event_url
+
+        def event_url(luma_id: str, description: str, location: str | None) -> str:
+            if luma_id == 'evt-Example0001':
+                raise RuntimeError('tripped')
+            return make_url(luma_id, description, location)
+
+        monkeypatch.setattr(luma, '_event_url', event_url)
+        caplog.set_level(logging.DEBUG, logger=LUMA_LOGGER)
+
+        listed = parse_calendar(
+            feed(
+                vevent(UID, START),
+                vevent('UID:evt-Example0002@events.lu.ma', START),
+            ),
+            tz=LONDON,
+        )
+
+        assert [event.luma_id for event in listed.events] == ['evt-Example0002']
+        assert listed.unreadable == {'evt-Example0001': 'it could not be read'}
+        [record] = [r for r in caplog.records if r.name == LUMA_LOGGER]
+        assert record.levelno == logging.DEBUG
+        assert record.exc_info is not None
+
+    def test_one_whose_uid_trips_up_the_reading_is_not_reported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def luma_id(component: object) -> str:
+            raise RuntimeError('tripped')
+
+        monkeypatch.setattr(luma, '_luma_id', luma_id)
+
+        listed = parse_calendar(feed(vevent(UID, START)), tz=LONDON)
+
+        assert listed == LumaFeed((), {})
+
+    def test_a_readable_feed_reports_none(self) -> None:
+        assert parse_calendar(fixture('calendar.ics'), tz=LONDON).unreadable == {}
 
 
 class TestEventUrl:
@@ -498,16 +605,16 @@ class TestUnreadableFeeds:
     )
     def test_raise_external_service_error(self, data: bytes) -> None:
         with pytest.raises(ExternalServiceError, match=UNREADABLE) as excinfo:
-            parse_calendar(data, tz=LONDON)
+            read_calendar(data, tz=LONDON)
         assert excinfo.value.service == 'Luma'
 
     def test_a_str_that_is_not_unicode_is_unreadable_too(self) -> None:
         with pytest.raises(ExternalServiceError, match=UNREADABLE):
-            parse_calendar(feed().decode() + '\ud800', tz=LONDON)
+            read_calendar(feed().decode() + '\ud800', tz=LONDON)
 
     def test_the_parsers_error_is_kept_as_the_cause(self) -> None:
         with pytest.raises(ExternalServiceError) as excinfo:
-            parse_calendar(b'<!DOCTYPE html>', tz=LONDON)
+            read_calendar(b'<!DOCTYPE html>', tz=LONDON)
         assert isinstance(excinfo.value.__cause__, ValueError)
 
 
@@ -635,7 +742,7 @@ class TestLumaEvent:
         # changed once, so change it only on purpose.
         assert EVENT.fingerprint() == FINGERPRINT
         assert dataclasses.replace(EVENT).fingerprint() == FINGERPRINT
-        [parsed] = parse_calendar(
+        [parsed] = read_calendar(
             feed(
                 vevent(
                     UID,
@@ -759,7 +866,7 @@ class TestFetch:
     ) -> None:
         site.reply(fixture('calendar.ics'))
 
-        assert await client.fetch(CALENDAR_ID) == EXPECTED_FIXTURE_EVENTS
+        assert await fetched(client) == EXPECTED_FIXTURE_EVENTS
         assert site.queries == [{'entity': 'calendar', 'id': CALENDAR_ID}]
 
     async def test_uses_the_clients_time_zone_for_dates(
@@ -769,7 +876,7 @@ class TestFetch:
         http = local_http(clock)
         try:
             tokyo = LumaCalendarClient(http, tz=ZoneInfo('Asia/Tokyo'))
-            [event] = await tokyo.fetch(CALENDAR_ID)
+            [event] = await fetched(tokyo)
         finally:
             await http.close()
         assert event.start == at(2026, 10, 7, 15)
@@ -781,7 +888,7 @@ class TestFetch:
         self, site: FakeLuma, client: LumaCalendarClient, content_type: str
     ) -> None:
         site.reply(feed(vevent(UID, START)), content_type=content_type)
-        [event] = await client.fetch(CALENDAR_ID)
+        [event] = await fetched(client)
         assert event.luma_id == 'evt-Example0001'
 
     async def test_404_means_no_such_calendar(
@@ -790,7 +897,7 @@ class TestFetch:
         site.reply(b'Not found', content_type='text/html', status=404)
 
         with pytest.raises(CalendarNotFound) as excinfo:
-            await client.fetch(CALENDAR_ID)
+            await fetched(client)
         assert CALENDAR_ID in str(excinfo.value)
         assert excinfo.value.calendar_id == CALENDAR_ID
         assert isinstance(excinfo.value, KcpcUserError)
@@ -810,7 +917,7 @@ class TestFetch:
         site.reply(fixture('calendar.ics'), content_type=content_type)
 
         with pytest.raises(ExternalServiceError) as excinfo:
-            await client.fetch(CALENDAR_ID)
+            await fetched(client)
         assert str(excinfo.value) == 'Luma sent something other than a calendar feed.'
         assert (excinfo.value.service, excinfo.value.status) == ('Luma', 200)
 
@@ -820,7 +927,16 @@ class TestFetch:
         site.reply(fixture('truncated.ics'))
 
         with pytest.raises(ExternalServiceError, match=UNREADABLE):
-            await client.fetch(CALENDAR_ID)
+            await fetched(client)
+
+    async def test_reports_the_events_it_could_not_read(
+        self, site: FakeLuma, client: LumaCalendarClient
+    ) -> None:
+        site.reply(feed(vevent(UID, 'DTSTART:not-a-date')))
+
+        assert await client.fetch(CALENDAR_ID) == LumaFeed(
+            (), {'evt-Example0001': 'event evt-Example0001 has no usable DTSTART'}
+        )
 
     @pytest.mark.parametrize(
         ('status', 'message'),
@@ -835,7 +951,7 @@ class TestFetch:
         site.reply(b'', status=status)
 
         with pytest.raises(ExternalServiceError, match=message) as excinfo:
-            await client.fetch(CALENDAR_ID)
+            await fetched(client)
         assert excinfo.value.service == 'Luma'
         assert not isinstance(excinfo.value, CalendarNotFound)
 

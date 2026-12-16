@@ -6,7 +6,7 @@ FakeClock, so each test reads back exactly what each sync stored.
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -94,10 +94,17 @@ class FakeSource:
         self.complete = complete
         self.fetches = 0
         self._contests: list[ContestInfo] = []
+        self._unreadable: dict[str, str] = {}
         self._error: Exception | None = None
 
-    def serve(self, contests: Sequence[ContestInfo]) -> None:
+    def serve(
+        self,
+        contests: Sequence[ContestInfo],
+        unreadable: Mapping[str, str] | None = None,
+    ) -> None:
+        """Serve ``contests``, and ``unreadable`` as listed but unreadable."""
         self._contests = list(contests)
+        self._unreadable = dict(unreadable or {})
         self._error = None
 
     def fail(self, error: Exception) -> None:
@@ -107,7 +114,9 @@ class FakeSource:
         self.fetches += 1
         if self._error is not None:
             raise self._error
-        return SourceSnapshot(list(self._contests), complete=self.complete)
+        return SourceSnapshot(
+            list(self._contests), complete=self.complete, unreadable=self._unreadable
+        )
 
 
 class SlowSource(FakeSource):
@@ -166,11 +175,15 @@ class Syncer:
         self,
         contests: Sequence[ContestInfo] | None = None,
         source: FakeSource | None = None,
+        *,
+        unreadable: Mapping[str, str] | None = None,
     ) -> SyncReport:
-        """Sync at the current time, serving ``contests`` first if given."""
+        """Sync at the current time, serving ``contests`` first if given, and
+        with them ``unreadable``.
+        """
         source = source or self.source
         if contests is not None:
-            source.serve(contests)
+            source.serve(contests, unreadable)
         return await self.sync.sync(source)
 
     async def later(
@@ -178,11 +191,12 @@ class Syncer:
         contests: Sequence[ContestInfo] | None = None,
         source: FakeSource | None = None,
         *,
+        unreadable: Mapping[str, str] | None = None,
         after: timedelta = SYNC_INTERVAL,
     ) -> SyncReport:
         """Sync ``after`` from now, serving ``contests`` first if given."""
         await self.clock.advance(after)
-        return await self.now(contests, source)
+        return await self.now(contests, source, unreadable=unreadable)
 
 
 @pytest.fixture
@@ -1003,6 +1017,190 @@ class TestLogging:
         assert not (report.ok or report.applied or report.changed)
         [logged] = [r for r in caplog.records if r.name == SYNC_LOGGER]
         assert 'ValueError: no contest table' in logged.getMessage()
+
+
+WHY = "its start time '2026-13-01' could not be read"
+
+
+class TestUnreadableListings:
+    """A contest the source lists but can't read counts as listed and unchanged."""
+
+    async def test_a_known_contest_is_never_cancelled(
+        self, syncer: Syncer, repo: ContestRepo
+    ) -> None:
+        kept, garbled = contest('abc478', at(days=3)), contest('abc479', at(days=4))
+        await syncer.now([kept, garbled])
+        before = await stored(repo, 'abc479')
+
+        # Far longer than even a shrunken list's patience: 6 misses, 50 minutes.
+        reports = [
+            await syncer.later([kept], unreadable={'abc479': WHY}) for _ in range(12)
+        ]
+
+        assert [(r.ok, r.cancelled, r.changed) for r in reports] == [
+            (True, 0, False)
+        ] * 12
+        row = await stored(repo, 'abc479')
+        assert misses(row) == (0, ContestStatus.SCHEDULED, 0)
+        assert row == replace(before, last_synced=at(minutes=120))
+        assert (await record(repo, 'abc479')).reported == garbled
+
+    async def test_its_misses_start_again(
+        self, syncer: Syncer, repo: ContestRepo
+    ) -> None:
+        kept, garbled = contest('abc478', at(days=3)), contest('abc479', at(days=4))
+        await syncer.now([kept, garbled])
+        await syncer.later([kept])
+        await syncer.later([kept])
+        assert misses(await stored(repo, 'abc479')) == (2, ContestStatus.SCHEDULED, 0)
+
+        await syncer.later([kept], unreadable={'abc479': WHY})
+        assert misses(await stored(repo, 'abc479')) == (0, ContestStatus.SCHEDULED, 0)
+
+        # Two more misses are not three in a row.
+        await syncer.later([kept])
+        await syncer.later([kept])
+        assert misses(await stored(repo, 'abc479')) == (2, ContestStatus.SCHEDULED, 0)
+
+    async def test_a_cancelled_contest_stays_cancelled(
+        self, syncer: Syncer, repo: ContestRepo
+    ) -> None:
+        kept, gone = contest('abc478', at(days=3)), contest('abc479', at(days=4))
+        await syncer.now([kept, gone])
+        for _ in range(3):
+            await syncer.later([kept])
+        cancelled = await stored(repo, 'abc479')
+        assert cancelled.cancelled
+        was = await record(repo, 'abc479')
+
+        report = await syncer.later([kept], unreadable={'abc479': WHY})
+
+        assert (report.reinstated, report.changed) == (0, False)
+        assert await stored(repo, 'abc479') == cancelled
+        assert await record(repo, 'abc479') == was
+
+    async def test_a_new_contest_is_not_added(
+        self, syncer: Syncer, repo: ContestRepo
+    ) -> None:
+        await syncer.now([contest('abc478', at(days=3))])
+
+        report = await syncer.later(
+            [contest('abc478', at(days=3))], unreadable={'abc480': WHY}
+        )
+
+        assert (report.added, report.changed) == (0, False)
+        assert [r.reported.external_id for r in await repo.source_records(ATCODER)] == [
+            'abc478'
+        ]
+
+    async def test_a_listing_that_can_be_read_wins(
+        self, syncer: Syncer, repo: ContestRepo, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        await syncer.now([contest('abc478', at(days=3))])
+        moved = contest('abc478', at(days=3, hours=1))
+        caplog.set_level(logging.WARNING, logger=SYNC_LOGGER)
+
+        report = await syncer.later([moved], unreadable={'abc478': WHY})
+
+        assert (report.moved, report.future_count) == (1, 1)
+        assert warned(caplog) == []
+        assert (await stored(repo, 'abc478')).start == moved.start
+
+    async def test_a_started_contest_is_left_as_it_was(
+        self, syncer: Syncer, repo: ContestRepo, clock: FakeClock
+    ) -> None:
+        await syncer.now([contest('abc478', at(minutes=30))])
+        await clock.advance(timedelta(hours=1))
+
+        report = await syncer.now([], unreadable={'abc478': WHY})
+
+        assert report.ok and not report.changed
+        row = await stored(repo, 'abc478')
+        assert misses(row) == (0, ContestStatus.SCHEDULED, 0)
+
+    async def test_they_count_toward_the_health_check(
+        self, syncer: Syncer, repo: ContestRepo
+    ) -> None:
+        contests = upcoming(6)
+        await syncer.now(contests)
+        unreadable = {info.external_id: WHY for info in contests[1:]}
+
+        report = await syncer.later(contests[:1], unreadable=unreadable)
+
+        assert (report.ok, report.future_count) == (True, 6)
+        assert (await state_of(repo)).last_future_count == 6
+
+    async def test_only_those_still_upcoming_count_toward_the_health_check(
+        self, syncer: Syncer, repo: ContestRepo
+    ) -> None:
+        contests = upcoming(6)
+        await syncer.now([*contests, contest('abc0', at(minutes=5))])
+        for _ in range(3):  # cancels abc6
+            await syncer.later([*contests[:5], contest('abc0', at(minutes=5))])
+        assert (await stored(repo, 'abc6')).cancelled
+        # abc0 has started; abc6 is cancelled; abc999 is new.
+        unreadable = {key: WHY for key in ['abc0', 'abc5', 'abc6', 'abc999']}
+
+        report = await syncer.later(contests[:4], unreadable=unreadable)
+
+        assert report.future_count == 5
+
+    async def test_an_incomplete_source_keeps_them_too(
+        self, syncer: Syncer, icpc: FakeSource, repo: ContestRepo
+    ) -> None:
+        await syncer.now([dated('UKIEPC')], icpc)
+        await syncer.later([dated('UKIEPC')], icpc)
+
+        report = await syncer.later([], icpc, unreadable={'UKIEPC': WHY})
+
+        assert report.ok and not report.changed
+        assert not (await stored(repo, 'UKIEPC', ICPC)).cancelled
+
+    async def test_the_first_listing_of_each_warns(
+        self,
+        syncer: Syncer,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        await syncer.now([contest('abc478', at(days=3))])
+        caplog.set_level(logging.DEBUG, logger=SYNC_LOGGER)
+        both = {'abc478': WHY, 'abc480': 'its duration could not be read'}
+
+        await syncer.later([], unreadable={'abc478': WHY})
+        await syncer.later([], unreadable=both)
+        await syncer.later([], unreadable=both)
+
+        assert warned(caplog) == [
+            'Contest source atcoder lists contest atcoder:abc478, but it could not '
+            f'be read ({WHY}): it is kept as it was',
+            'Contest source atcoder lists contest atcoder:abc480, but it could not '
+            "be read (its duration could not be read): it isn't added until it can "
+            'be read',
+        ]
+        logged = [
+            record.levelno
+            for record in caplog.records
+            if record.name == SYNC_LOGGER and 'could not be read' in record.getMessage()
+        ]
+        assert logged == [
+            logging.WARNING,
+            logging.DEBUG,
+            logging.WARNING,
+            logging.DEBUG,
+            logging.DEBUG,
+        ]
+
+    async def test_each_source_warns_of_its_own(
+        self,
+        syncer: Syncer,
+        icpc: FakeSource,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=SYNC_LOGGER)
+
+        await syncer.now([], unreadable={'X1': WHY})
+        await syncer.now([], icpc, unreadable={'X1': WHY})
+
+        assert len(warned(caplog)) == 2
 
 
 class TestRobustness:

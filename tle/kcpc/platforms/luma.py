@@ -18,7 +18,8 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from http import HTTPStatus
 from urllib.parse import parse_qs, quote, urlsplit
@@ -141,22 +142,60 @@ class CalendarNotFound(KcpcUserError):
         self.calendar_id = calendar_id
 
 
-def parse_calendar(ics: bytes | str, *, tz: ZoneInfo) -> list[LumaEvent]:
+@dataclass(frozen=True)
+class LumaFeed:
+    """A calendar's feed, as read.
+
+    ``unreadable`` has the events with a UID that can't be read otherwise, by
+    Luma ID, each with why: the feed still lists them, so they aren't gone.
+    """
+
+    events: tuple[LumaEvent, ...]
+    unreadable: Mapping[str, str] = field(default_factory=dict)
+
+
+class _UnreadableEvent(Exception):
+    """A VEVENT that can't be read, and why; ``luma_id`` if it has a UID."""
+
+    def __init__(self, luma_id: str | None, why: str) -> None:
+        super().__init__(why)
+        self.luma_id = luma_id
+        self.why = why
+
+
+def parse_calendar(ics: bytes | str, *, tz: ZoneInfo) -> LumaFeed:
     """The events of a Luma iCal feed, in feed order.
 
     ``tz`` is the club's time zone: an all-day event starts at midnight there.
     Events without a UID or a usable DTSTART are skipped, and so are events
-    marked STATUS:CANCELLED, so that they count as missing. If two events share
-    a UID, the first is kept. Raises ``ExternalServiceError`` if ``ics`` is not
-    a readable iCalendar document.
+    marked STATUS:CANCELLED, so that they count as missing; one with a UID but
+    no usable DTSTART, or that can't be read in any other way, is in
+    ``unreadable`` instead, unless another event with its UID can be read. If
+    two events share a UID, the first is kept. Raises ``ExternalServiceError``
+    if ``ics`` is not a readable iCalendar document.
     """
     calendar = _read_calendar(ics)
     events: list[LumaEvent] = []
     seen: set[str] = set()
+    unreadable: dict[str, str] = {}
     for component in calendar.subcomponents:
         if component.name != 'VEVENT':
             continue
-        event = _event_from(component, tz)
+        try:
+            event = _event_from(component, tz)
+        except _UnreadableEvent as exc:
+            logger.debug('Skipping a Luma event: %s', exc.why)
+            if exc.luma_id is not None:
+                unreadable.setdefault(exc.luma_id, exc.why)
+            continue
+        # The feed is untrusted input: an event that trips up the reading in
+        # any other way costs only itself.
+        except Exception:
+            logger.debug('Skipping a Luma event that could not be read', exc_info=True)
+            luma_id = _luma_id_of(component)
+            if luma_id is not None:
+                unreadable.setdefault(luma_id, 'it could not be read')
+            continue
         if event is None:
             continue
         if event.luma_id in seen:
@@ -166,7 +205,10 @@ def parse_calendar(ics: bytes | str, *, tz: ZoneInfo) -> list[LumaEvent]:
             continue
         seen.add(event.luma_id)
         events.append(event)
-    return events
+    return LumaFeed(
+        tuple(events),
+        {key: why for key, why in unreadable.items() if key not in seen},
+    )
 
 
 class LumaCalendarClient:
@@ -176,8 +218,8 @@ class LumaCalendarClient:
         self._http = http
         self._tz = tz
 
-    async def fetch(self, calendar_id: str) -> list[LumaEvent]:
-        """Every event in the calendar's feed, as ``parse_calendar`` reads it.
+    async def fetch(self, calendar_id: str) -> LumaFeed:
+        """The calendar's feed, as ``parse_calendar`` reads it.
 
         Raises ``CalendarNotFound`` if Luma has no such calendar, and
         ``ExternalServiceError`` if Luma can't be reached or sends something
@@ -227,24 +269,38 @@ def _unreadable_feed() -> ExternalServiceError:
     return ExternalServiceError(_SERVICE, "Luma's calendar feed could not be read.")
 
 
-def _event_from(component: Component, tz: ZoneInfo) -> LumaEvent | None:
-    """The event in a VEVENT, or None (logged) if it is to be skipped."""
+def _luma_id(component: Component) -> str:
+    """The Luma ID in a VEVENT's UID; '' if it has none."""
     uid = (_text(component, 'UID') or '').strip()
     # The ID is the UID up to its last @, whatever the domain: were Luma to
     # move its UIDs off events.lu.ma, as it moved its links to luma.com, every
     # event would otherwise get a new ID, and be reminded of again.
     head, at, _ = uid.rpartition('@')
-    luma_id = (head if at else uid).strip()
-    if not luma_id:
-        logger.debug('Skipping a Luma event without a UID')
+    return (head if at else uid).strip()
+
+
+def _luma_id_of(component: Component) -> str | None:
+    """``_luma_id``, or None if it has none or it can't be read."""
+    try:
+        return _luma_id(component) or None
+    except Exception:
         return None
+
+
+def _event_from(component: Component, tz: ZoneInfo) -> LumaEvent | None:
+    """The event in a VEVENT, or None (logged) if it is cancelled.
+
+    Raises ``_UnreadableEvent`` if it has no UID or no usable DTSTART.
+    """
+    luma_id = _luma_id(component)
+    if not luma_id:
+        raise _UnreadableEvent(None, 'it has no UID')
     if (_text(component, 'STATUS') or '').strip().upper() == 'CANCELLED':
         logger.debug('Skipping Luma event %s: it is cancelled', luma_id)
         return None
     start = _instant(component, 'DTSTART', tz)
     if start is None:
-        logger.debug('Skipping Luma event %s: it has no usable DTSTART', luma_id)
-        return None
+        raise _UnreadableEvent(luma_id, f'event {luma_id} has no usable DTSTART')
     end = _instant(component, 'DTEND', tz)
     location = (_text(component, 'LOCATION') or '').strip() or None
     return LumaEvent(

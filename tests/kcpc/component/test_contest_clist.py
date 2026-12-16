@@ -48,7 +48,8 @@ from tle.kcpc.features.contests.repo import (
 from tle.kcpc.features.contests.settings import CONTESTS, SPEC
 from tle.kcpc.features.contests.sources import ClistSource, clist_sources
 from tle.kcpc.features.contests.sync import ContestSync, SourceSnapshot, SyncReport
-from tle.kcpc.platforms.clist import ClistClient, ClistContest
+from tle.kcpc.platforms.atcoder.contests import AtCoderUpcoming
+from tle.kcpc.platforms.clist import ClistClient, ClistContest, ClistListing
 from tle.kcpc.platforms.icpc import IcpcContest
 from tle.kcpc.services import KcpcServices
 from tle.util import codeforces_api as cf
@@ -145,14 +146,14 @@ class FakeSites:
 
     async def upcoming(
         self, resource: str, *, event_regex: str | None = None
-    ) -> list[ClistContest]:
+    ) -> ClistListing:
         self.asked.append((resource, event_regex))
         if self.clist_error is not None:
             raise self.clist_error
-        return list(self.clist.get(resource, ()))
+        return ClistListing(tuple(self.clist.get(resource, ())))
 
-    async def fetch_upcoming(self) -> list[object]:
-        return []
+    async def fetch_upcoming(self) -> AtCoderUpcoming:
+        return AtCoderUpcoming(())
 
     async def fetch(self, code: str) -> IcpcContest | None:
         return self.icpc.get(code)

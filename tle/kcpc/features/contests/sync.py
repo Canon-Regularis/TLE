@@ -19,6 +19,11 @@ platform:
   that has started, by its source's time or by an admin's, is never missed:
   AtCoder stops listing contests once they start. One that comes back after
   being cancelled is reinstated, with another revision.
+- A contest that the source lists by its ID but can't read otherwise (its
+  ``unreadable``) counts as listed and unchanged: it is never missed for that,
+  and counts as upcoming if it was. A cancelled one stays cancelled, and a new
+  one isn't added, until a listing can be read. The first unreadable listing
+  of each ID is logged as a warning.
 - A complete snapshot with fewer than half of the four or more upcoming
   contests that the last healthy one had (those that haven't started or been
   cancelled since) fails the health check: a glitch at the source would look
@@ -44,7 +49,7 @@ import asyncio
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Protocol
@@ -107,10 +112,13 @@ class SourceSnapshot:
     ``complete`` means that ``contests`` has every upcoming contest of the
     source's platform, so a contest left out is gone. Otherwise it has only
     some of them, such as those of the ICPC contest codes asked for.
+    ``unreadable`` has the contests it lists that can't be read, by ID, each
+    with why: they aren't gone either.
     """
 
     contests: Sequence[ContestInfo]
     complete: bool
+    unreadable: Mapping[str, str] = field(default_factory=dict)
 
 
 class ContestSource(Protocol):
@@ -176,6 +184,9 @@ class ContestSync:
         # apply out of order, and the one that fetched first would put back
         # what the other had just changed (moving a contest back, say).
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # The (source, ID) of each unreadable listing warned about: the first
+        # warns, and the rest are logged at DEBUG.
+        self._warned: set[tuple[str, str]] = set()
 
     async def sync(self, source: ContestSource) -> SyncReport:
         """Fetch the source's snapshot and bring its stored contests up to date.
@@ -209,21 +220,26 @@ class ContestSync:
                 await self._record_failure(source.name, error, cause=exc.__cause__)
                 return SyncReport(source.name, ok=False, error=error, applied=False)
             fetched = _first_of_each(source.platform, snapshot.contests)
+            unreadable = {
+                external_id: why
+                for external_id, why in snapshot.unreadable.items()
+                if external_id not in fetched
+            }
             async with self._db.transaction():
-                return await self._apply(source, fetched, complete=snapshot.complete)
+                return await self._apply(
+                    source, fetched, unreadable, complete=snapshot.complete
+                )
 
     async def _apply(
         self,
         source: ContestSource,
         fetched: Mapping[str, ContestInfo],
+        unreadable: Mapping[str, str],
         *,
         complete: bool,
     ) -> SyncReport:
         """Check the snapshot and apply it, in the sync's transaction."""
         now = self._now()
-        future_count = sum(
-            1 for info in fetched.values() if self._starts_after(info, now)
-        )
         # Read here, inside the transaction, so that an admin or a sync
         # running at the same time can't change them before the writes.
         stored = await self._repo.source_records(source.platform)
@@ -233,12 +249,27 @@ class ContestSync:
             for record in stored
             if not record.cancelled and self._lies_ahead(record, now)
         }
+        # Those listed but unreadable count as they were: upcoming if they were.
+        future_count = sum(
+            1 for info in fetched.values() if self._starts_after(info, now)
+        ) + sum(
+            1
+            for record in stored
+            if record.contest_id in upcoming
+            and record.reported.external_id in unreadable
+        )
+        self._report_unreadable(source, unreadable, stored)
         # Only a complete snapshot can miss contests, so only one is checked.
         expected = _expected_future_count(state, len(upcoming)) if complete else 0
         healthy = expected < _HEALTH_CHECK_MINIMUM or 2 * future_count >= expected
         patience = _PATIENCE if healthy else _PATIENCE_SHRUNK
         changes = _compare(
-            stored, fetched, now, patience if complete else None, upcoming
+            stored,
+            fetched,
+            unreadable.keys(),
+            now,
+            patience if complete else None,
+            upcoming,
         )
         await self._repo.add(changes.new, now=now)
         await self._repo.save(changes.saved)
@@ -256,6 +287,31 @@ class ContestSync:
         report = changes.report(source.name, future_count)
         _log_success(report, state)
         return report
+
+    def _report_unreadable(
+        self,
+        source: ContestSource,
+        unreadable: Mapping[str, str],
+        stored: Iterable[SourceRecord],
+    ) -> None:
+        """Log each contest the source lists but can't read: as a warning (which
+        reaches the Discord log channel) the first time, else at DEBUG.
+        """
+        known = {record.reported.external_id for record in stored}
+        for external_id, why in sorted(unreadable.items()):
+            key = (source.name, external_id)
+            first = key not in self._warned
+            self._warned.add(key)
+            logger.log(
+                logging.WARNING if first else logging.DEBUG,
+                'Contest source %s lists contest %s, but it could not be read (%s): %s',
+                source.name,
+                f'{source.platform}:{external_id}',
+                why,
+                'it is kept as it was'
+                if external_id in known
+                else "it isn't added until it can be read",
+            )
 
     def _starts_after(self, info: ContestInfo, now: datetime) -> bool:
         """Whether the source has the contest start after ``now``."""
@@ -409,16 +465,19 @@ def _expected_future_count(state: SourceState | None, still_upcoming: int) -> in
 def _compare(
     stored: Sequence[SourceRecord],
     fetched: Mapping[str, ContestInfo],
+    unreadable: Set[str],
     now: datetime,
     patience: _Patience | None,
     upcoming: Set[int],
 ) -> _Changes:
     """The writes that bring ``stored`` in step with ``fetched``.
 
-    ``upcoming`` has the IDs of the scheduled contests still to start, and
-    ``patience`` says when one of them that the snapshot misses counts as
-    cancelled, or is None if the snapshot is incomplete and so misses none.
-    Other contests are left alone when the snapshot misses them.
+    ``unreadable`` has the IDs that the snapshot lists but can't read: each
+    such contest counts as listed and unchanged, unless it is cancelled, which
+    it stays. ``upcoming`` has the IDs of the scheduled contests still to
+    start, and ``patience`` says when one of them that the snapshot misses
+    counts as cancelled, or is None if the snapshot is incomplete and so misses
+    none. Other contests are left alone when the snapshot misses them.
     """
     saved: list[SourceRecord] = []
     counts: Counter[_Change] = Counter()
@@ -426,6 +485,11 @@ def _compare(
         info = fetched.get(old.reported.external_id)
         if info is not None:
             row, change = _listed_again(old, info, now)
+        elif old.reported.external_id in unreadable:
+            if old.cancelled:
+                continue
+            row = replace(old, miss_count=0, last_synced=now)
+            change = _Change.SEEN
         elif patience is not None and old.contest_id in upcoming:
             row, change = _missed(old, now, patience)
         else:

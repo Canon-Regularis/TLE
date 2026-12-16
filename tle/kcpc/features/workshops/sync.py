@@ -11,6 +11,11 @@ marking it, so a sync compares the events it fetched with those stored:
   minutes after a feed last listed it: about half an hour, syncing every ten
   minutes. Syncing by hand, or restarting, can't hurry that. One that comes
   back after that is reinstated, with another revision.
+- An event that the feed lists by its UID but can't read otherwise (its
+  ``unreadable``) counts as listed and unchanged: it is never missed for that,
+  and counts as upcoming if it was. A cancelled one stays cancelled, and a new
+  one isn't added, until the feed can be read. The first unreadable listing of
+  each event is logged as a warning.
 - A feed with fewer than half of the four or more upcoming events that the
   last healthy feed had (those that haven't started or been cancelled since)
   fails the health check: a glitch at Luma would look just like that. The
@@ -37,7 +42,7 @@ applied after a newer one.
 import asyncio
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -53,7 +58,7 @@ from tle.kcpc.features.workshops.repo import (
     EventStatus,
     StoredEvent,
 )
-from tle.kcpc.platforms.luma import CalendarNotFound, LumaEvent
+from tle.kcpc.platforms.luma import CalendarNotFound, LumaEvent, LumaFeed
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +96,8 @@ _FAILURES_TO_WARN = 3
 class CalendarFeed(Protocol):
     """Where a sync gets a calendar's events, such as ``LumaCalendarClient``."""
 
-    async def fetch(self, calendar_id: str) -> Sequence[LumaEvent]:
-        """The calendar's events.
+    async def fetch(self, calendar_id: str) -> LumaFeed:
+        """The calendar's events, and those it lists that can't be read.
 
         Raises ``CalendarNotFound`` if there is no such calendar, and
         ``ExternalServiceError`` if the feed can't be fetched or read.
@@ -145,6 +150,9 @@ class EventSync:
         # apply out of order, and the one that fetched first would put back
         # what the other had just changed (moving an event back, say).
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # The (calendar, Luma ID) of each unreadable listing warned about: the
+        # first warns, and the rest are logged at DEBUG.
+        self._warned: set[tuple[str, str]] = set()
 
     async def sync(self, calendar_id: str) -> SyncReport:
         """Fetch the calendar's feed and bring its stored events up to date.
@@ -170,7 +178,7 @@ class EventSync:
             )
         async with self._locks[calendar_id]:
             try:
-                events = await self._client.fetch(calendar_id)
+                feed = await self._client.fetch(calendar_id)
             except CalendarNotFound as exc:
                 await self._record_failure(calendar_id, str(exc))
                 raise
@@ -179,22 +187,35 @@ class EventSync:
                 await self._record_failure(calendar_id, error, cause=exc.__cause__)
                 return SyncReport(calendar_id, ok=False, error=error, applied=False)
             async with self._db.transaction():
-                return await self._apply(calendar_id, events)
+                return await self._apply(calendar_id, feed)
 
-    async def _apply(self, calendar_id: str, events: Iterable[LumaEvent]) -> SyncReport:
-        """Check the fetched events and apply them, in the sync's transaction."""
+    async def _apply(self, calendar_id: str, feed: LumaFeed) -> SyncReport:
+        """Check the fetched feed and apply it, in the sync's transaction."""
         now = self._now()
-        fetched = _first_of_each(events)
-        future_count = sum(1 for event in fetched.values() if event.start > now)
+        fetched = _first_of_each(feed.events)
+        unreadable = {
+            luma_id: why
+            for luma_id, why in feed.unreadable.items()
+            if luma_id not in fetched
+        }
         # Read here, inside the transaction, so that a sync running at the same
         # time can't change the events between this check and the writes.
         stored = await self._repo.events(calendar_id)
+        # Those listed but unreadable count as they were: upcoming if they were.
+        future_count = sum(1 for event in fetched.values() if event.start > now) + sum(
+            1
+            for event in stored
+            if event.luma_id in unreadable
+            and not event.cancelled
+            and event.start_time > now
+        )
+        self._report_unreadable(calendar_id, unreadable, stored)
         state = await self._repo.calendar_state(calendar_id)
         revisions = await self._repo.highest_revisions()
         expected = _expected_future_count(state, stored, now)
         healthy = expected < _HEALTH_CHECK_MINIMUM or 2 * future_count >= expected
         patience = _PATIENCE if healthy else _PATIENCE_SHRUNK
-        changes = _compare(stored, fetched, now, revisions, patience)
+        changes = _compare(stored, fetched, unreadable.keys(), now, revisions, patience)
         await self._repo.add(
             calendar_id, changes.new, now=now, revisions=changes.new_revisions
         )
@@ -209,6 +230,31 @@ class EventSync:
         report = changes.report(calendar_id, future_count)
         _log_success(report, state)
         return report
+
+    def _report_unreadable(
+        self,
+        calendar_id: str,
+        unreadable: Mapping[str, str],
+        stored: Iterable[StoredEvent],
+    ) -> None:
+        """Log each event the feed lists but can't read: as a warning (which
+        reaches the Discord log channel) the first time, else at DEBUG.
+        """
+        known = {event.luma_id for event in stored}
+        for luma_id, why in sorted(unreadable.items()):
+            key = (calendar_id, luma_id)
+            first = key not in self._warned
+            self._warned.add(key)
+            logger.log(
+                logging.WARNING if first else logging.DEBUG,
+                'Luma calendar %s lists event %s, but it could not be read (%s): %s',
+                calendar_id,
+                luma_id,
+                why,
+                'it is kept as it was'
+                if luma_id in known
+                else "it isn't added until it can be read",
+            )
 
     async def _record_failure(
         self, calendar_id: str, error: str, *, cause: BaseException | None = None
@@ -298,16 +344,19 @@ def _expected_future_count(
 def _compare(
     stored: Sequence[StoredEvent],
     fetched: Mapping[str, LumaEvent],
+    unreadable: Set[str],
     now: datetime,
     revisions: Mapping[str, int],
     patience: _Patience,
 ) -> _Changes:
     """The writes that bring ``stored`` in step with ``fetched``.
 
-    ``revisions`` has the highest revision of each Luma ID on any calendar, and
-    ``patience`` says when an event that the feed misses counts as cancelled.
-    Events that have started, and cancelled ones, are left alone when the feed
-    misses them.
+    ``unreadable`` has the Luma IDs that the feed lists but can't read: each
+    such event counts as listed and unchanged, unless it is cancelled, which
+    it stays. ``revisions`` has the highest revision of each Luma ID on any
+    calendar, and ``patience`` says when an event that the feed misses counts
+    as cancelled. Events that have started, and cancelled ones, are left alone
+    when the feed misses them.
     """
     saved: list[StoredEvent] = []
     counts: Counter[_Change] = Counter()
@@ -316,6 +365,10 @@ def _compare(
         revision = _next_revision(revisions, old.luma_id, old.revision)
         if event is not None:
             row, change = _listed_again(old, event, now, revision)
+        elif old.luma_id in unreadable:
+            if old.cancelled:
+                continue
+            row, change = replace(old, miss_count=0, last_synced=now), _Change.SEEN
         elif not old.cancelled and old.start_time > now:
             row, change = _missed(old, now, revision, patience)
         else:

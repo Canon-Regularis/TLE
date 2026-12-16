@@ -65,9 +65,11 @@ async def clist_upcoming(
     the Authorization header.
     """
     try:
-        return await client.upcoming(resource, **kwargs)
+        listing = await client.upcoming(resource, **kwargs)
     except Exception as exc:
         raise AssertionError(f'{type(exc).__name__}: {exc}') from None
+    assert listing.unreadable == {}, f'every contest of {resource} reads'
+    return list(listing.contests)
 
 
 @pytest.fixture
@@ -89,9 +91,11 @@ def clist(http: HttpClient) -> ClistClient:
 
 
 async def test_atcoders_upcoming_contests_fetch_and_parse(http: HttpClient) -> None:
-    upcoming = await AtCoderContestsClient(http).fetch_upcoming()
+    listed = await AtCoderContestsClient(http).fetch_upcoming()
 
+    upcoming = listed.contests
     assert upcoming, 'AtCoder announces its contests weeks ahead'
+    assert listed.unreadable == {}, 'every row of the upcoming table reads'
     assert len({contest.contest_id for contest in upcoming}) == len(upcoming)
     for contest in upcoming:
         assert re.fullmatch(r'[a-z0-9_-]+', contest.contest_id), contest
