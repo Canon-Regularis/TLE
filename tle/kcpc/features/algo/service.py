@@ -33,11 +33,22 @@ from datetime import datetime, time
 
 from tle.kcpc.core.clock import Clock
 from tle.kcpc.core.errors import KcpcUserError
-from tle.kcpc.core.ledger import Delivery, DeliveryLedger, DeliveryStatus
+from tle.kcpc.core.ledger import (
+    Delivery,
+    DeliveryLedger,
+    DeliveryRecord,
+    DeliveryStatus,
+)
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome, Publisher
+from tle.kcpc.core.publishing import (
+    RESEND,
+    PublishOutcome,
+    Publisher,
+    ResendDecision,
+    give_up,
+)
 from tle.kcpc.core.schedule import Monthly
-from tle.kcpc.core.settings import GuildSettingsRepo
+from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo
 from tle.kcpc.features.algo.catalog import ALGO_TOPICS, AlgoTopic
 from tle.kcpc.features.algo.repo import AlgoPick, AlgoRepo
 from tle.util import markdown
@@ -47,6 +58,9 @@ logger = logging.getLogger(__name__)
 # The feature's key: its settings, /kcpc algo and /notify algo go by it.
 ALGO = 'algo'
 ALGO_JOB = 'algo.post'
+# The prefix of a topic post's delivery key, by which the publisher finds
+# AlgoService.check_resend.
+KEY_PREFIX = 'algo'
 # The 1st of each month at noon, club time.
 POST_DAY = 1
 POST_TIME = time(12, 0)
@@ -123,7 +137,7 @@ class UnconfirmedPost(KcpcUserError):
 
 def post_key(pick: AlgoPick) -> str:
     """The delivery key of the post of ``pick``'s revision."""
-    return f'algo:{pick.guild_id}:{pick.month}:r{pick.revision}'
+    return f'{KEY_PREFIX}:{pick.guild_id}:{pick.month}:r{pick.revision}'
 
 
 def month_name(month: str) -> str:
@@ -176,6 +190,23 @@ class AlgoService:
         # Held for a whole run, so that the job, post-now and a reroll never
         # pick or post a server's topic at once.
         self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    async def check_resend(
+        self, records: Sequence[DeliveryRecord], settings: FeatureSettings
+    ) -> ResendDecision:
+        """Whether a topic post that may not have arrived is sent again: only
+        if its pick is still the month's current one. (A reroll waits until
+        the post is confirmed, so it can't change meanwhile.)
+        """
+        for record in records:
+            if record.subject_id is None:
+                return give_up('unknown')
+            pick = await self._repo.get(record.guild_id, record.subject_id)
+            if pick is None:
+                return give_up('gone')
+            if pick.revision != record.revision:
+                return give_up('replaced')
+        return RESEND
 
     @property
     def topics(self) -> tuple[AlgoTopic, ...]:
@@ -267,7 +298,7 @@ class AlgoService:
                 # Taken out of the catalog before its post went out: it can't
                 # be posted, so another topic takes its place.
                 pick = await self._repick(pick)
-            return await self._post(pick)
+            return await self._post(pick, slot)
 
     async def reroll(self, guild_id: int) -> PostResult:
         """Replace the guild's topic for this month with another, and post it.
@@ -289,7 +320,7 @@ class AlgoService:
                 return not_set_up
             revisions = await self._repo.revisions(guild_id, month)
             if not revisions:
-                return await self._post(await self._pick(guild_id, month, slot))
+                return await self._post(await self._pick(guild_id, month, slot), slot)
             pick = revisions[0]
             record = await self._ledger.get(post_key(pick))
             if record is not None and record.status is DeliveryStatus.CLAIMED:
@@ -315,7 +346,7 @@ class AlgoService:
                 stored.slug,
                 pick.slug,
             )
-            return await self._post(stored, replaced=pick)
+            return await self._post(stored, slot, replaced=pick)
 
     async def current(self, guild_id: int) -> AlgoPick | None:
         """The guild's topic for this month (the latest slot's), as members
@@ -464,9 +495,12 @@ class AlgoService:
         return stored
 
     async def _post(
-        self, pick: AlgoPick, *, replaced: AlgoPick | None = None
+        self, pick: AlgoPick, slot: datetime, *, replaced: AlgoPick | None = None
     ) -> PostResult:
-        """Post ``pick``'s topic, which mentions the feature's role.
+        """Post ``pick``'s topic, which mentions the feature's role, in the run
+        for ``slot``. It is out of date at the next slot after both: a pick
+        stored before the club's time zone moved the slot later is still the
+        month's.
 
         The post of a later revision, whether a reroll's or one posted after
         it, says which topic it replaces if members were shown one this
@@ -482,7 +516,7 @@ class AlgoService:
             kind=TOPIC,
             occurrence_start=pick.slot,
             revision=pick.revision,
-            expires_at=self._schedule.next_after(pick.slot),
+            expires_at=self._schedule.next_after(max(pick.slot, slot)),
         )
         earlier = [
             found

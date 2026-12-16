@@ -90,6 +90,9 @@ FOOTER = 'KCPC weekly problem'
 SUBJECT = 'weekly'
 PROBLEM = 'problem'
 SOLUTION = 'solution'
+# The prefix of the weekly posts' delivery keys, by which the publisher finds
+# their resend check: always_resend, as nothing changes a claimed post.
+KEY_PREFIX = 'weekly'
 MAX_QUEUED = 25  # the most problems a server may queue at once
 # Solutions of older problems that never went out are left alone: a week
 # that has been and gone has no use for them.
@@ -185,14 +188,14 @@ class WeeklyReport:
 
 def problem_key(guild_id: int, week: str) -> str:
     """The delivery key of the post of the guild's problem for ``week``."""
-    return f'weekly:{guild_id}:{PROBLEM}:{week}'
+    return f'{KEY_PREFIX}:{guild_id}:{PROBLEM}:{week}'
 
 
 def solution_key(guild_id: int, week: str) -> str:
     """The delivery key of the post of the solution of the guild's problem for
     ``week`` (the problem's week, not the week it is posted in).
     """
-    return f'weekly:{guild_id}:{SOLUTION}:{week}'
+    return f'{KEY_PREFIX}:{guild_id}:{SOLUTION}:{week}'
 
 
 class WeeklyService:
@@ -326,7 +329,7 @@ class WeeklyService:
                 except NoWeeklyProblem as exc:
                     exc.solutions = tuple(solutions)
                     raise
-            result = await self._post_problem(problem)
+            result = await self._post_problem(problem, slot)
             configured = result.outcome is not PublishOutcome.NOT_CONFIGURED
             return WeeklyReport(configured, tuple(solutions), result)
 
@@ -493,7 +496,11 @@ class WeeklyService:
         )
         return row if stored is None else stored
 
-    async def _post_problem(self, row: WeeklyProblem) -> PostResult:
+    async def _post_problem(self, row: WeeklyProblem, slot: datetime) -> PostResult:
+        """Post ``row``'s problem in the run for ``slot``. It is out of date at
+        the next slot after both: a row stored before the club's time zone
+        moved the slot later is still this week's.
+        """
         delivery = Delivery(
             key=problem_key(row.guild_id, row.week),
             guild_id=row.guild_id,
@@ -502,7 +509,7 @@ class WeeklyService:
             subject_id=row.week,
             kind=PROBLEM,
             occurrence_start=row.slot,
-            expires_at=self._schedule.next_after(row.slot),
+            expires_at=self._schedule.next_after(max(row.slot, slot)),
         )
         message = self._problem_post(row)
         result = await self._publisher.publish([delivery], message)

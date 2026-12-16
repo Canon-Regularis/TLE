@@ -304,6 +304,8 @@ async def catalog(clock: FakeClock) -> ProblemCatalog:
 def publisher(
     guild_settings: GuildSettingsRepo, ledger: DeliveryLedger
 ) -> FakePublisher:
+    # Without the clock: tests run past slots with the clock where it is, so
+    # their posts would have expired. A test of expiry gives it the clock.
     return FakePublisher(guild_settings, ledger)
 
 
@@ -879,6 +881,37 @@ class TestRunGuild:
 
         assert report.solutions == ()
         assert report.problem == PostResult(first, PublishOutcome.ALREADY_HANDLED, None)
+        assert keys(publisher) == [problem_key(GUILD, '2026-10-09')]
+
+    async def test_a_retry_after_the_slot_moves_later_posts_the_weeks_problem(
+        self,
+        service: WeeklyService,
+        make_service: Callable[..., WeeklyService],
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        repo: WeeklyRepo,
+        clock: FakeClock,
+    ) -> None:
+        # London, then New York: Friday noon moves from 11:00 to 16:00 UTC. Its
+        # post isn't out of date then, though the stored slot's next one is.
+        new_york = zone('America/New_York')
+        publisher.clock = clock
+        await set_up(guild_settings, GUILD, 'codeforces:medium:any')
+        await clock.advance_to(friday(9))
+        publisher.undeliverable_next()
+        await service.run_guild(GUILD, friday(9))
+        first = await row_of(repo, friday(9))
+        later = datetime(2026, 10, 9, 12, 0, tzinfo=new_york)
+        await clock.advance_to(later)
+
+        moved = make_service(schedule=Weekly(FRIDAY, POST_TIME, new_york))
+        report = await moved.run_guild(GUILD, later)
+
+        assert report.problem is not None
+        assert (report.problem.row, report.problem.outcome) == (
+            first,
+            PublishOutcome.SENT,
+        )
         assert keys(publisher) == [problem_key(GUILD, '2026-10-09')]
 
     async def test_the_default_rotation_follows_the_calendar(

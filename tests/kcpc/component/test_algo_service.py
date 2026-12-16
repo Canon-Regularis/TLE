@@ -16,6 +16,7 @@ import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, TypeVar, cast
 
 import pytest
@@ -27,10 +28,10 @@ from tle.kcpc.core.db import Database
 from tle.kcpc.core.errors import KcpcUserError
 from tle.kcpc.core.ledger import Delivery, DeliveryLedger, DeliveryStatus
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome
+from tle.kcpc.core.publishing import RESEND, PublishOutcome, give_up
 from tle.kcpc.core.schedule import Monthly
 from tle.kcpc.core.scheduler import JobStatus, ScheduledJob, Scheduler
-from tle.kcpc.core.settings import GuildSettingsRepo
+from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo
 from tle.kcpc.core.timeutil import from_epoch, zone
 from tle.kcpc.features.algo.catalog import AlgoTopic, Level, topic
 from tle.kcpc.features.algo.repo import AlgoPick, AlgoRepo
@@ -111,6 +112,8 @@ class Recorded(FirstChoice):
 def publisher(
     guild_settings: GuildSettingsRepo, ledger: DeliveryLedger
 ) -> FakePublisher:
+    # Without the clock: tests run past slots with the clock where it is, so
+    # their posts would have expired. A test of expiry gives it the clock.
     return FakePublisher(guild_settings, ledger)
 
 
@@ -766,6 +769,32 @@ class TestRunSlot:
         before = await service.run_guild(GUILD, november - 30 * MINUTE)
         assert before.pick is not None and before.pick.month == '2026-10'
         assert before.outcome is PublishOutcome.ALREADY_HANDLED
+
+    async def test_a_retry_after_the_slot_moves_later_posts_the_months_topic(
+        self,
+        make_service: Callable[..., AlgoService],
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        repo: AlgoRepo,
+        clock: FakeClock,
+    ) -> None:
+        # London, then New York: noon on the 1st moves from 12:00 to 17:00 UTC.
+        # Its post isn't out of date then, though the stored slot's next one is.
+        new_york = zone('America/New_York')
+        publisher.clock = clock
+        await set_up(guild_settings)
+        await clock.advance_to(first(11))
+        publisher.undeliverable_next()
+        await make_service().run_guild(GUILD, first(11))
+        picked = await pick_of(repo, '2026-11')
+        later = datetime(2026, 11, 1, 12, 0, tzinfo=new_york)
+        await clock.advance_to(later)
+
+        moved = make_service(schedule=Monthly(POST_DAY, POST_TIME, new_york))
+        retried = await moved.run_guild(GUILD, later)
+
+        assert retried == PostResult(picked, PublishOutcome.SENT, None)
+        assert keys(publisher) == [key('2026-11')]
 
     async def test_a_month_is_the_slots_month_in_club_time(
         self,
@@ -1442,3 +1471,31 @@ async def last_slot(db: Database) -> datetime | None:
         'SELECT last_slot FROM job_state WHERE job = ?', (ALGO_JOB,)
     )
     return None if seconds is None else from_epoch(seconds)
+
+
+# Resending a topic post that may not have arrived.
+
+
+def topic_record(month: str, revision: int) -> Any:
+    """What check_resend reads of a topic post's record."""
+    return SimpleNamespace(guild_id=GUILD, subject_id=month, revision=revision)
+
+
+async def test_a_topic_post_is_resent_only_for_the_months_current_pick(
+    service: AlgoService, repo: AlgoRepo
+) -> None:
+    month = '2026-11'
+    await repo.create(
+        AlgoPick(GUILD, month, first(11), 'topic-0', revision=0, picked_at=NOW)
+    )
+
+    assert await service.check_resend([topic_record(month, 0)], FeatureSettings()) == (
+        RESEND
+    )
+    await repo.reroll(GUILD, month, 'topic-1', NOW)
+    assert await service.check_resend(
+        [topic_record(month, 0)], FeatureSettings()
+    ) == give_up('replaced')
+    assert await service.check_resend(
+        [topic_record('2026-12', 0)], FeatureSettings()
+    ) == give_up('gone')
