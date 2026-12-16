@@ -5,7 +5,6 @@
 """
 
 import logging
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from tle.config import Settings
@@ -19,6 +18,7 @@ from tle.kcpc.core.ledger import DeliveryLedger
 from tle.kcpc.core.reminders import ReminderEngine
 from tle.kcpc.core.scheduler import Scheduler
 from tle.kcpc.core.settings import FeatureRegistry, GuildSettingsRepo
+from tle.util.shutdown import Step, run_steps
 
 logger = logging.getLogger(__name__)
 
@@ -53,22 +53,23 @@ class KcpcServices:
     # Empty until the features that keep handles load.
     handles: HandleRegistry = field(default_factory=HandleRegistry)
 
-    async def shutdown(self) -> None:
-        """Stop the jobs, then close the HTTP client, then the database.
+    async def shutdown(self) -> bool:
+        """Stop the jobs, then close the HTTP client, then the database; whether
+        every step finished.
 
-        Jobs go first because they use the other two. A step that fails is
-        logged and the later steps still run. Idempotent.
+        Jobs go first because they use the other two. A step that fails, or
+        runs out of time (see ``run_steps``), is logged and the later steps
+        still run. Idempotent.
         """
-        steps: tuple[tuple[str, Callable[[], Awaitable[None]]], ...] = (
-            ('stop the scheduler', self.scheduler.stop),
-            ('close the HTTP client', self.http.close),
-            ('close the database', self.db.close),
+        return await run_steps(
+            (
+                Step('stop the scheduler', self.scheduler.stop),
+                Step('close the HTTP client', self.http.close),
+                Step('close the database', self.db.close),
+            ),
+            logger=logger,
+            what='KCPC shutdown',
         )
-        for description, step in steps:
-            try:
-                await step()
-            except Exception:
-                logger.exception('KCPC shutdown: could not %s', description)
 
 
 def get_services(bot: object) -> KcpcServices:

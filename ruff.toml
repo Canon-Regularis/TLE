@@ -9,7 +9,8 @@ extend-exclude = [
 ]
 
 [lint]
-select = ["E", "F", "W", "I", "B"]
+# RUF006: a task the event loop alone holds can vanish part way.
+select = ["E", "F", "W", "I", "B", "RUF006"]
 ignore = [
     "B904",  # Within an except clause, raise exceptions with raise ... from err
 ]

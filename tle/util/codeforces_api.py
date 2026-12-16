@@ -432,6 +432,16 @@ async def initialize() -> None:
     _session = aiohttp.ClientSession()
 
 
+async def close() -> None:
+    """Close the session that ``initialize`` opened. Closing again does
+    nothing.
+    """
+    global _session
+    session, _session = _session, None
+    if session is not None:
+        await session.close()
+
+
 def _bool_to_str(value: bool) -> str:
     if isinstance(value, bool):
         return 'true' if value else 'false'

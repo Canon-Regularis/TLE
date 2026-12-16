@@ -166,9 +166,11 @@ everything.
   spoiler stays hidden in the repost. Deleting a message deletes its reposts,
   unless admins switch that off with `/starboard follow_deletes on:False`.
 - **The bot owner's commands.** `;meta guilds` sends the list of the bot's
-  servers by direct message, never to a channel; `;meta kill` stops the bot;
-  `;meta backup` copies the databases now (see §6); `;cache …` reloads the
-  Codeforces caches that every server shares.
+  servers by direct message, never to a channel; `;meta kill` stops the bot,
+  even if part of it fails to close; `;meta backup` copies the databases now
+  (see §6); `;meta tasks` shows the bot's background tasks, such as the cache
+  updates: when each next runs, when it last ran, and its failures; `;cache …`
+  reloads the Codeforces caches that every server shares.
 
 ### KCPC club features
 
@@ -717,8 +719,8 @@ server's admins choose its bot channels and its staff channel with
 - Staff are moderators, developers, admins and the bot owner.
 - Being the bot owner doesn't make you an admin, nor does being an admin make
   you the bot owner. The owner's commands concern every server the bot is in:
-  `;meta kill`, `;meta guilds`, `;meta backup`, `;cache …` and the club
-  contests (`/kcpc contests add`, `settime`, `remove` and `sync`). They work
+  `;meta kill`, `;meta guilds`, `;meta backup`, `;meta tasks`, `;cache …` and
+  the club contests (`/kcpc contests add`, `settime`, `remove` and `sync`). They work
   in any channel, for the owner alone; the club contest commands also need the
   owner to be an admin of the server they are used in (Manage Server or the
   `TLE_ADMIN` role).

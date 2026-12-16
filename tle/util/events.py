@@ -159,9 +159,19 @@ class Listener:
         self.func = func
         self.lock = asyncio.Lock() if with_lock else None
         self.logger = logging.getLogger(self.__class__.__name__)
+        # The runs going on: the event loop keeps only a weak reference to a
+        # task, so one that nothing else holds could vanish part way.
+        self._runs: set[asyncio.Task[None]] = set()
 
     def trigger(self, event: Event) -> None:
-        asyncio.create_task(self._trigger(event))
+        run = asyncio.create_task(self._trigger(event), name=f'listener:{self.name}')
+        self._runs.add(run)
+        run.add_done_callback(self._runs.discard)
+
+    async def idle(self) -> None:
+        """Wait until no run of the listener is going on."""
+        while self._runs:
+            await asyncio.wait(set(self._runs))
 
     async def _trigger(self, event: Event) -> None:
         try:

@@ -89,9 +89,26 @@ can still stop the bot: an error in the `tle.kcpc.core` modules that `config.py`
 and `__main__.py` import, an invalid `KCPC_TIMEZONE`, and a slash command that
 Discord refuses.
 
-`TLEBot.close` stops the backups, KCPC, the OAuth server, `user.db`, `cache.db`
-and the connection, in that order. `--nodb` replaces `user.db` with a stand-in, and turns
-KCPC off.
+`TLEBot.close` runs these steps, in order:
+
+1. TLE's tasks (`tasks.stop_all`) and the presence task
+2. the daily copies (up to 15 seconds for a copy in progress, which is never
+   cancelled; one still running then ends with the process, and its `.partial` file
+   never counts as a copy)
+3. KCPC's services (up to 15 seconds)
+4. the OAuth server
+5. the Discord connection, which unloads the cogs
+6. the Codeforces connection
+7. `user.db`, then `cache.db`
+
+Each step has a time limit, 5 seconds unless said otherwise (`tle/util/shutdown.py`).
+A step that fails or runs out of time is logged, and the others still run. So the
+close ends within a minute, inside the 70 seconds Docker gives the bot. If a step
+failed, the process ends at once with code 1: a database left open would keep it
+running. An error that ended the bot's run, such as a failed start, is logged
+first. A second call, or discord.py's own exit, waits for the same close.
+`;meta kill` ends the process even if the close fails or hangs. `--nodb` replaces
+`user.db` with a stand-in, and turns KCPC off.
 
 ### A command
 
@@ -243,6 +260,8 @@ which each of the three link paths reports.
 | Runs on | a delay or an event | slots in the club's time zone |
 | State | in memory | in memory; `weekly.post` and `algo.post` record their last slot |
 | After downtime | some tasks catch up from the databases | a persistent job runs its latest missed slot, if not too late |
+| After an error | a failed run waits for its next run; a failed wait is tried again after 1 minute, doubling to 30 | a handler retries within its grace; an unexpected error pauses the job a minute |
+| Status | `;meta tasks`: next run, last run, failures, last error | `/kcpc status`, the same |
 
 ## 2. Reasons
 
@@ -274,6 +293,8 @@ which each of the three link paths reports.
 | A copy of a database is made with SQLite's backup call, checked, then renamed (#20) | A copy of the file alone misses what is still in its `-wal` file, and a copy cut short must never count | A file named `<name>.<time>.bak` is whole. Restoring moves the old `-wal` aside, as SQLite would apply it to the restored file |
 | Cogs listen from `cog_load`, rank updates catch up for 48 hours, and each server's is claimed first (#28) | The caches send their first events before `on_ready`, and a contest's rating changes are sent once | A rank update cut short is not done again: `/roleupdate now` finishes it. A server the bot joined after a contest was rated is passed over |
 | `;remind` keeps its own timers, checked, kept by time and retried, rather than moving to KCPC's reminder engine (#29) | The move needs a contest source over TLE's cache, and every server's settings moved from `user.db` to KCPC's | No record of sends: a restart forgets them, and a timed-out send retried minutes later can post twice. "One reminder system" stays open |
+| The bot closes in steps, each within a time limit (#31) | A close that stopped at its first failure left the bot connected, part of it closed, and `;meta kill` never exited | A step that fails or hangs costs at most its limit; the process then ends with code 1 |
+| A task's wait that fails is tried again, and `stop()` waits for the task to end (#31) | A failed wait ended a task with no trace, and a monitor stopped and started again found itself still running | `;meta tasks` shows each task's failures and last error |
 | A problem is one per contest and index, but solved by its name (#30) | Problems of one name in different contests are different, and the list kept only one of each name | A member who solved one problem of a name isn't offered another of it: never a solved problem, at the cost of a few unsolved ones |
 | Marking who left skips a server that is unavailable or not chunked, and refuses to mark at least 10 handles, and more than half, inactive at once (#27) | A member list that only partly loaded makes members who are there look gone | `mark_active_members` reactivates and deactivates in one transaction; only `/_updatestatus force:true` passes the limit |
 

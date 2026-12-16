@@ -214,10 +214,13 @@ class OAuthServer:
         logger.info('OAuth callback server listening on port %d', self.port)
 
     async def stop(self) -> None:
-        if self._runner:
-            await self._runner.cleanup()
-        if self._session:
-            await self._session.close()
+        # The session closes even if the server fails to.
+        try:
+            if self._runner:
+                await self._runner.cleanup()
+        finally:
+            if self._session:
+                await self._session.close()
 
     async def _handle_callback(self, request: web.Request) -> web.Response:
         from tle import constants

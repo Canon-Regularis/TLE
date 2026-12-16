@@ -16,6 +16,7 @@ from yarl import URL
 from tle.util import codeforces_api as cf
 from tle.util.oauth import (
     OAuthPending,
+    OAuthServer,
     OAuthStateStore,
     _describe,
     build_auth_url,
@@ -246,3 +247,17 @@ class TestDescribe:
             "ContentTypeError: 502, message='Attempt to decode JSON with unexpected"
             " mimetype: text/html', url='https://codeforces.com/oauth/token'"
         )
+
+
+class TestOAuthServerStop:
+    async def test_the_session_closes_even_if_the_server_fails_to(self):
+        server = OAuthServer(MagicMock(), OAuthStateStore(), port=0)
+        server._runner = MagicMock()
+        server._runner.cleanup = AsyncMock(side_effect=OSError('port busy'))
+        server._session = MagicMock()
+        server._session.close = AsyncMock()
+
+        with pytest.raises(OSError):
+            await server.stop()
+
+        server._session.close.assert_awaited_once_with()
