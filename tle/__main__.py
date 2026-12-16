@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import logging
 import os
+import sys
 from logging.handlers import TimedRotatingFileHandler
 from os import environ
 from typing import TYPE_CHECKING, Any
@@ -22,10 +23,27 @@ from tle.config import Settings
 from tle.kcpc.core.backups import Backups
 from tle.kcpc.core.clock import SystemClock
 from tle.kcpc.core.errors import ConfigError, MigrationError
-from tle.util import codeforces_common as cf_common, db, discord_common
+from tle.util import (
+    codeforces_api as cf,
+    codeforces_common as cf_common,
+    db,
+    discord_common,
+    shutdown,
+    tasks,
+)
 
 if TYPE_CHECKING:
     from tle.kcpc.services import KcpcServices
+
+logger = logging.getLogger(__name__)
+
+# The time the backups and KCPC each have to stop as the bot closes; every
+# other step has shutdown.STEP_TIME_LIMIT. The backups wait for a copy in
+# progress rather than cancel it: one that takes longer is left running, and
+# ends with the process (its .partial file is removed by the next copy). KCPC's
+# own steps each have STEP_TIME_LIMIT.
+BACKUPS_STOP_TIME_LIMIT = 15.0
+KCPC_SHUTDOWN_TIME_LIMIT = 15.0
 
 
 def setup() -> None:
@@ -98,7 +116,17 @@ class TLEBot(commands.Bot):
     # The user database, which cf_common.initialize attaches to the bot.
     user_db: Any
 
-    def __init__(self, nodb: bool, settings: Settings, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        nodb: bool,
+        settings: Settings,
+        *,
+        exit_on_failed_close: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """``exit_on_failed_close``: if a step of ``close`` fails, end the
+        process at once, with code 1, as it would otherwise keep running.
+        """
         super().__init__(
             # /help, from the Help cog, takes the place of discord.py's help.
             help_command=None,
@@ -130,6 +158,13 @@ class TLEBot(commands.Bot):
         self.add_listener(discord_common.bot_error_handler, name='on_command_error')
         self._started = False
         self._presence_task: asyncio.Task[None] | None = None
+        # The close, once begun, and whether its every step finished.
+        self._exit_on_failed_close = exit_on_failed_close
+        self._shutdown: asyncio.Task[None] | None = None
+        self.closed_cleanly: bool | None = None
+        # The error that ended the bot's run, if one did, such as a failed
+        # start: logged before a hard exit, which would lose it.
+        self._exit_error: BaseException | None = None
 
     async def get_context(
         self,
@@ -313,23 +348,94 @@ class TLEBot(commands.Bot):
             )
 
     async def close(self) -> None:
-        # First, while the databases are still open: a copy in progress ends.
+        """Close the bot in steps that don't depend on each other (see
+        ``_close_steps``), each within a time limit: one that fails or runs
+        out of time is logged, and the rest still run. Calling it again, or
+        while it runs, waits for the same close.
+        """
+        if self._shutdown is None:
+            # discord.py begins the close itself after a fatal error, such as
+            # a gateway close for a reset token, from the block that handles
+            # it: kept for the log, as a hard exit would lose it.
+            handling = sys.exc_info()[1]
+            if handling is not None and not isinstance(
+                handling, asyncio.CancelledError
+            ):
+                self._exit_error = handling
+            self._shutdown = asyncio.create_task(self._shut_down(), name='TLE close')
+        await asyncio.shield(self._shutdown)
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: object,
+    ) -> None:
+        # discord.py's own waits only for its part of a close begun
+        # elsewhere, such as by ;meta kill: the rest of it would be cancelled
+        # as the event loop ends. This waits for every step.
+        if (
+            exc is not None
+            and self._exit_error is None
+            and not isinstance(exc, asyncio.CancelledError)
+        ):
+            self._exit_error = exc
+        await self.close()
+
+    async def _shut_down(self) -> None:
+        self.closed_cleanly = await shutdown.run_steps(
+            self._close_steps(), logger=logger, what='Shutdown'
+        )
+        if not self.closed_cleanly and self._exit_on_failed_close:
+            # What is still open, such as a database's thread, would keep the
+            # process running.
+            if self._exit_error is not None:
+                # Nothing else will report it.
+                logger.error('The bot stopped on this error', exc_info=self._exit_error)
+            logger.error('The bot did not close cleanly, so it exits now.')
+            shutdown.hard_exit(1)
+
+    def _close_steps(self) -> list[shutdown.Step]:
+        """The steps of ``close``, in order: TLE's tasks; the backups and
+        KCPC, while the databases are still open, so that a copy in progress
+        can end; the OAuth server; the Discord connection, which unloads the
+        cogs; the Codeforces connection; then the databases.
+        """
+        steps = [shutdown.Step("stop TLE's tasks", self._stop_tasks)]
         if self.backups is not None:
-            await self.backups.stop()
+            steps.append(
+                shutdown.Step(
+                    'stop the backups', self.backups.stop, BACKUPS_STOP_TIME_LIMIT
+                )
+            )
         if self.kcpc is not None:
-            await self.kcpc.shutdown()
+            steps.append(
+                shutdown.Step(
+                    'shut KCPC down', self.kcpc.shutdown, KCPC_SHUTDOWN_TIME_LIMIT
+                )
+            )
         if self.oauth_server is not None:
-            await self.oauth_server.stop()
+            steps.append(shutdown.Step('stop the OAuth server', self.oauth_server.stop))
+        steps.append(shutdown.Step('close the Discord connection', super().close))
+        steps.append(shutdown.Step('close the Codeforces connection', cf.close))
         try:
             user_db = getattr(self, 'user_db', None)
-            if user_db is not None:
-                await user_db.close()
+            close_user_db = None if user_db is None else user_db.close
         except db.DatabaseDisabledError:
-            pass
+            close_user_db = None  # --nodb
+        if close_user_db is not None:
+            steps.append(shutdown.Step('close user.db', close_user_db))
         cf_cache = getattr(self, 'cf_cache', None)
         if cf_cache is not None:
-            await cf_cache.conn.close()
-        await super().close()
+            steps.append(shutdown.Step('close cache.db', cf_cache.conn.close))
+        return steps
+
+    async def _stop_tasks(self) -> None:
+        presence = self._presence_task
+        if presence is not None and not presence.done():
+            presence.cancel()
+            await asyncio.wait({presence})
+        await tasks.stop_all()
 
 
 def main() -> None:
@@ -361,6 +467,7 @@ def main() -> None:
     bot = TLEBot(
         nodb=args.nodb,
         settings=settings,
+        exit_on_failed_close=True,
         command_prefix=commands.when_mentioned_or(';'),
         intents=intents,
     )

@@ -50,14 +50,17 @@ async def initialize(bot: Any, nodb: bool) -> None:
     cache_db = db.CacheDbConn(str(constants.CACHE_DB_FILE_PATH))
     try:
         await cache_db.connect()
+        cf_cache = CacheSystem(cache_db)
+        # It reads the caches from disk, which can fail, or be cut short by a
+        # stop, too.
+        await cf_cache.run()
     except BaseException:
-        # Not yet the bot's, so its close() wouldn't reach it, and the
-        # connection's thread would keep the process alive.
+        # Not yet the bot's, so its close() wouldn't reach them, and the
+        # connections' threads would keep the process alive.
+        await cache_db.close()  # nothing to do if it never opened
         if not nodb:
             await user_db.close()
         raise
-    cf_cache = CacheSystem(cache_db)
-    await cf_cache.run()
 
     # Attach services to bot for cog access via self.bot
     bot.user_db = user_db
