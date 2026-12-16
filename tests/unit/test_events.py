@@ -204,9 +204,10 @@ class TestEventSystem:
             await asyncio.sleep(0.02)
             es.dispatch(ContestListRefresh, [42])
 
-        asyncio.create_task(dispatch_later())
+        dispatching = asyncio.create_task(dispatch_later())
         event = await es.wait_for(ContestListRefresh, timeout=1.0)
         assert event.contests == [42]
+        await dispatching
 
     async def test_wait_for_timeout(self):
         es = EventSystem()
@@ -372,3 +373,38 @@ class TestSubscription:
 
         assert (await waiting).contests == [1]
         await asyncio.wait_for(heard.wait(), 1)
+
+
+class TestListenerRuns:
+    async def test_each_run_is_kept_until_it_ends(self):
+        # The event loop keeps only a weak reference to a task: once, nothing
+        # else held a listener's run.
+        release = asyncio.Event()
+        ran = []
+
+        async def handler(event):
+            await release.wait()
+            ran.append(event.contests)
+
+        lst = Listener('test', ContestListRefresh, handler)
+        lst.trigger(ContestListRefresh([1]))
+        lst.trigger(ContestListRefresh([2]))
+        await asyncio.sleep(0)
+
+        assert len(lst._runs) == 2
+        assert all(not run.done() for run in lst._runs)
+        release.set()
+        await asyncio.wait_for(lst.idle(), 5)
+        assert lst._runs == set()
+        assert sorted(ran) == [[1], [2]]
+
+    async def test_a_run_that_fails_is_let_go_too(self, caplog):
+        async def handler(event):
+            raise ValueError('boom')
+
+        lst = Listener('test', ContestListRefresh, handler)
+        lst.trigger(ContestListRefresh([]))
+
+        await asyncio.wait_for(lst.idle(), 5)
+        assert lst._runs == set()
+        assert 'Exception in listener `test`.' in caplog.text
