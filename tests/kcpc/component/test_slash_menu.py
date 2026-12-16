@@ -185,6 +185,7 @@ REMOVED = frozenset(
         'meta kill',
         'meta guilds',
         'meta backup',
+        'meta tasks',
     }
 )
 # What /help and /access look like whatever else is switched off.

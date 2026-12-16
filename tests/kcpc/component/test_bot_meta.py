@@ -232,6 +232,7 @@ async def test_tle_s_admins_get_no_reply_from_the_bot_owner_s_commands(
         ';meta guilds',
         ';meta kill',
         ';meta backup',
+        ';meta tasks',
         ';cache',
         ';cache contests',
     ):

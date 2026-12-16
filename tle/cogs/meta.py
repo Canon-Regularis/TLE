@@ -1,16 +1,24 @@
 import asyncio
+import logging
 import os
 import subprocess
 import sys
 import textwrap
 import time
 from collections.abc import Iterable
+from datetime import datetime
+from typing import TYPE_CHECKING
 
 import discord
 from discord.ext import commands
 
-from tle.util import markdown
+from tle.util import discord_common, markdown, shutdown
 from tle.util.codeforces_common import pretty_time_format
+
+if TYPE_CHECKING:
+    from tle.util.tasks import TaskStatus
+
+logger = logging.getLogger(__name__)
 
 # The replies of meta git and meta guilds, besides what they show.
 GIT_FAILED_TEXT = "Couldn't read the bot's git history."
@@ -21,6 +29,10 @@ NO_BACKUPS_TEXT = (
     'start (see the log).'
 )
 NO_DATABASE_FILES_TEXT = 'There is no database file to back up.'
+NO_TASKS_TEXT = 'No task has started yet.'
+# How long ;meta kill lets the bot close before it ends the process anyway, in
+# seconds: longer than the bot's own close steps take at most.
+KILL_TIME_LIMIT = 90.0
 # How long the reply that a direct message failed stays, in seconds.
 NO_DM_DELETE_AFTER = 20.0
 # How long each git command may take, in seconds.
@@ -73,6 +85,40 @@ def git_history() -> str | None:
         return None
 
 
+def _when(moment: datetime | None) -> str:
+    return 'never' if moment is None else discord.utils.format_dt(moment, 'R')
+
+
+def _describe_task(status: 'TaskStatus') -> list[str]:
+    """What ;meta tasks says of a task: what it does now, its last run, its
+    failures in a row and its last error.
+    """
+    phase = status.phase.value
+    if phase == 'running':
+        state = f'Running since {_when(status.running_since)}'
+    elif phase == 'waiting' and status.next_run is not None:
+        state = f'Next run {_when(status.next_run)}'
+    elif phase == 'waiting' and status.waits_for is not None:
+        state = f'Runs on the next {markdown.code(status.waits_for)}'
+    elif phase == 'waiting':
+        state = 'Waiting'
+    elif phase == 'retrying':
+        state = f'Its wait failed: it waits again {_when(status.next_run)}'
+    elif phase == 'stopped':
+        state = 'Stopped'
+    else:
+        state = 'Ended unexpectedly: see the log'
+    lines = [
+        state,
+        f'Last run: {_when(status.last_run)}',
+        f'Failures: {status.failures}',
+    ]
+    if status.last_error is not None:
+        error = discord_common.fit(status.last_error, 300)
+        lines.append(f'Last error: {markdown.code(error)}')
+    return lines
+
+
 def _code_blocks(lines: Iterable[str]) -> list[str]:
     """``lines`` in code blocks, as few as Discord's limit on a message allows;
     a line too long for a block of its own is cut short.
@@ -107,10 +153,29 @@ class Meta(commands.Cog):
     async def kill(self, ctx: commands.Context) -> None:
         """Shut the bot down, in every server. Under Docker Compose it then
         starts again, so this restarts it. To stop it for good, use
-        `docker compose stop`.
+        `docker compose stop`. If part of the bot fails to close, it is
+        logged and the bot still stops.
         """
-        await ctx.send('Shutting down...')
-        await self.bot.close()
+        # Within a time limit too: Discord may be what fails.
+        await shutdown.run_steps(
+            [
+                shutdown.Step(
+                    'say that the bot shuts down',
+                    lambda: ctx.send('Shutting down...'),
+                )
+            ],
+            logger=logger,
+            what=';meta kill',
+        )
+        closed = await shutdown.run_steps(
+            [shutdown.Step('close the bot', self.bot.close, KILL_TIME_LIMIT)],
+            logger=logger,
+            what=';meta kill',
+        )
+        if not closed or getattr(self.bot, 'closed_cleanly', True) is False:
+            # What is still open, such as a database's thread, would keep the
+            # process running.
+            shutdown.hard_exit(1)
         sys.exit(0)
 
     @meta.command(brief='Check that the bot is up, and how fast it answers')
@@ -181,6 +246,34 @@ class Meta(commands.Cog):
                     f'{markdown.code(str(result.error))}'
                 )
         await ctx.send('\n'.join(lines) or NO_DATABASE_FILES_TEXT)
+
+    @meta.command(
+        name='tasks', brief="Show the bot's background tasks and how they are doing"
+    )
+    async def tasks_(self, ctx: commands.Context) -> None:
+        """Show each of TLE's background tasks, such as the updates of the
+        Codeforces caches: whether it runs or waits, when it next runs, when it
+        last ran, how many times in a row it has failed, and its last error.
+        KCPC's jobs are on /kcpc status.
+        """
+        # Here, not at the top: tasks can't be imported before
+        # codeforces_common, which brings the caches in.
+        from tle.util import tasks
+
+        statuses = tasks.statuses()
+        if not statuses:
+            await ctx.send(NO_TASKS_TEXT)
+            return
+        pages = discord_common.embed_pages(
+            discord.Embed(title='Tasks'),
+            (
+                (f'Task {markdown.code(status.name)}', _describe_task(status))
+                for status in statuses
+            ),
+            discord.Embed,
+        )
+        for batch in discord_common.embed_batches(pages):
+            await ctx.send(embeds=batch)
 
     @meta.command(brief="Send you a direct message listing the bot's servers")
     async def guilds(self, ctx: commands.Context) -> None:

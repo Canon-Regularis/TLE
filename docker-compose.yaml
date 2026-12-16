@@ -16,10 +16,12 @@ services:
     # Python runs as PID 1 here with no SIGTERM handler, so it ignores Docker's
     # default stop signal until the SIGKILL at the end of the grace period.
     # SIGINT makes asyncio cancel the bot's main task, so TLEBot.close() runs:
-    # the backups stop, KCPC shuts down, then TLE's databases, then the
-    # gateway connection.
+    # TLE's tasks stop, then the backups, KCPC, the OAuth server, the gateway
+    # connection, the Codeforces connection and TLE's databases. Each step has
+    # a time limit (the backups and KCPC 15 s, the others 5 s), so even if
+    # every one hangs the close ends within 60 s, inside the grace period.
     stop_signal: SIGINT
-    stop_grace_period: 30s
+    stop_grace_period: 70s
 
     logging:
       driver: json-file

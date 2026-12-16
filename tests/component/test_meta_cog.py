@@ -6,6 +6,8 @@ check has let the command run, with a real context of a prefix or a slash
 command whose replies are recorded. git and Discord are mocked.
 """
 
+import asyncio
+import logging
 import subprocess
 import threading
 from collections.abc import Callable
@@ -19,6 +21,7 @@ import pytest
 from discord.ext import commands
 from discord.ext.commands.view import StringView
 
+from tle.cogs import meta
 from tle.cogs.meta import (
     GIT_FAILED_TEXT,
     GIT_TIMEOUT,
@@ -28,10 +31,13 @@ from tle.cogs.meta import (
     NO_DATABASE_FILES_TEXT,
     NO_DM_DELETE_AFTER,
     NO_DM_TEXT,
+    NO_TASKS_TEXT,
     Meta,
     git_history,
 )
 from tle.kcpc.core.backups import Copy, CopyResult
+from tle.util import shutdown, tasks as tle_tasks
+from tle.util.tasks import TaskPhase, TaskStatus
 
 # Real snowflakes are 64-bit, so use big ones.
 OWNER_ID = 1_400_000_000_000_000_009
@@ -43,6 +49,7 @@ COMMANDS = (
     'meta uptime',
     'meta guilds',
     'meta backup',
+    'meta tasks',
 )
 NOW = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
 # What git answers to meta git's two commands.
@@ -341,3 +348,245 @@ async def test_kill_says_so_and_stops_the_bot(cog: Meta, bot: MagicMock) -> None
     assert stopped.value.code == 0
     ctx.send.assert_awaited_once_with('Shutting down...')
     bot.close.assert_awaited_once_with()
+
+
+@pytest.fixture
+def hard_exits(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The codes the process would end with at once; each ends the test's
+    command as SystemExit would.
+    """
+    exits: list[int] = []
+
+    def hard_exit(code: int) -> None:
+        exits.append(code)
+        raise SystemExit(code)
+
+    monkeypatch.setattr(shutdown, 'hard_exit', hard_exit)
+    return exits
+
+
+async def test_kill_ends_the_process_when_the_close_fails(
+    cog: Meta, bot: MagicMock, hard_exits: list[int], caplog: pytest.LogCaptureFixture
+) -> None:
+    # Once, the error went to the command's error handler, and the bot stayed
+    # up, part of it closed.
+    bot.close.side_effect = RuntimeError('database is locked')
+
+    with pytest.raises(SystemExit) as stopped:
+        await Meta.kill.callback(cog, make_context(bot, slash=False))
+
+    assert (stopped.value.code, hard_exits) == (1, [1])
+    [record] = [r for r in caplog.records if r.name == 'tle.cogs.meta']
+    assert (record.levelno, record.getMessage()) == (
+        logging.ERROR,
+        ';meta kill: could not close the bot',
+    )
+    assert record.exc_info is not None
+
+
+async def test_kill_ends_the_process_when_the_close_hangs(
+    cog: Meta,
+    bot: MagicMock,
+    hard_exits: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(meta, 'KILL_TIME_LIMIT', 0.05)
+
+    async def hang() -> None:
+        await asyncio.Event().wait()
+
+    bot.close.side_effect = hang
+
+    # In the test's own task: SystemExit from another would end the event loop.
+    with pytest.raises(SystemExit):
+        await Meta.kill.callback(cog, make_context(bot, slash=False))
+
+    assert hard_exits == [1]
+    assert ';meta kill: could not close the bot within 0.05 seconds' in caplog.text
+
+
+async def test_kill_ends_the_process_when_part_of_the_bot_did_not_close(
+    cog: Meta, bot: MagicMock, hard_exits: list[int]
+) -> None:
+    # The bot logged which step failed; a database left open would keep the
+    # process running.
+    bot.closed_cleanly = False
+
+    with pytest.raises(SystemExit):
+        await Meta.kill.callback(cog, make_context(bot, slash=False))
+
+    assert hard_exits == [1]
+    bot.close.assert_awaited_once_with()
+
+
+async def hang_forever(*args: object, **kwargs: object) -> None:
+    await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    'failure',
+    [
+        discord.HTTPException(MagicMock(status=500, reason='Server Error'), 'boom'),
+        # Discord out of reach: not an HTTPException.
+        OSError('Cannot connect to host discord.com'),
+        hang_forever,
+    ],
+    ids=['refused', 'unreachable', 'stalled'],
+)
+async def test_kill_still_stops_the_bot_when_it_cannot_say_so(
+    cog: Meta,
+    bot: MagicMock,
+    hard_exits: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: object,
+) -> None:
+    monkeypatch.setattr(shutdown, 'STEP_TIME_LIMIT', 0.05)
+    ctx = make_context(bot, slash=False)
+    ctx.send.side_effect = failure  # type: ignore[attr-defined]
+
+    with pytest.raises(SystemExit) as stopped:
+        await Meta.kill.callback(cog, ctx)
+
+    assert (stopped.value.code, hard_exits) == (0, [])
+    bot.close.assert_awaited_once_with()
+    assert ';meta kill: could not say that the bot shuts down' in caplog.text
+
+
+# meta tasks
+
+
+def task_status(name: str, phase: TaskPhase, **fields: Any) -> TaskStatus:
+    values: dict[str, Any] = {
+        'next_run': None,
+        'waits_for': None,
+        'running_since': None,
+        'last_run': None,
+        'failures': 0,
+        'last_error': None,
+    }
+    values.update(fields)
+    return TaskStatus(name=name, phase=phase, **values)
+
+
+def relative(moment: datetime) -> str:
+    return f'<t:{int(moment.timestamp())}:R>'
+
+
+@pytest.mark.parametrize(
+    ('status', 'state'),
+    [
+        (
+            task_status('A', TaskPhase.RUNNING, running_since=NOW),
+            f'Running since {relative(NOW)}',
+        ),
+        (
+            task_status('A', TaskPhase.WAITING, next_run=NOW),
+            f'Next run {relative(NOW)}',
+        ),
+        (
+            task_status('A', TaskPhase.WAITING, waits_for='ContestListRefresh'),
+            'Runs on the next `ContestListRefresh`',
+        ),
+        (task_status('A', TaskPhase.WAITING), 'Waiting'),
+        (
+            task_status('A', TaskPhase.RETRYING, next_run=NOW),
+            f'Its wait failed: it waits again {relative(NOW)}',
+        ),
+        (task_status('A', TaskPhase.STOPPED), 'Stopped'),
+        (task_status('A', TaskPhase.ENDED), 'Ended unexpectedly: see the log'),
+    ],
+    ids=['running', 'timed', 'event', 'waiting', 'retrying', 'stopped', 'ended'],
+)
+def test_each_task_says_what_it_does_now(status: TaskStatus, state: str) -> None:
+    assert meta._describe_task(status) == [state, 'Last run: never', 'Failures: 0']
+
+
+def test_a_task_that_failed_says_when_it_last_ran_and_why() -> None:
+    status = task_status(
+        'A',
+        TaskPhase.WAITING,
+        next_run=NOW,
+        last_run=NOW,
+        failures=3,
+        last_error='OSError: ' + 'x' * 400,
+    )
+
+    lines = meta._describe_task(status)
+
+    assert lines[1:3] == [f'Last run: {relative(NOW)}', 'Failures: 3']
+    # Cut to 300 characters, in code.
+    assert lines[3].startswith('Last error: `OSError: xxx')
+    assert len(lines[3]) < len('Last error: ') + 310
+
+
+async def test_tasks_shows_each_task_s_status(
+    cog: Meta, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statuses = [
+        task_status('ContestCacheUpdate', TaskPhase.WAITING, next_run=NOW),
+        task_status(
+            'RanklistCacheUpdate',
+            TaskPhase.WAITING,
+            waits_for='ContestListRefresh',
+            last_run=NOW,
+            failures=1,
+            last_error='OSError: down',
+        ),
+    ]
+    monkeypatch.setattr(tle_tasks, 'statuses', lambda: statuses)
+    ctx = make_context(bot, slash=False)
+
+    await Meta.tasks_.callback(cog, ctx)
+
+    [embed] = ctx.send.await_args.kwargs['embeds']  # type: ignore[attr-defined]
+    assert embed.title == 'Tasks'
+    assert [(field.name, field.value) for field in embed.fields] == [
+        (
+            'Task `ContestCacheUpdate`',
+            f'Next run {relative(NOW)}\nLast run: never\nFailures: 0',
+        ),
+        (
+            'Task `RanklistCacheUpdate`',
+            'Runs on the next `ContestListRefresh`\n'
+            f'Last run: {relative(NOW)}\nFailures: 1\nLast error: `OSError: down`',
+        ),
+    ]
+
+
+async def test_tasks_says_when_none_has_started(
+    cog: Meta, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tle_tasks, 'statuses', lambda: [])
+    ctx = make_context(bot, slash=False)
+
+    await Meta.tasks_.callback(cog, ctx)
+
+    ctx.send.assert_awaited_once_with(NO_TASKS_TEXT)  # type: ignore[attr-defined]
+
+
+async def test_many_tasks_fit_discord_s_limits(
+    cog: Meta, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statuses = [
+        task_status(
+            f'Task{number:02}',
+            TaskPhase.STOPPED,
+            failures=number,
+            last_error='ValueError: ' + 'y' * 500,
+        )
+        for number in range(40)
+    ]
+    monkeypatch.setattr(tle_tasks, 'statuses', lambda: statuses)
+    ctx = make_context(bot, slash=False)
+
+    await Meta.tasks_.callback(cog, ctx)
+
+    messages = [call.kwargs['embeds'] for call in ctx.send.await_args_list]  # type: ignore[attr-defined]
+    embeds = [embed for message in messages for embed in message]
+    assert len(messages) > 1
+    assert all(sum(len(embed) for embed in message) <= 6000 for message in messages)
+    assert all(len(embed.fields) <= 25 for embed in embeds)
+    shown = [field.name for embed in embeds for field in embed.fields]
+    assert shown == [f'Task `Task{number:02}`' for number in range(40)]

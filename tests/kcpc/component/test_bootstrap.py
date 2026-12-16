@@ -50,6 +50,7 @@ from tle.kcpc.features.workshops.settings import (
     WorkshopSettings,
 )
 from tle.kcpc.services import KcpcServices, get_services
+from tle.util import shutdown
 
 GUILD_ID = 1_100_000_000_000_000_001
 CHANNEL_ID = 1_200_000_000_000_000_001
@@ -60,8 +61,8 @@ LATEST_SCHEMA = ALL_MIGRATIONS[-1].version
 SHUTDOWN_TIMEOUT = 10
 
 
-async def shut_down(services: KcpcServices) -> None:
-    await asyncio.wait_for(services.shutdown(), SHUTDOWN_TIMEOUT)
+async def shut_down(services: KcpcServices) -> bool:
+    return await asyncio.wait_for(services.shutdown(), SHUTDOWN_TIMEOUT)
 
 
 @pytest.fixture
@@ -524,3 +525,28 @@ def test_get_services_without_running_services_raises(bot: object) -> None:
         KcpcDisabledError, match='KCPC features are not available right now.'
     ):
         get_services(bot)
+
+
+async def test_a_hung_shutdown_step_is_logged_and_the_rest_still_run(
+    monkeypatch: pytest.MonkeyPatch,
+    services: KcpcServices,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Once, a step that hung held up the rest, and the bot's close with them.
+    monkeypatch.setattr(shutdown, 'STEP_TIME_LIMIT', 0.5)
+    close = services.http.close
+
+    async def hang() -> None:
+        await close()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(services.http, 'close', hang)
+
+    with caplog.at_level(logging.ERROR, logger=SERVICES_LOGGER):
+        assert not await shut_down(services)
+
+    assert await is_closed(services.db)
+    (record,) = [r for r in caplog.records if r.name == SERVICES_LOGGER]
+    assert record.getMessage() == (
+        'KCPC shutdown: could not close the HTTP client within 0.5 seconds'
+    )
