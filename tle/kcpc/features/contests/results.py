@@ -66,10 +66,21 @@ from typing import Protocol
 
 from tle.kcpc.core.clock import Clock
 from tle.kcpc.core.errors import ExternalServiceError, KcpcUserError
-from tle.kcpc.core.ledger import Delivery, DeliveryLedger, DeliveryStatus
+from tle.kcpc.core.ledger import (
+    Delivery,
+    DeliveryLedger,
+    DeliveryRecord,
+    DeliveryStatus,
+)
 from tle.kcpc.core.messages import DESCRIPTION_LIMIT, OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome, Publisher
-from tle.kcpc.core.settings import GuildSettingsRepo
+from tle.kcpc.core.publishing import (
+    RESEND,
+    PublishOutcome,
+    Publisher,
+    ResendDecision,
+    give_up,
+)
+from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo
 from tle.kcpc.core.timeutil import describe_duration, from_epoch
 from tle.kcpc.features.contests.reminders import FOOTER, SUBJECT, platform_line
 from tle.kcpc.features.contests.repo import ContestRepo, StoredContest
@@ -170,9 +181,14 @@ async def _no_changes(contest_id: int) -> Sequence[cf.RatingChange]:
     return ()
 
 
+# The prefix of a results post's delivery key, by which the publisher finds
+# ContestResults.check_resend.
+RESULTS_PREFIX = 'results'
+
+
 def results_key(guild_id: int, platform: str, external_id: str) -> str:
     """The delivery key of the post of a contest's results in the guild."""
-    return f'results:{guild_id}:{platform}:{external_id}'
+    return f'{RESULTS_PREFIX}:{guild_id}:{platform}:{external_id}'
 
 
 class ContestResults:
@@ -376,6 +392,21 @@ class ContestResults:
         changes = await self._codeforces_changes(contest.id)
         if changes:  # none until Codeforces publishes them, or ever if unrated
             await self.report_codeforces(contest, changes)
+
+    async def check_resend(
+        self, records: Sequence[DeliveryRecord], settings: FeatureSettings
+    ) -> ResendDecision:
+        """Whether a results post that may not have arrived is sent again: only
+        while the server still wants results, of the contest's platform.
+        """
+        wanted = contest_settings(settings)
+        if not wanted.results_posts:
+            return give_up('results-off')
+        for record in records:
+            platform = (record.subject_id or '').partition(':')[0]
+            if platform not in wanted.platforms:
+                return give_up('platform-off')
+        return RESEND
 
     async def _interested_guilds(self, platform: str) -> list[int]:
         """The servers that want the results of the platform's contests.

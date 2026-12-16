@@ -67,6 +67,7 @@ from tle.kcpc.features.contests.repo import ContestRepo, SourceState, StoredCont
 from tle.kcpc.features.contests.results import (
     RESULTS_INTERVAL,
     RESULTS_JOB,
+    RESULTS_PREFIX,
     ContestResults,
 )
 from tle.kcpc.features.contests.results_repo import CODEFORCES, ResultRepo
@@ -272,6 +273,14 @@ class KcpcContests(KcpcCog):
         self._unloaded = False
         self._nest_subcommands()
         services.reminders.register(self._reminders)
+        try:
+            services.resend_checks.register(
+                CONTESTS, RESULTS_PREFIX, self._results.check_resend
+            )
+        except BaseException:
+            # Such as another's check for results: it stays.
+            services.reminders.unregister(CONTESTS)
+            raise
         added: list[str] = []
         try:
             if not attach_admin_group(self.bot, self.contests_admin):
@@ -289,6 +298,7 @@ class KcpcContests(KcpcCog):
             self._stop_listening()
             # Detaching a group that isn't attached does nothing.
             detach_admin_group(self.bot, self.contests_admin)
+            services.resend_checks.unregister(CONTESTS, RESULTS_PREFIX)
             services.reminders.unregister(CONTESTS)
             raise
 
@@ -307,6 +317,7 @@ class KcpcContests(KcpcCog):
             await services.scheduler.remove(sync_job_name(source.name))
         await services.scheduler.remove(RESULTS_JOB)
         self._stop_listening()
+        services.resend_checks.unregister(CONTESTS, RESULTS_PREFIX)
         services.reminders.unregister(CONTESTS)
         detach_admin_group(self.bot, self.contests_admin)
 
