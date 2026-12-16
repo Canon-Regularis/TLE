@@ -306,6 +306,7 @@ which each of the three link paths reports.
 | The bot closes in steps, each within a time limit (#31) | A close that stopped at its first failure left the bot connected, part of it closed, and `;meta kill` never exited | A step that fails or hangs costs at most its limit; the process then ends with code 1 |
 | A task's wait that fails is tried again, and `stop()` waits for the task to end (#31) | A failed wait ended a task with no trace, and a monitor stopped and started again found itself still running | `;meta tasks` shows each task's failures and last error |
 | A post is resent only after a search that could find it, and only if its feature's check still wants it (#32) | An empty history was read as a post not sent, and a bot without Read Message History sees only empty histories, so posts went out twice; old text was resent for features turned off or events that had moved | A post that can't be checked waits until it expires, then counts as lost. `;algo reroll` waits until this month's post is checked. A grouped reminder with one changed occurrence is given up whole |
+| A listing that can't be read, but whose ID can, counts as listed and unchanged (#33) | Adapters dropped a contest or workshop with a garbled time, so three reads later it was announced as cancelled while its site still listed it; and a few malformed answers (a time out of range, a charset such as `base64`, deeply nested JSON) raised errors other than `ExternalServiceError`, which a sync doesn't record as a failed read | It is never moved, reinstated or added from such a listing: a cancelled one stays cancelled, and a new one waits until it can be read. The first unreadable listing of each ID warns in the log channel, once per process |
 | A problem is one per contest and index, but solved by its name (#30) | Problems of one name in different contests are different, and the list kept only one of each name | A member who solved one problem of a name isn't offered another of it: never a solved problem, at the cost of a few unsolved ones |
 | Marking who left skips a server that is unavailable or not chunked, and refuses to mark at least 10 handles, and more than half, inactive at once (#27) | A member list that only partly loaded makes members who are there look gone | `mark_active_members` reactivates and deactivates in one transaction; only `/_updatestatus force:true` passes the limit |
 
@@ -384,6 +385,9 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
   a key with a new prefix waits until it expires unless a check is registered for it.
 - **A reminder revision means one start and one state.** If a source uses it again,
   the new post counts as already made.
+- **An adapter must report every ID it lists but can't read** (its `unreadable`), and
+  catch whatever reading one entry raises. An entry it drops silently counts as
+  missing, and three missing reads announce it as cancelled.
 - **Event waits are one-shot.** An event sent while its task is running is missed.
 - **`tasks`, `codeforces_common` and `cache` import each other.** Import `tasks`
   lazily in `discord_common`.

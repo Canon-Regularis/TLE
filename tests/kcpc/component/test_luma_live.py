@@ -30,11 +30,13 @@ async def test_a_public_calendar_fetches_and_parses() -> None:
     http = HttpClient(user_agent=DEFAULT_HTTP_USER_AGENT, clock=SystemClock())
     client = LumaCalendarClient(http, tz=zone('Europe/London'))
     try:
-        events = await client.fetch(PUBLIC_CALENDAR_ID)
+        feed = await client.fetch(PUBLIC_CALENDAR_ID)
     finally:
         await http.close()
 
+    events = feed.events
     assert events, 'a busy public calendar lists events'
+    assert feed.unreadable == {}, 'every event of the feed reads'
     assert len({event.luma_id for event in events}) == len(events)
     for event in events:
         assert event.luma_id.startswith(('evt-', 'calev-')), event

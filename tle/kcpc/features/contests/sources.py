@@ -134,10 +134,11 @@ class AtCoderSource:
                     end=contest.end,
                     url=contest.url,
                 )
-                for contest in listed
+                for contest in listed.contests
                 if contest.end > now
             ],
             complete=True,
+            unreadable=listed.unreadable,
         )
 
 
@@ -246,7 +247,7 @@ class ClistSource:
             self._resource, event_regex=self._event_regex
         )
         contests: list[ContestInfo] = []
-        for contest in listed:
+        for contest in listed.contests:
             if not is_contest(contest.name, self._not_contests):
                 logger.debug(
                     'Skipping %s event %r (clist.by ID %d), which is not a contest',
@@ -258,7 +259,7 @@ class ClistSource:
             contests.append(
                 ContestInfo(
                     platform=self._platform,
-                    external_id=f'clist-{contest.clist_id}',
+                    external_id=clist_external_id(contest.clist_id),
                     name=contest.name,
                     start=contest.start,
                     start_date=None,
@@ -266,7 +267,16 @@ class ClistSource:
                     url=contest.url,
                 )
             )
-        return SourceSnapshot(contests, complete=self._complete)
+        unreadable = {
+            clist_external_id(clist_id): why
+            for clist_id, why in listed.unreadable.items()
+        }
+        return SourceSnapshot(contests, complete=self._complete, unreadable=unreadable)
+
+
+def clist_external_id(clist_id: int) -> str:
+    """The ID that a contest listed by clist.by is stored under: 'clist-123'."""
+    return f'clist-{clist_id}'
 
 
 def is_contest(name: str, not_contests: Iterable[str]) -> bool:

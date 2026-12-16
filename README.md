@@ -257,7 +257,9 @@ minutes after it was last listed (about half an hour; `/kcpc workshops sync`
 can't hurry this). If more than half of four or more upcoming workshops vanish
 at once, as a glitch at Luma would look, the bot still applies the rest of the
 calendar at once, but counts the missing ones as cancelled only after six reads
-over at least 50 minutes (about an hour).
+over at least 50 minutes (about an hour). A workshop the calendar still lists
+but the bot can't read, such as one with a garbled start, is kept as it was
+and never counts as missing; the log channel gets a warning the first time.
 
 Members can use:
 
@@ -304,6 +306,11 @@ counts as cancelled once three reads in a row have missed it, the last at least
 drops contests from its list as they start. ICPC contests, the regionals and
 the World Finals, are never cancelled this way, because the bot reads only some
 ICPC contests; the bot owner can still move one with `/kcpc contests settime`.
+A contest that a site still lists but the bot can't read, such as one with a
+garbled start time, is kept as it was and never counts as missing; the log
+channel gets a warning the first time. If the bot can read none of a site's
+contests, the whole read counts as failed instead, and the log channel hears of
+it after three failed reads in a row.
 
 CodeChef, LeetCode, TopCoder and the ICPC World Finals come from clist.by,
 which lists the contests of many sites, once `CLIST_USERNAME` and

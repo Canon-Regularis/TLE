@@ -15,7 +15,7 @@ resources, at ``resource/`` beside ``API_URL``, tells the two apart.
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
 from urllib.parse import urljoin, urlsplit
@@ -68,46 +68,77 @@ class ClistContest:
         object.__setattr__(self, 'end', end)
 
 
+@dataclass(frozen=True)
+class ClistListing:
+    """A site's contests as clist.by lists them, by start.
+
+    ``unreadable`` has the contests listed with an ID but otherwise unreadable,
+    by clist.by ID, each with why: clist.by still lists them, so they aren't
+    gone.
+    """
+
+    contests: tuple[ClistContest, ...]
+    unreadable: Mapping[int, str] = field(default_factory=dict)
+
+
+class _UnreadableContest(Exception):
+    """An object of the contest list that can't be read, and why.
+
+    ``clist_id`` is its ID, if it has one that can be read.
+    """
+
+    def __init__(self, clist_id: int | None, why: str) -> None:
+        super().__init__(why)
+        self.clist_id = clist_id
+        self.why = why
+
+
 def parse_contest(data: object) -> ClistContest | None:
     """The contest in one object of clist.by's contest list, or None.
 
     None, logged at DEBUG, for an object missing any of id, event, start, end
     and href, or with one that can't be read: an ID that isn't an integer, a
-    blank name, a time that isn't ISO 8601, an end that isn't after the start,
-    or a link that isn't an absolute http(s) URL. A time with no zone is UTC.
+    blank name, a time that isn't ISO 8601 or is out of range, an end that
+    isn't after the start, or a link that isn't an absolute http(s) URL. A
+    time with no zone is UTC.
+    """
+    try:
+        return _read_contest(data)
+    except _UnreadableContest as exc:
+        _log_skip(data, exc.why)
+        return None
+
+
+def _log_skip(data: object, why: str) -> None:
+    """Log at DEBUG that the contest object ``data`` is skipped, and why."""
+    raw_id = data.get('id') if isinstance(data, dict) else None
+    logger.debug('Skipping a clist.by contest (id %r): %s', raw_id, why)
+
+
+def _read_contest(data: object) -> ClistContest:
+    """The contest in one object of clist.by's contest list, as
+    ``parse_contest`` reads it; ``_UnreadableContest`` if it can't be read.
     """
     if not isinstance(data, dict):
-        logger.debug('Skipping a clist.by contest that is a %s', type(data).__name__)
-        return None
+        raise _UnreadableContest(None, f'it is a {type(data).__name__}')
+    clist_id = _id_of(data)
     missing = [key for key in _REQUIRED if data.get(key) is None]
     if missing:
-        logger.debug(
-            'Skipping clist.by contest %r, which has no %s',
-            data.get('id'),
-            ', '.join(missing),
-        )
-        return None
-    clist_id = data['id']
+        raise _UnreadableContest(clist_id, f'it has no {", ".join(missing)}')
     name = _text(data['event'])
     start = _utc_time(data['start'])
     end = _utc_time(data['end'])
     url = _web_url(data['href'])
     if (
-        # bool is a subclass of int, but true is no ID.
-        not isinstance(clist_id, int)
-        or isinstance(clist_id, bool)
+        clist_id is None
         or not name
         or start is None
         or end is None
         or end <= start
         or url is None
     ):
-        logger.debug(
-            'Skipping clist.by contest %r, which can not be read: %r',
-            clist_id,
-            {key: data[key] for key in _REQUIRED},
-        )
-        return None
+        fields = {key: data[key] for key in _REQUIRED}
+        raise _UnreadableContest(clist_id, f'it can not be read: {fields!r}')
     return ClistContest(
         clist_id=clist_id,
         resource=_text(data.get('resource')),
@@ -131,13 +162,16 @@ class ClistClient:
 
     async def upcoming(
         self, resource: str, *, event_regex: str | None = None
-    ) -> list[ClistContest]:
+    ) -> ClistListing:
         """The contests of ``resource`` (a host, such as 'codechef.com') that
         haven't ended, by start.
 
         With ``event_regex``, only those whose name matches it, ignoring case.
         A contest that can't be read is left out (see ``parse_contest``), and
-        so is a second listing of one. Raises ``ExternalServiceError`` if
+        so is a second listing of one; one left out that has an ID, and no
+        listing that can be read, is in ``unreadable``. An object that trips up
+        the reading in any other way costs only itself. Raises
+        ``ExternalServiceError`` if
         clist.by can't be reached, refuses the key, or sends a list that can't
         be read or that doesn't end within 5 pages. It raises as well, rather
         than return no contests, if the list has contests but none that can be
@@ -154,6 +188,7 @@ class ClistClient:
         if event_regex is not None:
             params['event__iregex'] = event_regex
         contests: dict[int, ClistContest] = {}
+        unreadable: dict[int, str] = {}
         listed = 0  # the objects in the list, whether they can be read or not
         url = API_URL
         query: Mapping[str, str] | None = params
@@ -161,8 +196,22 @@ class ClistClient:
             objects, next_page = _read_page(await self._get(url, query))
             listed += len(objects)
             for item in objects:
-                contest = parse_contest(item)
-                if contest is None:
+                try:
+                    contest = _read_contest(item)
+                except _UnreadableContest as exc:
+                    _log_skip(item, exc.why)
+                    if exc.clist_id is not None:
+                        unreadable.setdefault(exc.clist_id, exc.why)
+                    continue
+                # Untrusted input: whatever else it raises costs only itself.
+                except Exception:
+                    logger.debug(
+                        'Skipping a clist.by contest that could not be read',
+                        exc_info=True,
+                    )
+                    clist_id = _id_of(item)
+                    if clist_id is not None:
+                        unreadable.setdefault(clist_id, 'it could not be read')
                     continue
                 if contest.clist_id in contests:
                     logger.debug('clist.by listed contest %d twice', contest.clist_id)
@@ -172,7 +221,16 @@ class ClistClient:
             if next_page is None or not objects:
                 if not contests:
                     await self._check_no_contests(resource, listed)
-                return sorted(contests.values(), key=lambda c: (c.start, c.clist_id))
+                return ClistListing(
+                    tuple(
+                        sorted(contests.values(), key=lambda c: (c.start, c.clist_id))
+                    ),
+                    {
+                        clist_id: why
+                        for clist_id, why in unreadable.items()
+                        if clist_id not in contests
+                    },
+                )
             # The link has the query in it, with the offset of the next page.
             url, query = _next_page_url(next_page), None
         logger.debug('clist.by lists more than %d pages for %s', _MAX_PAGES, resource)
@@ -276,16 +334,39 @@ def _utc_time(value: object) -> datetime | None:
         text = f'{text[:-1]}+00:00'
     try:
         moment = datetime.fromisoformat(text)
-    except ValueError:
+        if moment.tzinfo is None:
+            return moment.replace(tzinfo=UTC)
+        return moment.astimezone(UTC)
+    # Not ISO 8601, or near year 1 or 9999, where moving to UTC leaves
+    # datetime's range.
+    except (OverflowError, ValueError):
         return None
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=UTC)
-    return moment.astimezone(UTC)
+
+
+def _id_of(data: object) -> int | None:
+    """The contest's clist.by ID, if ``data`` has one that is an integer."""
+    if not isinstance(data, dict):
+        return None
+    clist_id = data.get('id')
+    # bool is a subclass of int, but true is no ID.
+    if isinstance(clist_id, int) and not isinstance(clist_id, bool):
+        return clist_id
+    return None
 
 
 def _text(value: object) -> str:
-    """``value`` trimmed if it is a string, else ''."""
-    return value.strip() if isinstance(value, str) else ''
+    """``value`` trimmed if it is a string of valid Unicode, else ''.
+
+    JSON can escape a lone surrogate ("\\ud800"), which no database or
+    message can hold.
+    """
+    if not isinstance(value, str):
+        return ''
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return ''
+    return value.strip()
 
 
 def _web_url(value: object) -> str | None:

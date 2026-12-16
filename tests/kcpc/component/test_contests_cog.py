@@ -73,7 +73,11 @@ from tle.kcpc.features.contests.sources import (
     IcpcSource,
 )
 from tle.kcpc.features.contests.sync import SourceSnapshot
-from tle.kcpc.platforms.atcoder.contests import AtCoderContest, AtCoderContestsClient
+from tle.kcpc.platforms.atcoder.contests import (
+    AtCoderContest,
+    AtCoderContestsClient,
+    AtCoderUpcoming,
+)
 from tle.kcpc.platforms.atcoder.profile import AtCoderProfile
 from tle.kcpc.platforms.icpc import IcpcClient, IcpcContest
 from tle.kcpc.services import KcpcServices
@@ -238,8 +242,8 @@ class FakeSites:
         self.fetched: list[str] = []
         self.profiles = FakeProfiles()
 
-    async def fetch_upcoming(self) -> list[AtCoderContest]:
-        return self._answer('atcoder', list(self.atcoder))
+    async def fetch_upcoming(self) -> AtCoderUpcoming:
+        return self._answer('atcoder', AtCoderUpcoming(tuple(self.atcoder)))
 
     async def fetch(self, code: str) -> IcpcContest | None:
         return self._answer(code, self.icpc.get(code))

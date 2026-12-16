@@ -103,8 +103,18 @@ def upcoming_page(*rows: str) -> str:
 
 def parse_one(contest_row: str) -> AtCoderContest:
     """The one contest of an upcoming table with ``contest_row``."""
-    [contest] = parse_upcoming(upcoming_page(contest_row))
+    [contest] = read_upcoming(upcoming_page(contest_row))
     return contest
+
+
+def read_upcoming(html: str) -> list[AtCoderContest]:
+    """The contests that ``parse_upcoming`` reads in ``html``."""
+    return list(parse_upcoming(html).contests)
+
+
+async def fetched(client: AtCoderContestsClient) -> list[AtCoderContest]:
+    """The contests that ``client.fetch_upcoming`` reads."""
+    return list((await client.fetch_upcoming()).contests)
 
 
 def ids(found: list[AtCoderContest]) -> list[str]:
@@ -193,7 +203,7 @@ EXPECTED_FIXTURE_CONTESTS = [
 class TestTheFixturePage:
     def test_parses_to_exactly_these_contests(self) -> None:
         # Not the ongoing, permanent, daily or recent contests.
-        assert parse_upcoming(fixture_page()) == EXPECTED_FIXTURE_CONTESTS
+        assert read_upcoming(fixture_page()) == EXPECTED_FIXTURE_CONTESTS
 
     def test_is_marked_up_like_atcoders_page(self) -> None:
         # Guards the fixture: an editor or a git setting could quietly change
@@ -208,13 +218,13 @@ class TestTheFixturePage:
 
     def test_crlf_line_endings_read_the_same(self) -> None:
         crlf = fixture_page().replace('\n', '\r\n')
-        assert parse_upcoming(crlf) == EXPECTED_FIXTURE_CONTESTS
+        assert read_upcoming(crlf) == EXPECTED_FIXTURE_CONTESTS
 
     def test_without_its_upcoming_table_it_has_no_upcoming_contests(self) -> None:
         html = fixture_page()
         start = html.index(f'<div id="{UPCOMING}">')
         end = html.index('<div id="contest-table-daily">')
-        assert parse_upcoming(html[:start] + html[end:]) == []
+        assert read_upcoming(html[:start] + html[end:]) == []
 
 
 class TestRows:
@@ -323,7 +333,7 @@ class TestRows:
         assert found.url == f'https://atcoder.jp/contests/{contest_id}'
 
     def test_rows_keep_the_pages_order(self) -> None:
-        found = parse_upcoming(
+        found = read_upcoming(
             upcoming_page(
                 row('abc479', start='2026-10-11 21:00:00+0900'),
                 row('abc478', start='2026-10-03 21:00:00+0900'),
@@ -335,7 +345,7 @@ class TestRows:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         caplog.set_level(logging.DEBUG, logger=LOGGER)
-        found = parse_upcoming(
+        found = read_upcoming(
             upcoming_page(
                 row('abc478', 'First'),
                 row('arc231', 'AtCoder Regular Contest 231'),
@@ -360,7 +370,7 @@ class TestRows:
             table('contest-table-daily', row('awc0172')),
             table('contest-table-recent', row('abc477')),
         )
-        assert ids(parse_upcoming(html)) == ['abc478']
+        assert ids(read_upcoming(html)) == ['abc478']
 
     @pytest.mark.parametrize(
         'html',
@@ -378,11 +388,11 @@ class TestRows:
         ids=['single', 'unquoted-id', 'all-single', 'unquoted', 'upper-case'],
     )
     def test_any_attribute_quoting_reads_the_same(self, html: str) -> None:
-        assert parse_upcoming(html) == [parse_one(row())]
+        assert read_upcoming(html) == [parse_one(row())]
 
     def test_end_tags_that_html_lets_pages_leave_out(self) -> None:
         unclosed = row().replace('</td>', '').replace('</tr>', '')
-        found = parse_upcoming(upcoming_page(unclosed, unclosed.replace('478', '479')))
+        found = read_upcoming(upcoming_page(unclosed, unclosed.replace('478', '479')))
         assert ids(found) == ['abc478', 'abc479']
 
     def test_a_section_ends_with_its_own_end_tag(self) -> None:
@@ -395,7 +405,7 @@ class TestRows:
             + row('abc477')
             + '</table></div>'
         )
-        assert ids(parse_upcoming(html)) == ['abc478']
+        assert ids(read_upcoming(html)) == ['abc478']
 
 
 UNREADABLE_ROWS = {
@@ -430,12 +440,12 @@ UNREADABLE_ROWS = {
 class TestUnreadableRows:
     @pytest.mark.parametrize('bad_row', UNREADABLE_ROWS.values(), ids=UNREADABLE_ROWS)
     def test_are_skipped(self, bad_row: str) -> None:
-        found = parse_upcoming(upcoming_page(bad_row, row('arc231')))
+        found = read_upcoming(upcoming_page(bad_row, row('arc231')))
         assert ids(found) == ['arc231']
 
     def test_are_logged_at_debug(self, caplog: pytest.LogCaptureFixture) -> None:
         caplog.set_level(logging.DEBUG, logger=LOGGER)
-        parse_upcoming(upcoming_page(*UNREADABLE_ROWS.values(), row('arc231')))
+        read_upcoming(upcoming_page(*UNREADABLE_ROWS.values(), row('arc231')))
         levels = [r.levelno for r in caplog.records if r.name == LOGGER]
         assert levels == [logging.DEBUG] * len(UNREADABLE_ROWS)
 
@@ -443,7 +453,7 @@ class TestUnreadableRows:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         caplog.set_level(logging.DEBUG, logger=LOGGER)
-        assert ids(parse_upcoming(upcoming_page(row()))) == ['abc478']
+        assert ids(read_upcoming(upcoming_page(row()))) == ['abc478']
         assert [r for r in caplog.records if r.name == LOGGER] == []
 
     def test_a_table_of_only_unreadable_rows_is_an_unreadable_list(self) -> None:
@@ -451,7 +461,128 @@ class TestUnreadableRows:
         # make every AtCoder contest look cancelled.
         html = upcoming_page(UNREADABLE_ROWS['no-offset'], UNREADABLE_ROWS['dash'])
         with pytest.raises(ExternalServiceError, match=UNREADABLE):
+            read_upcoming(html)
+
+
+# The unreadable rows that link no contest; the others link abc478.
+UNLINKED = ['no-link', 'no-contest-link', 'other-site', 'bad-link']
+LINKED_ROWS = {
+    key: bad_row for key, bad_row in UNREADABLE_ROWS.items() if key not in UNLINKED
+}
+
+
+class TestUnreadableContests:
+    """A row that links a contest but can't be read otherwise is reported:
+    AtCoder still lists that contest, so it isn't gone."""
+
+    @pytest.mark.parametrize('bad_row', LINKED_ROWS.values(), ids=LINKED_ROWS)
+    def test_a_row_linking_a_contest_is_reported(self, bad_row: str) -> None:
+        listed = parse_upcoming(upcoming_page(bad_row, row('arc231')))
+
+        assert ids(list(listed.contests)) == ['arc231']
+        assert list(listed.unreadable) == ['abc478']
+
+    def test_says_what_could_not_be_read(self) -> None:
+        html = upcoming_page(
+            row('abc478', start='2026-10-03 21:00:00'),
+            row('arc231', duration='-'),
+            row('agc080'),
+        )
+        assert parse_upcoming(html).unreadable == {
+            'abc478': "its start time '2026-10-03 21:00:00' could not be read",
+            'arc231': "its duration '-' could not be read",
+        }
+
+    @pytest.mark.parametrize('key', UNLINKED)
+    def test_a_row_linking_no_contest_is_not_reported(self, key: str) -> None:
+        listed = parse_upcoming(upcoming_page(UNREADABLE_ROWS[key], row('arc231')))
+        assert listed.unreadable == {}
+
+    @pytest.mark.parametrize('readable_first', [True, False])
+    def test_a_contest_also_in_a_readable_row_is_not_reported(
+        self, readable_first: bool
+    ) -> None:
+        rows = [row('abc478'), row('abc478', duration='-')]
+        if not readable_first:
+            rows.reverse()
+        listed = parse_upcoming(upcoming_page(*rows))
+
+        assert ids(list(listed.contests)) == ['abc478']
+        assert listed.unreadable == {}
+
+    def test_the_first_reason_for_a_contest_is_kept(self) -> None:
+        html = upcoming_page(
+            row('abc478', duration='-'), row('abc478', start=''), row('arc231')
+        )
+        assert parse_upcoming(html).unreadable == {
+            'abc478': "its duration '-' could not be read"
+        }
+
+    def test_a_short_row_reports_the_contest_it_links_anywhere(self) -> None:
+        # Without its start cell, the name cell comes first.
+        short = row('abc478').split('</td>\n', 1)[1]
+        html = upcoming_page('<tr>\n' + short, row('arc231'))
+
+        assert parse_upcoming(html).unreadable == {'abc478': 'it has 3 cell(s)'}
+
+    def test_a_readable_page_reports_none(self) -> None:
+        assert parse_upcoming(fixture_page()).unreadable == {}
+
+
+class TestRowsThatTripUpTheReading:
+    """Whatever else goes wrong with a row costs only that row."""
+
+    @pytest.fixture
+    def trip_on_abc478(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        read_start = contests._start_time
+
+        def start_time(text: str) -> datetime | None:
+            if text.startswith('2000-'):
+                raise RuntimeError('tripped')
+            return read_start(text)
+
+        monkeypatch.setattr(contests, '_start_time', start_time)
+
+    @pytest.mark.usefixtures('trip_on_abc478')
+    def test_only_that_row_is_skipped_and_its_contest_reported(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger=LOGGER)
+        html = upcoming_page(
+            row('abc478', start='2000-01-01 21:00:00+0900'), row('arc231')
+        )
+
+        listed = parse_upcoming(html)
+
+        assert ids(list(listed.contests)) == ['arc231']
+        assert listed.unreadable == {'abc478': 'its row could not be read'}
+        [record] = [r for r in caplog.records if r.name == LOGGER]
+        assert record.levelno == logging.DEBUG
+        assert record.exc_info is not None
+
+    @pytest.mark.usefixtures('trip_on_abc478')
+    def test_a_table_of_only_such_rows_is_an_unreadable_list(self) -> None:
+        html = upcoming_page(row('abc478', start='2000-01-01 21:00:00+0900'))
+        with pytest.raises(ExternalServiceError, match=UNREADABLE):
             parse_upcoming(html)
+
+    def test_a_page_that_trips_up_the_parser_is_an_unreadable_list(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        error = AssertionError('tripped')
+
+        def feed(self: object, data: str) -> None:
+            raise error
+
+        monkeypatch.setattr(contests._ContestListParser, 'feed', feed)
+        caplog.set_level(logging.DEBUG, logger=LOGGER)
+
+        with pytest.raises(ExternalServiceError, match=UNREADABLE) as excinfo:
+            parse_upcoming(fixture_page())
+        assert excinfo.value.__cause__ is error
+        assert [r.levelno for r in caplog.records if r.name == LOGGER] == [
+            logging.DEBUG
+        ]
 
 
 class TestPagesWithoutUpcomingContests:
@@ -460,10 +591,10 @@ class TestPagesWithoutUpcomingContests:
             table('contest-table-permanent', row('practice')),
             table('contest-table-recent', row('abc477')),
         )
-        assert parse_upcoming(html) == []
+        assert read_upcoming(html) == []
 
     def test_an_upcoming_table_without_rows(self) -> None:
-        assert parse_upcoming(upcoming_page()) == []
+        assert read_upcoming(upcoming_page()) == []
 
     @pytest.mark.parametrize(
         'html',
@@ -496,7 +627,7 @@ class TestPagesWithoutUpcomingContests:
     )
     def test_a_page_that_is_not_the_contest_list_is_unreadable(self, html: str) -> None:
         with pytest.raises(ExternalServiceError, match=UNREADABLE) as excinfo:
-            parse_upcoming(html)
+            read_upcoming(html)
         assert excinfo.value.service == 'AtCoder'
 
 
@@ -603,7 +734,7 @@ class TestFetchUpcoming:
     ) -> None:
         site.reply((FIXTURES / 'contests.html').read_bytes())
 
-        assert await client.fetch_upcoming() == EXPECTED_FIXTURE_CONTESTS
+        assert await fetched(client) == EXPECTED_FIXTURE_CONTESTS
         assert site.queries == [{'lang': 'en'}]
 
     async def test_decodes_the_page_by_its_charset(
@@ -617,7 +748,7 @@ class TestFetchUpcoming:
             html.encode('shift_jis'), content_type='text/html; charset=Shift_JIS'
         )
 
-        [found] = await client.fetch_upcoming()
+        [found] = await fetched(client)
         assert found.name == name
 
     async def test_a_page_that_is_not_the_contest_list_is_refused(
@@ -626,8 +757,29 @@ class TestFetchUpcoming:
         site.reply(b'<html><body>AtCoder is under maintenance.</body></html>')
 
         with pytest.raises(ExternalServiceError, match=UNREADABLE) as excinfo:
-            await client.fetch_upcoming()
+            await fetched(client)
         assert excinfo.value.service == 'AtCoder'
+
+    async def test_reports_the_contests_it_could_not_read(
+        self, site: FakeAtCoder, client: AtCoderContestsClient
+    ) -> None:
+        site.reply(upcoming_page(row('abc478', duration='-'), row('arc231')).encode())
+
+        listed = await client.fetch_upcoming()
+
+        assert ids(list(listed.contests)) == ['arc231']
+        assert listed.unreadable == {'abc478': "its duration '-' could not be read"}
+
+    @pytest.mark.parametrize(
+        'charset', ['base64', 'rot13', 'idna', 'undefined', 'no-such-charset']
+    )
+    async def test_reads_a_page_with_a_charset_that_is_not_text_as_utf8(
+        self, site: FakeAtCoder, client: AtCoderContestsClient, charset: str
+    ) -> None:
+        site.reply(
+            upcoming_page(row()).encode(), content_type=f'text/html; charset={charset}'
+        )
+        assert ids(await fetched(client)) == ['abc478']
 
     @pytest.mark.parametrize(
         ('status', 'message'),
@@ -647,5 +799,5 @@ class TestFetchUpcoming:
         site.reply(b'', status=status)
 
         with pytest.raises(ExternalServiceError, match=message) as excinfo:
-            await client.fetch_upcoming()
+            await fetched(client)
         assert (excinfo.value.service, excinfo.value.status) == ('AtCoder', status)

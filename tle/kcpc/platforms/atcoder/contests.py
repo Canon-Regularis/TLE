@@ -18,6 +18,7 @@ not take a contest that has started and gone missing for a cancelled one.
 
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
@@ -80,28 +81,68 @@ class AtCoderContest:
         object.__setattr__(self, 'end', end)
 
 
-def parse_upcoming(html: str) -> list[AtCoderContest]:
+@dataclass(frozen=True)
+class AtCoderUpcoming:
+    """The upcoming table of AtCoder's contest list, as read.
+
+    ``unreadable`` has the contests whose rows link them but can't be read,
+    by ID, each with why: AtCoder still lists them, so they aren't gone.
+    """
+
+    contests: tuple[AtCoderContest, ...]
+    unreadable: Mapping[str, str] = field(default_factory=dict)
+
+
+def parse_upcoming(html: str) -> AtCoderUpcoming:
     """The contests in the upcoming table of AtCoder's contest list, in order.
 
     A row that can't be read is skipped, and so is a second row for a contest,
-    both logged at DEBUG. A page with AtCoder's other contest tables but no
-    upcoming table lists no upcoming contests. Raises ``ExternalServiceError``
-    if ``html`` isn't AtCoder's contest list, or if its upcoming table has rows
-    but none can be read: the layout has changed then, and an empty list would
-    make every AtCoder contest look cancelled.
+    both logged at DEBUG; a skipped row that links a contest, of which no row
+    can be read, puts it in ``unreadable``. A page with AtCoder's other contest
+    tables but no upcoming table lists no upcoming contests. Raises
+    ``ExternalServiceError`` if ``html`` isn't AtCoder's contest list, if its
+    upcoming table has rows but none can be read (the layout has changed then,
+    and an empty list would make every AtCoder contest look cancelled), or if
+    reading it fails in any other way.
     """
+    try:
+        return _parse_upcoming(html)
+    except ExternalServiceError:
+        raise
+    # The page is untrusted input: whatever reading it raises, it can't be read.
+    except Exception as exc:
+        logger.debug("AtCoder's contest list could not be parsed", exc_info=True)
+        raise _unreadable_list() from exc
+
+
+def _parse_upcoming(html: str) -> AtCoderUpcoming:
     parser = _ContestListParser()
     parser.feed(html)
     parser.close()
     if _UPCOMING_TABLE_ID not in parser.table_ids:
         if parser.table_ids:
-            return []
+            return AtCoderUpcoming(())
         raise _unreadable_list()
     contests: list[AtCoderContest] = []
     seen: set[str] = set()
+    unreadable: dict[str, str] = {}
     for cells in parser.rows:
-        contest = _contest_from(cells)
-        if contest is None:
+        try:
+            contest = _contest_from(cells)
+        except _UnreadableRow as row:
+            logger.debug("Skipping a row of AtCoder's upcoming contests: %s", row.why)
+            if row.contest_id is not None:
+                unreadable.setdefault(row.contest_id, row.why)
+            continue
+        # One row that trips up the reading costs only that row.
+        except Exception:
+            logger.debug(
+                "Skipping a row of AtCoder's upcoming contests that could not be read",
+                exc_info=True,
+            )
+            contest_id = _row_contest_id(cells)
+            if contest_id is not None:
+                unreadable.setdefault(contest_id, 'its row could not be read')
             continue
         if contest.contest_id in seen:
             logger.debug(
@@ -112,7 +153,10 @@ def parse_upcoming(html: str) -> list[AtCoderContest]:
         contests.append(contest)
     if parser.rows and not contests:
         raise _unreadable_list()
-    return contests
+    return AtCoderUpcoming(
+        tuple(contests),
+        {key: why for key, why in unreadable.items() if key not in seen},
+    )
 
 
 class AtCoderContestsClient:
@@ -121,8 +165,8 @@ class AtCoderContestsClient:
     def __init__(self, http: HttpClient) -> None:
         self._http = http
 
-    async def fetch_upcoming(self) -> list[AtCoderContest]:
-        """The contests in AtCoder's upcoming table, as ``parse_upcoming`` reads it.
+    async def fetch_upcoming(self) -> AtCoderUpcoming:
+        """AtCoder's upcoming table, as ``parse_upcoming`` reads it.
 
         Raises ``ExternalServiceError`` if AtCoder can't be reached or sends a
         page that can't be read as its contest list.
@@ -240,39 +284,53 @@ def _attribute(attrs: list[tuple[str, str | None]], name: str) -> str | None:
     return next((value for key, value in attrs if key == name), None)
 
 
-def _contest_from(cells: list[_Cell]) -> AtCoderContest | None:
-    """The contest in a row of the upcoming table, or None (logged) if unreadable."""
+class _UnreadableRow(Exception):
+    """A row of the upcoming table that can't be read, and why.
+
+    ``contest_id`` is the contest it links, if it links one.
+    """
+
+    def __init__(self, contest_id: str | None, why: str) -> None:
+        super().__init__(why)
+        self.contest_id = contest_id
+        self.why = why
+
+
+def _row_contest_id(cells: list[_Cell]) -> str | None:
+    """The ID of the contest a row links in its name cell, if it links one.
+
+    A row short of cells may have lost any of them, so any of its cells can
+    be the name cell: the first contest linked in one is taken.
+    """
+    for cell in cells[1:2] if len(cells) >= _COLUMNS else cells:
+        link = _contest_link(cell)
+        if link is not None:
+            return link[0]
+    return None
+
+
+def _contest_from(cells: list[_Cell]) -> AtCoderContest:
+    """The contest in a row of the upcoming table.
+
+    Raises ``_UnreadableRow`` if it can't be read.
+    """
     if len(cells) < _COLUMNS:
-        logger.debug(
-            "Skipping a row of AtCoder's upcoming contests with %d cell(s)",
-            len(cells),
-        )
-        return None
+        raise _UnreadableRow(_row_contest_id(cells), f'it has {len(cells)} cell(s)')
     start_cell, name_cell, duration_cell, range_cell = cells[:_COLUMNS]
     link = _contest_link(name_cell)
     if link is None:
-        logger.debug(
-            "Skipping a row of AtCoder's upcoming contests without a contest link: %r",
-            name_cell.text,
-        )
-        return None
+        raise _UnreadableRow(None, f'it links no contest: {name_cell.text!r}')
     contest_id, name = link
     start = _start_time(start_cell.text)
     if start is None:
-        logger.debug(
-            'Skipping AtCoder contest %s: its start time %r could not be read',
-            contest_id,
-            start_cell.text,
+        raise _UnreadableRow(
+            contest_id, f'its start time {start_cell.text!r} could not be read'
         )
-        return None
     end = _end_time(start, duration_cell.text)
     if end is None:
-        logger.debug(
-            'Skipping AtCoder contest %s: its duration %r could not be read',
-            contest_id,
-            duration_cell.text,
+        raise _UnreadableRow(
+            contest_id, f'its duration {duration_cell.text!r} could not be read'
         )
-        return None
     return AtCoderContest(
         contest_id=contest_id,
         name=name or contest_id,

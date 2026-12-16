@@ -53,8 +53,20 @@ def parse_contest(code: str, data: object) -> IcpcContest:
     Raises ``ExternalServiceError`` unless ``data`` is a contest with a numeric
     ID and a readable start date. Any other field that is missing or unreadable
     falls back: the name to ``code``, the end date to None and the link to
-    icpc.global's home page.
+    icpc.global's home page. Whatever else reading it raises, it raises
+    ``ExternalServiceError`` from that.
     """
+    try:
+        return _parse_contest(code, data)
+    except ExternalServiceError:
+        raise
+    # The answer is untrusted input: whatever reading it raises, it can't be read.
+    except Exception as exc:
+        logger.debug('icpc.global sent details of %s that broke', code, exc_info=True)
+        raise _unreadable_contest(code) from exc
+
+
+def _parse_contest(code: str, data: object) -> IcpcContest:
     if not isinstance(data, dict):
         logger.debug('icpc.global sent a %s for %s', type(data).__name__, code)
         raise _unreadable_contest(code)
@@ -123,8 +135,18 @@ def _leading_date(value: object) -> date | None:
 
 
 def _text(value: object) -> str:
-    """``value`` trimmed if it is a string, else ''."""
-    return value.strip() if isinstance(value, str) else ''
+    """``value`` trimmed if it is a string of valid Unicode, else ''.
+
+    JSON can escape a lone surrogate ("\\ud800"), which no database or
+    message can hold.
+    """
+    if not isinstance(value, str):
+        return ''
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return ''
+    return value.strip()
 
 
 def _web_url(value: object) -> str | None:

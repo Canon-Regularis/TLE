@@ -119,6 +119,11 @@ def page(*objects: object, next_page: str | None = None, offset: int = 0) -> byt
     return json.dumps({'meta': meta, 'objects': list(objects)}).encode()
 
 
+async def listed(client: ClistClient, *args: Any, **kwargs: Any) -> list[ClistContest]:
+    """The contests that ``client.upcoming`` reads."""
+    return list((await client.upcoming(*args, **kwargs)).contests)
+
+
 def link(offset: int) -> str:
     """meta.next for the page at ``offset``, as clist.by writes it."""
     return (
@@ -178,7 +183,7 @@ class TestParseContest:
 
         (record,) = caplog.records
         assert record.levelno == logging.DEBUG
-        assert record.getMessage().endswith(f'which has no {key}')
+        assert record.getMessage().endswith(f'it has no {key}')
 
     @pytest.mark.parametrize(
         'changes',
@@ -190,6 +195,10 @@ class TestParseContest:
             {'event': 210},
             {'start': 'next Saturday'},
             {'start': '2026-02-30T14:30:00'},
+            {'start': '0001-01-01T00:30:00+01:00'},  # before year 1 in UTC
+            {'event': 'Starters \ud800'},  # a lone surrogate, as JSON's \ud800 gives
+            {'href': 'https://www.codechef.com/\ud800'},
+            {'end': '9999-12-31T23:30:00-01:00'},  # after 9999 in UTC
             {'start': 1791642600},
             {'end': '2026-10-07T14:30:00'},  # when it starts
             {'end': '2026-10-07T14:00:00'},  # before it starts
@@ -207,7 +216,7 @@ class TestParseContest:
 
         (record,) = caplog.records
         assert record.levelno == logging.DEBUG
-        assert 'which can not be read' in record.getMessage()
+        assert 'it can not be read' in record.getMessage()
 
     @pytest.mark.parametrize('data', [None, [], 'Starters 210', 70900001])
     def test_skips_anything_but_an_object(self, data: object) -> None:
@@ -310,7 +319,7 @@ class TestUpcoming:
     ) -> None:
         site.serve(FIRST_PAGE.read_bytes(), SECOND_PAGE.read_bytes())
 
-        contests = await client.upcoming('codechef.com')
+        contests = await listed(client, 'codechef.com')
 
         assert contests == [STARTERS_210, MONDAY_MUNCH, STARTERS_211]
         assert site.queries[0] == {
@@ -327,7 +336,7 @@ class TestUpcoming:
     ) -> None:
         site.serve(FIRST_PAGE.read_bytes(), SECOND_PAGE.read_bytes())
 
-        await client.upcoming('codechef.com')
+        await listed(client, 'codechef.com')
 
         assert [header for _, header in site.requests] == [
             'ApiKey test-user:test-key'
@@ -343,7 +352,7 @@ class TestUpcoming:
     ) -> None:
         site.serve(page())
 
-        assert await client.upcoming('icpc.global', event_regex='world finals') == []
+        assert await listed(client, 'icpc.global', event_regex='world finals') == []
         query, sites_query = site.queries
         assert query['resource'] == ['icpc.global']
         assert query['event__iregex'] == ['world finals']
@@ -359,7 +368,7 @@ class TestUpcoming:
         earlier = first_object(id=1, start='2026-10-08T10:00:00', end=end)
         site.serve(page(later, tied, earlier))
 
-        contests = await client.upcoming('codechef.com')
+        contests = await listed(client, 'codechef.com')
 
         assert [contest.clist_id for contest in contests] == [1, 2, 3]
 
@@ -377,12 +386,12 @@ class TestUpcoming:
         )
 
         with caplog.at_level(logging.DEBUG, logger=LOGGER):
-            contests = await client.upcoming('codechef.com')
+            contests = await listed(client, 'codechef.com')
 
         assert contests == [STARTERS_210, STARTERS_211]
         skipped = [record.getMessage() for record in caplog.records]
-        assert 'Skipping clist.by contest 7, which has no href' in skipped
-        assert 'Skipping a clist.by contest that is a str' in skipped
+        assert 'Skipping a clist.by contest (id 7): it has no href' in skipped
+        assert 'Skipping a clist.by contest (id None): it is a str' in skipped
 
     async def test_a_contest_listed_twice_is_kept_once(
         self, site: FakeClist, client: ClistClient
@@ -392,7 +401,7 @@ class TestUpcoming:
             page(first_object(event='Starters 210 again'), offset=100),
         )
 
-        assert await client.upcoming('codechef.com') == [STARTERS_210]
+        assert await listed(client, 'codechef.com') == [STARTERS_210]
 
     async def test_an_empty_page_ends_the_list(
         self, site: FakeClist, client: ClistClient
@@ -403,7 +412,7 @@ class TestUpcoming:
             page(fixture(SECOND_PAGE)['objects'][0], offset=200),
         )
 
-        assert await client.upcoming('codechef.com') == [STARTERS_210]
+        assert await listed(client, 'codechef.com') == [STARTERS_210]
         assert len(site.requests) == 2
 
     @pytest.mark.parametrize(
@@ -425,17 +434,112 @@ class TestUpcoming:
         site.serve(*pages)
 
         with pytest.raises(ExternalServiceError) as excinfo:
-            await client.upcoming('codechef.com')
+            await listed(client, 'codechef.com')
 
         assert str(excinfo.value) == UNREADABLE
         assert len(site.requests) == len(pages)
+
+    async def test_reports_the_contests_it_could_not_read_by_id(
+        self, site: FakeClist, client: ClistClient
+    ) -> None:
+        site.serve(
+            page(
+                first_object(),
+                first_object(id=7, href=...),
+                first_object(id=8, start='0001-01-01T00:30:00+01:00'),
+                next_page=link(100),
+            ),
+            page(fixture(SECOND_PAGE)['objects'][0], offset=100),
+        )
+
+        listing = await client.upcoming('codechef.com')
+
+        assert list(listing.contests) == [STARTERS_210, STARTERS_211]
+        assert list(listing.unreadable) == [7, 8]
+        assert listing.unreadable[7] == 'it has no href'
+        assert listing.unreadable[8].startswith('it can not be read: ')
+
+    @pytest.mark.parametrize(
+        'bad', ['oops', first_object(id=..., href=...), first_object(id='7', href=...)]
+    )
+    async def test_an_object_without_an_integer_id_is_not_reported(
+        self, site: FakeClist, client: ClistClient, bad: object
+    ) -> None:
+        site.serve(page(first_object(), bad))
+
+        listing = await client.upcoming('codechef.com')
+
+        assert list(listing.contests) == [STARTERS_210]
+        assert listing.unreadable == {}
+
+    @pytest.mark.parametrize('readable_first', [True, False])
+    async def test_a_contest_also_listed_readably_is_not_reported(
+        self, site: FakeClist, client: ClistClient, readable_first: bool
+    ) -> None:
+        objects = [first_object(), first_object(href=...)]
+        if not readable_first:
+            objects.reverse()
+        site.serve(page(*objects))
+
+        listing = await client.upcoming('codechef.com')
+
+        assert list(listing.contests) == [STARTERS_210]
+        assert listing.unreadable == {}
+
+    async def test_an_object_that_trips_up_the_reading_costs_only_itself(
+        self,
+        site: FakeClist,
+        client: ClistClient,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        read_url = clist._web_url
+
+        def web_url(value: object) -> str | None:
+            if value == 'https://example.com/trips':
+                raise RuntimeError('tripped')
+            return read_url(value)
+
+        monkeypatch.setattr(clist, '_web_url', web_url)
+        site.serve(
+            page(
+                first_object(id=7, href='https://example.com/trips'),
+                'oops',
+                first_object(),
+            )
+        )
+
+        with caplog.at_level(logging.DEBUG, logger=LOGGER):
+            listing = await client.upcoming('codechef.com')
+
+        assert list(listing.contests) == [STARTERS_210]
+        assert listing.unreadable == {7: 'it could not be read'}
+        tripped = [r for r in caplog.records if r.exc_info is not None]
+        assert [r.levelno for r in tripped] == [logging.DEBUG]
+
+    async def test_a_list_whose_only_contest_is_out_of_range_is_unreadable(
+        self, site: FakeClist, client: ClistClient
+    ) -> None:
+        site.serve(page(first_object(end='9999-12-31T23:30:00-01:00')))
+
+        with pytest.raises(ExternalServiceError, match=UNREADABLE):
+            await client.upcoming('codechef.com')
+
+    async def test_json_nested_too_deeply_is_unreadable(
+        self, site: FakeClist, client: ClistClient
+    ) -> None:
+        site.serve(b'[' * 100_000 + b']' * 100_000)
+
+        with pytest.raises(ExternalServiceError, match=UNREADABLE) as excinfo:
+            await client.upcoming('codechef.com')
+        assert isinstance(excinfo.value.__cause__, ValueError)
 
     async def test_an_empty_list_is_checked_against_clist_bys_sites(
         self, site: FakeClist, client: ClistClient
     ) -> None:
         site.serve(page())
 
-        assert await client.upcoming('codechef.com') == []
+        assert await listed(client, 'codechef.com') == []
 
         # One more request, for codechef.com in clist.by's list of resources,
         # with the key only in its Authorization header.
@@ -469,7 +573,7 @@ class TestUpcoming:
 
         with caplog.at_level(logging.DEBUG):
             with pytest.raises(ExternalServiceError) as excinfo:
-                await client.upcoming('codechef.com')
+                await listed(client, 'codechef.com')
 
         error = excinfo.value
         assert str(error) == message
@@ -494,7 +598,7 @@ class TestUpcoming:
         site.serve(page(first_object(), next_page=next_page))
 
         with pytest.raises(ExternalServiceError, match=UNREADABLE):
-            await client.upcoming('codechef.com')
+            await listed(client, 'codechef.com')
         assert len(site.requests) == 1
 
     async def test_reads_at_most_5_pages(
@@ -508,7 +612,7 @@ class TestUpcoming:
         )
 
         with pytest.raises(ExternalServiceError) as excinfo:
-            await client.upcoming('codechef.com')
+            await listed(client, 'codechef.com')
 
         assert str(excinfo.value) == (
             'clist.by lists more than 500 contests for codechef.com, too many to read.'
@@ -528,7 +632,7 @@ class TestUpcoming:
 
         with caplog.at_level(logging.DEBUG):
             with pytest.raises(ExternalServiceError) as excinfo:
-                await client.upcoming('codechef.com')
+                await listed(client, 'codechef.com')
 
         error = excinfo.value
         assert str(error) == REFUSED
@@ -548,7 +652,7 @@ class TestUpcoming:
         site.serve(body)
 
         with pytest.raises(ExternalServiceError, match=UNREADABLE) as excinfo:
-            await client.upcoming('codechef.com')
+            await listed(client, 'codechef.com')
         assert (excinfo.value.service, excinfo.value.status) == ('clist.by', 200)
         assert isinstance(excinfo.value.__cause__, ValueError)
 
@@ -570,7 +674,7 @@ class TestUpcoming:
         site.serve(json.dumps(data).encode())
 
         with pytest.raises(ExternalServiceError, match=UNREADABLE):
-            await client.upcoming('codechef.com')
+            await listed(client, 'codechef.com')
 
     @pytest.mark.parametrize(
         ('status', 'message'),
@@ -585,5 +689,5 @@ class TestUpcoming:
         site.serve(b'', status=status)
 
         with pytest.raises(ExternalServiceError, match=message) as excinfo:
-            await client.upcoming('codechef.com')
+            await listed(client, 'codechef.com')
         assert (excinfo.value.service, excinfo.value.status) == ('clist.by', status)

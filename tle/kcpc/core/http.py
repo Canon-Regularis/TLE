@@ -157,28 +157,53 @@ class HttpResponse:
     def text(self, encoding: str | None = None) -> str:
         """Decode the body: ``encoding``, else the Content-Type charset, else UTF-8.
 
-        Bytes that don't decode become U+FFFD instead of raising.
+        Bytes that don't decode become U+FFFD instead of raising. A charset
+        that can't decode the body that way is ignored, as an unknown one is.
         """
-        return self.body.decode(encoding or self._charset() or 'utf-8', 'replace')
+        if encoding is not None:
+            return self.body.decode(encoding, 'replace')
+        charset = self._charset()
+        if charset is not None:
+            try:
+                text = self.body.decode(charset, 'replace')
+                # One such as 'utf-7' can decode to a lone surrogate, which
+                # isn't text either; UnicodeEncodeError if it does.
+                text.encode('utf-8')
+                return text
+            # One such as 'base64' turns bytes into bytes, not text, and one
+            # such as 'idna' refuses to replace what it can't decode.
+            except (LookupError, UnicodeError):
+                pass
+        return self.body.decode('utf-8', 'replace')
 
     def json(self) -> Any:
-        """Parse the body as JSON. Raises ``ValueError`` if it isn't JSON."""
-        return json.loads(self.body)
+        """Parse the body as JSON. Raises ``ValueError`` if it isn't JSON, or
+        is nested too deeply for Python to parse.
+        """
+        try:
+            return json.loads(self.body)
+        except RecursionError as exc:
+            raise ValueError('JSON nested too deeply to parse') from exc
 
     def _charset(self) -> str | None:
-        """The Content-Type charset, if there is one and Python has a codec."""
+        """The Content-Type charset, if there is one, it can be read, and
+        Python has a codec for it.
+        """
         content_type = self.headers.get('Content-Type')
         if not content_type:
             return None
-        # email.message is the standard library's parser for MIME parameters.
-        message = email.message.Message()
-        message['Content-Type'] = content_type
-        charset = message.get_content_charset()
-        if charset is None:
-            return None
         try:
-            return codecs.lookup(charset).name
-        except LookupError:
+            # email.message is the standard library's parser for MIME
+            # parameters.
+            message = email.message.Message()
+            message['Content-Type'] = content_type
+            charset = message.get_content_charset()
+            return None if charset is None else codecs.lookup(charset).name
+        # The header is untrusted input: one that can't be read has no charset.
+        # RFC 2231's percent-encoding, for one, lets it put a NUL in the name
+        # or in the charset of the name ("charset*=utf%00''x"), and either
+        # raises ValueError.
+        except Exception:
             return None
 
 

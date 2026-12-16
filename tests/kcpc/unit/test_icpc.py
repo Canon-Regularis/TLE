@@ -164,8 +164,9 @@ class TestParseContest:
             (None, CODE),
             (..., CODE),
             (42, CODE),
+            ('UKIEPC \ud800', CODE),  # a lone surrogate, as JSON's \ud800 gives
         ],
-        ids=['trimmed', 'empty', 'blank', 'null', 'missing', 'number'],
+        ids=['trimmed', 'empty', 'blank', 'null', 'missing', 'number', 'surrogate'],
     )
     def test_the_name_or_else_the_code(self, name: object, expected: str) -> None:
         assert parse_with(name=name).name == expected
@@ -187,6 +188,7 @@ class TestParseContest:
             ('https://example.org/a contest', 'https://icpc.global/'),
             ('https://[example.org', 'https://icpc.global/'),
             (['https://ukiepc.info'], 'https://icpc.global/'),
+            ('https://ukiepc.info/\ud800', 'https://icpc.global/'),
         ],
         ids=[
             'homepage',
@@ -203,6 +205,7 @@ class TestParseContest:
             'space',
             'broken-host',
             'list',
+            'surrogate',
         ],
     )
     def test_the_link_is_the_homepage_or_else_icpc_global(
@@ -241,6 +244,20 @@ class TestParseContest:
         with pytest.raises(ExternalServiceError) as excinfo:
             parse_contest('Northwestern-Europe-2027', [])
         assert 'Northwestern-Europe-2027' in str(excinfo.value)
+
+    def test_whatever_else_trips_up_the_reading_is_unreadable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        error = RuntimeError('tripped')
+
+        def leading_date(value: object) -> date | None:
+            raise error
+
+        monkeypatch.setattr(icpc, '_leading_date', leading_date)
+
+        with pytest.raises(ExternalServiceError, match=UNREADABLE) as excinfo:
+            parse_contest(CODE, fixture_data())
+        assert excinfo.value.__cause__ is error
 
 
 class FakeIcpc:
@@ -334,8 +351,14 @@ class TestFetch:
 
     @pytest.mark.parametrize(
         'body',
-        [b'', b'<!DOCTYPE html><html></html>', b'{"id": 9584', b'\xff\xfe\x00'],
-        ids=['empty', 'html', 'truncated', 'binary'],
+        [
+            b'',
+            b'<!DOCTYPE html><html></html>',
+            b'{"id": 9584',
+            b'\xff\xfe\x00',
+            b'[' * 100_000 + b']' * 100_000,
+        ],
+        ids=['empty', 'html', 'truncated', 'binary', 'nested-too-deeply'],
     )
     async def test_a_body_that_is_not_json_is_unreadable(
         self, site: FakeIcpc, client: IcpcClient, body: bytes
