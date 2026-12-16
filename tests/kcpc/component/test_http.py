@@ -233,6 +233,26 @@ class TestGet:
         assert str(caught.value) == 'Codeforces returned an unexpected response.'
         assert caught.value.status == 200
 
+    async def test_get_json_rejects_json_nested_too_deeply(
+        self, site: FakeSite, make_client: ClientFactory
+    ) -> None:
+        site.script(web.Response(body=b'[' * 100_000 + b']' * 100_000))
+        with pytest.raises(ExternalServiceError) as caught:
+            await make_client().get_json(site.url(), service='Codeforces')
+        assert str(caught.value) == 'Codeforces returned an unexpected response.'
+        assert isinstance(caught.value.__cause__, ValueError)
+
+    async def test_get_text_ignores_a_charset_that_cannot_decode_text(
+        self, site: FakeSite, make_client: ClientFactory
+    ) -> None:
+        site.script(
+            web.Response(
+                body='Café'.encode(),
+                headers={'Content-Type': 'text/html; charset=base64'},
+            )
+        )
+        assert await make_client().get_text(site.url()) == 'Café'
+
     async def test_sends_query_params(
         self, site: FakeSite, make_client: ClientFactory
     ) -> None:
@@ -624,8 +644,35 @@ class TestHttpResponse:
             (None, 'Café'.encode(), 'Café'),
             ('text/plain; charset=klingon', 'Café'.encode(), 'Café'),
             (None, b'Caf\xe9', 'Caf\ufffd'),
+            # Codecs that turn bytes into bytes, not text.
+            ('text/html; charset=base64', 'Café'.encode(), 'Café'),
+            ('text/html; charset=rot13', 'Café'.encode(), 'Café'),
+            # Codecs that raise even when asked to replace what can't decode.
+            ('text/html; charset=idna', 'Café'.encode(), 'Café'),
+            ('text/html; charset=undefined', 'Café'.encode(), 'Café'),
+            # RFC 2231 lets a charset carry a NUL, which codecs refuses.
+            ("text/html; charset*=us-ascii''utf%00x", 'Café'.encode(), 'Café'),
+            ("text/html; charset*=utf%00''utf-8", 'Café'.encode(), 'Café'),
+            ("text/html; charset*0*=utf%00''utf-8", 'Café'.encode(), 'Café'),
+            # UTF-7 can decode to a lone surrogate, which isn't text.
+            ('text/html; charset=utf-7', b'+2AA-', '+2AA-'),
         ],
-        ids=['charset', 'quoted', 'no-charset', 'no-type', 'unknown', 'bad-bytes'],
+        ids=[
+            'charset',
+            'quoted',
+            'no-charset',
+            'no-type',
+            'unknown',
+            'bad-bytes',
+            'base64',
+            'rot13',
+            'idna',
+            'undefined',
+            'nul',
+            'nul-in-its-charset',
+            'nul-in-a-continuation',
+            'surrogate',
+        ],
     )
     def test_text(self, content_type: str | None, body: bytes, expected: str) -> None:
         assert response_with(body, content_type).text() == expected
@@ -636,6 +683,12 @@ class TestHttpResponse:
 
     def test_json(self) -> None:
         assert response_with(b'{"ok": true}').json() == {'ok': True}
+
+    def test_json_nested_too_deeply_is_a_value_error(self) -> None:
+        body = b'[' * 100_000 + b']' * 100_000
+        with pytest.raises(ValueError, match='nested too deeply') as caught:
+            response_with(body).json()
+        assert isinstance(caught.value.__cause__, RecursionError)
 
     def test_repr_leaves_out_the_body(self) -> None:
         assert 'secret' not in repr(response_with(b'secret'))
