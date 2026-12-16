@@ -114,7 +114,7 @@ class IcpcClient:
         if response.status == HTTPStatus.NOT_FOUND:
             return None
         try:
-            data = response.json()
+            data = await response.json_in_thread()
         except ValueError as exc:
             logger.debug('icpc.global sent a body that is not JSON for %s', code)
             raise _unreadable_contest(code, status=response.status) from exc

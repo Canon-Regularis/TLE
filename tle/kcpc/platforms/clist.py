@@ -278,7 +278,7 @@ class ClistClient:
         if response.status in _REFUSED_STATUSES:
             raise ExternalServiceError(SERVICE, _REFUSED, status=response.status)
         try:
-            data: object = response.json()
+            data: object = await response.json_in_thread()
         except ValueError as exc:
             logger.debug('clist.by sent a body that is not JSON for %s', url)
             raise _unreadable_list(status=response.status) from exc

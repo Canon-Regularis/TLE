@@ -214,7 +214,7 @@ class AtCoderProblemsClient:
             service=_SERVICE,
         )
         try:
-            data: object = response.json()
+            data: object = await response.json_in_thread()
         except ValueError as exc:
             logger.debug(
                 'AtCoder Problems sent submissions of %s that are not JSON', user
@@ -232,7 +232,9 @@ def _json_in(body: bytes, file: str) -> object:
     """The JSON in ``body``, the body of ``file``."""
     try:
         data: object = json.loads(body)
-    except ValueError as exc:  # UnicodeDecodeError, for bytes, is one too
+    # UnicodeDecodeError, for bytes, is a ValueError too; RecursionError is
+    # JSON nested too deeply to parse.
+    except (ValueError, RecursionError) as exc:
         logger.debug("AtCoder Problems' %s is not JSON", file)
         raise _unreadable_problem_set() from exc
     return data
