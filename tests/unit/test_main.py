@@ -69,3 +69,25 @@ def test_a_failed_migration_stops_the_bot_with_its_cause(
     [record] = caplog.records
     assert record.getMessage() == f'Cannot open a database: {error}'
     assert record.exc_info is not None and record.exc_info[1] is cause
+
+
+@pytest.mark.usefixtures('start')
+def test_the_bot_ends_the_process_if_it_fails_to_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A database left open keeps its thread, and the process, running.
+    made: list[dict[str, object]] = []
+
+    class Bot:
+        def __init__(self, **options: object) -> None:
+            made.append(options)
+
+        def run(self, token: str) -> None:
+            pass
+
+    monkeypatch.setattr(tle_main, 'TLEBot', Bot)
+
+    tle_main.main()
+
+    [options] = made
+    assert options['exit_on_failed_close'] is True

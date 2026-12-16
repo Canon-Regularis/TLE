@@ -627,3 +627,31 @@ async def test_a_refused_cache_db_closes_the_user_db_opened_before_it(
     closed = user_db.database.closed
     await user_db.close()  # if it isn't, so that the test fails, not hangs
     assert closed
+
+
+async def test_caches_that_fail_to_load_close_both_databases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Such as a cache.db too damaged to read: the bot holds neither database
+    # yet, so its close() can't reach them.
+    from tle.util.cache.cache_system import CacheSystem
+
+    user_path, cache_path = tmp_path / 'user.db', tmp_path / 'cache.db'
+    monkeypatch.setattr(constants, 'USER_DB_FILE_PATH', user_path)
+    monkeypatch.setattr(constants, 'CACHE_DB_FILE_PATH', cache_path)
+    monkeypatch.setattr(cf, 'initialize', AsyncMock())
+    monkeypatch.setattr(cf_common, 'user_db', None)
+    monkeypatch.setattr(cf_common, 'cf_cache', None)
+    monkeypatch.setattr(
+        CacheSystem, 'run', AsyncMock(side_effect=sqlite3.DatabaseError('malformed'))
+    )
+
+    with pytest.raises(sqlite3.DatabaseError):
+        await cf_common.initialize(object(), nodb=False)
+
+    user_db, cache = cf_common.user_db, cf_common.cf_cache
+    closed = (user_db.database.closed, cache.conn.database.closed)
+    # If they aren't, so that the test fails, not hangs.
+    await user_db.close()
+    await cache.conn.close()
+    assert closed == (True, True)

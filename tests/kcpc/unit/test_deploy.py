@@ -33,3 +33,11 @@ def test_the_test_job_has_a_time_limit() -> None:
 
     (minutes,) = setting_values(workflow, 'timeout-minutes')
     assert 0 < int(minutes) <= 60
+
+
+def test_docker_gives_the_bot_more_than_a_minute_to_close() -> None:
+    # TLEBot.close takes at most 60 s, if each of its steps runs out of time;
+    # Docker kills the bot at the end of the grace period.
+    compose = REPO_ROOT / 'docker-compose.yaml'
+
+    assert setting_values(compose, 'stop_grace_period') == ['70s']

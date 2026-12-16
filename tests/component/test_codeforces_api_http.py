@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypeAlias
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs
 
 import aiohttp
@@ -1429,3 +1430,16 @@ class TestOutagesThroughTheClient:
             'Outage tracker failed on CF API contest.list, ignoring.',
             'Outage tracker failed on CF API contest.list, ignoring.',
         ]
+
+
+class TestCloseSession:
+    async def test_close_closes_the_session_once(self, monkeypatch):
+        session = MagicMock()
+        session.close = AsyncMock()
+        monkeypatch.setattr(cf, '_session', session)
+
+        await cf.close()
+        await cf.close()
+
+        session.close.assert_awaited_once_with()
+        assert cf._session is None
