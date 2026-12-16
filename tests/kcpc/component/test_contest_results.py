@@ -10,7 +10,10 @@ on 2026-10-01 at 12:00 UTC; the AtCoder contests run on 2026-10-03.
 import logging
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -21,7 +24,13 @@ from tle.kcpc.core.db import Database
 from tle.kcpc.core.errors import ExternalServiceError, KcpcUserError
 from tle.kcpc.core.ledger import Delivery, DeliveryLedger
 from tle.kcpc.core.messages import DESCRIPTION_LIMIT, OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome, PublishResult
+from tle.kcpc.core.publishing import (
+    RESEND,
+    PublishOutcome,
+    PublishResult,
+    ResendDecision,
+    give_up,
+)
 from tle.kcpc.core.settings import FeatureRegistry, GuildSettingsRepo, default_registry
 from tle.kcpc.core.timeutil import to_epoch
 from tle.kcpc.features.contests.repo import ContestInfo, ContestRepo
@@ -43,7 +52,7 @@ from tle.kcpc.features.contests.results_repo import (
     ResultRepo,
     ResultStatus,
 )
-from tle.kcpc.features.contests.settings import CONTESTS, SPEC
+from tle.kcpc.features.contests.settings import CONTESTS, SPEC, ContestSettings
 from tle.kcpc.platforms.atcoder.profile import AtCoderProfile
 from tle.util import codeforces_api as cf
 
@@ -220,9 +229,9 @@ def feature_registry() -> FeatureRegistry:
 
 @pytest.fixture
 def publisher(
-    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger
+    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger, clock: FakeClock
 ) -> FakePublisher:
-    return FakePublisher(guild_settings, ledger)
+    return FakePublisher(guild_settings, ledger, clock=clock)
 
 
 @pytest.fixture
@@ -2357,3 +2366,31 @@ class TestPosts:
         assert post.description.splitlines()[1] == ac_line(
             1, 'Tie', '1200 → 1250 (**+50**)'
         )
+
+
+# Resending a results post that may not have arrived.
+
+
+def results_record(platform: str = 'atcoder') -> Any:
+    """What check_resend reads of a results post's record: its contest."""
+    return SimpleNamespace(subject_id=f'{platform}:abc400')
+
+
+@pytest.mark.parametrize(
+    ('changes', 'decision'),
+    [
+        ({}, RESEND),
+        ({'results_posts': False}, give_up('results-off')),
+        ({'platforms': ('codeforces',)}, give_up('platform-off')),
+    ],
+    ids=['wanted', 'results off', 'platform dropped'],
+)
+async def test_a_results_post_is_resent_only_while_the_server_wants_it(
+    service: ContestResults, changes: dict[str, Any], decision: ResendDecision
+) -> None:
+    settings = replace(
+        ContestSettings(enabled=True, channel_id=CHANNEL, platforms=('atcoder',)),
+        **changes,
+    )
+
+    assert await service.check_resend([results_record()], settings) == decision

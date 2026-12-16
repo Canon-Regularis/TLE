@@ -163,6 +163,29 @@ class ContestReminders:
         )
         return [ContestOccurrence.from_contest(contest) for contest in contests]
 
+    async def current_revision(
+        self,
+        guild_id: int,
+        settings: FeatureSettings,
+        subject: str,
+        subject_id: str,
+    ) -> int | None:
+        """The revision of the contest ``subject_id`` (``platform:external_id``);
+        None for a platform the server doesn't follow or this process hasn't
+        synced yet, or a contest unknown or without a start time.
+        """
+        platform, sep, external_id = subject_id.partition(':')
+        if subject != SUBJECT or not sep:
+            return None
+        if platform not in contest_settings(settings).platforms:
+            return None
+        if not self.is_synced(platform):
+            return None
+        contest = await self._repo.by_key(platform, external_id)
+        if contest is None or contest.start is None:
+            return None
+        return contest.revision
+
     def render(self, notice: Notice) -> OutgoingMessage:
         """The post for ``notice``. It mentions the contests role."""
         if notice.kind is NoticeKind.REMINDER:

@@ -580,7 +580,7 @@ class League:
         self.atcoder = FakeSource('atcoder')
         self.icpc = FakeSource('icpc', complete=False)
         self.reminders = ContestReminders(self.repo)
-        self.publisher = FakePublisher(guild_settings, ledger)
+        self.publisher = FakePublisher(guild_settings, ledger, clock=clock)
         self.engine = ReminderEngine(guild_settings, ledger, self.publisher, clock)
         self.engine.register(self.reminders)
 
@@ -824,3 +824,75 @@ async def test_reminders_wait_for_the_first_sync_since_the_bot_started(
     assert league.posts() == [
         '60m codeforces:2051 r0: Starting soon: Codeforces Round 1050 (Div. 1)'
     ]
+
+
+# The revision a resend is checked against.
+
+
+async def test_current_revision_is_the_stored_contests(
+    repo: ContestRepo, source: ContestReminders
+) -> None:
+    await repo.add([codeforces_round(2051, S)], now=NOW)
+    club = await repo.add_manual('Club contest', S, S + HOUR, None, now=NOW)
+    mark_all_synced(source)
+    settings = server_settings()
+    manual = f'manual:{club.contest_id}'
+
+    assert (
+        await source.current_revision(GUILD, settings, 'contest', 'codeforces:2051')
+        == 0
+    )
+    assert await source.current_revision(GUILD, settings, 'contest', manual) == 0
+    # Cancelled by an admin: a new revision.
+    await repo.cancel_manual(club.contest_id, now=NOW)
+    assert await source.current_revision(GUILD, settings, 'contest', manual) == 1
+
+
+async def test_current_revision_is_unknown_before_its_platform_is_synced(
+    repo: ContestRepo, source: ContestReminders
+) -> None:
+    await repo.add([codeforces_round(2051, S)], now=NOW)
+
+    found = await source.current_revision(
+        GUILD, server_settings(), 'contest', 'codeforces:2051'
+    )
+
+    assert found is None
+
+
+@pytest.mark.parametrize(
+    ('platforms', 'subject', 'subject_id'),
+    [
+        (('atcoder',), 'contest', 'codeforces:2051'),  # a platform not followed
+        (PLATFORMS, 'contest', 'codeforces:9999'),  # unknown
+        (PLATFORMS, 'contest', 'icpc:9584'),  # only its date is known
+        (PLATFORMS, 'contest', 'codeforces'),  # not a contest's key
+        (PLATFORMS, 'event', 'codeforces:2051'),  # not a contest
+    ],
+    ids=['not followed', 'unknown', 'no start', 'no colon', 'other subject'],
+)
+async def test_current_revision_is_unknown_for_what_the_server_does_not_have(
+    repo: ContestRepo,
+    source: ContestReminders,
+    platforms: tuple[str, ...],
+    subject: str,
+    subject_id: str,
+) -> None:
+    await repo.add([codeforces_round(2051, S), ukiepc()], now=NOW)
+    mark_all_synced(source)
+    settings = server_settings(platforms=platforms)
+
+    assert await source.current_revision(GUILD, settings, subject, subject_id) is None
+
+
+async def test_current_revision_reads_an_external_id_with_a_colon(
+    repo: ContestRepo, source: ContestReminders
+) -> None:
+    await repo.add([atcoder_contest('abc:400', S)], now=NOW)
+    mark_all_synced(source)
+
+    found = await source.current_revision(
+        GUILD, server_settings(), 'contest', 'atcoder:abc:400'
+    )
+
+    assert found == 0

@@ -227,6 +227,12 @@ jobs that read it, such as `problems.refresh` and the syncs
 (`contests.sync.*`, `workshops.sync`): they keep what they have, try again,
 and warn in the log channel if it lasts (see §5).
 
+If Discord may not have received a post, the bot looks for it in the channel
+before sending it again, and never sends it again unchecked: without View
+Channel or Read Message History there, it warns in the log channel (once a
+day at most) and waits until the post is out of date. It doesn't send it again either once the
+feature is off, or the event it was about has changed.
+
 The features are `algo`, `contests`, `weekly` and `workshops`.
 
 #### Workshop reminders
@@ -620,7 +626,9 @@ started over, and posts it, saying which topic it replaces, if that one was
 posted; the topic it replaces can come up again later. When this month's
 topic is the last one left before the list starts over, there is none to
 reroll to. While Discord hasn't confirmed this month's last post, `reroll`
-asks you to try again in a few minutes. `post-now` posts this month's topic,
+asks you to try again in a few minutes; the bot confirms it by finding it in
+the channel, which needs Read Message History there, and stops trying when
+the next month's topic is due. `post-now` posts this month's topic,
 or says that it is out already, or that Discord refused it earlier, so that
 it can't go out again (`reroll` posts another). Before noon on the 1st, both
 act on the month before, and their replies name the month. `preview` shows

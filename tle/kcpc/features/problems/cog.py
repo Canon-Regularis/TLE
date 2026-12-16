@@ -52,7 +52,7 @@ from tle.kcpc.core.messages import (
     OutgoingMessage,
     shorten,
 )
-from tle.kcpc.core.publishing import PublishOutcome
+from tle.kcpc.core.publishing import PublishOutcome, always_resend
 from tle.kcpc.core.schedule import Every, Weekly
 from tle.kcpc.core.scheduler import ScheduledJob
 from tle.kcpc.core.settings import FeatureSettings
@@ -102,6 +102,7 @@ from tle.kcpc.features.problems.topics import (
 from tle.kcpc.features.problems.weekly import (
     FOOTER,
     FRIDAY,
+    KEY_PREFIX as WEEKLY_KEY_PREFIX,
     POST_TIME,
     SOLUTION_LOOKBACK,
     WEEKLY_JOB,
@@ -357,6 +358,10 @@ class KcpcProblems(KcpcCog):
         self._refresh_failures = {}
         await self._refresh_queues()
         self._nest_subcommands()
+        # Nothing changes a weekly post once claimed: the reconciler's own
+        # checks, its feature on and it unexpired, are enough. Before the
+        # steps undone on a failure: another's check stays.
+        services.resend_checks.register(WEEKLY, WEEKLY_KEY_PREFIX, always_resend)
         added: list[str] = []
         try:
             if not attach_admin_group(self.bot, self.weekly_admin):
@@ -369,6 +374,7 @@ class KcpcProblems(KcpcCog):
                 await services.scheduler.remove(name)
             # Detaching a group that isn't attached does nothing.
             detach_admin_group(self.bot, self.weekly_admin)
+            services.resend_checks.unregister(WEEKLY, WEEKLY_KEY_PREFIX)
             raise
 
     async def cog_unload(self) -> None:
@@ -377,6 +383,7 @@ class KcpcProblems(KcpcCog):
         """
         for name in (REFRESH_JOB, WEEKLY_JOB):
             await self.services.scheduler.remove(name)
+        self.services.resend_checks.unregister(WEEKLY, WEEKLY_KEY_PREFIX)
         await self._solved.close()
         detach_admin_group(self.bot, self.weekly_admin)
 

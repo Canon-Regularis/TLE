@@ -489,3 +489,14 @@ class TestWorkshopSettings:
         assert await guild_settings.get_typed(
             1234, WORKSHOPS, WorkshopSettings
         ) == WorkshopSettings(calendar_id=CALENDAR, reminder_minutes=(30, 10))
+
+
+async def test_event_finds_one_by_calendar_and_luma_id(repo: EventRepo) -> None:
+    await repo.add(CALENDAR, [luma_event('evt-1', at(days=1))], now=NOW)
+    await repo.add(OTHER_CALENDAR, [luma_event('evt-1', at(days=2))], now=NOW)
+
+    found = await repo.event(CALENDAR, 'evt-1')
+
+    assert found is not None
+    assert (found.calendar_id, found.start_time) == (CALENDAR, at(days=1))
+    assert await repo.event(CALENDAR, 'evt-unknown') is None

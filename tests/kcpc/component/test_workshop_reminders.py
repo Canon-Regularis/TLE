@@ -569,7 +569,7 @@ class Club:
         repo = EventRepo(db)
         self.sync = EventSync(db, repo, feed, clock)
         self.source = WorkshopReminders(repo, default_calendar)
-        self.publisher = FakePublisher(guild_settings, ledger)
+        self.publisher = FakePublisher(guild_settings, ledger, clock=clock)
         self.engine = ReminderEngine(guild_settings, ledger, self.publisher, clock)
         self.engine.register(self.source)
 
@@ -1005,3 +1005,55 @@ async def test_servers_on_one_calendar_each_get_their_reminders(
     expected = ['60m evt-a r0 + 60m evt-b r0: Starting soon: 2 workshops']
     assert club.posts(GUILD) == expected
     assert club.posts(OTHER_GUILD) == expected
+
+
+# The revision a resend is checked against.
+
+
+async def test_current_revision_is_the_calendars_events(
+    repo: EventRepo, source: WorkshopReminders
+) -> None:
+    await store(repo, CALENDAR, luma_event('evt-1', NOW + DAY))
+    source.mark_synced(CALENDAR)
+    settings = server_settings(calendar_id=CALENDAR)
+
+    assert await source.current_revision(GUILD, settings, 'event', 'evt-1') == 0
+    # Cancelled, as a sync records it: a new revision.
+    await store(repo, CALENDAR, cancel=['evt-1'])
+    assert await source.current_revision(GUILD, settings, 'event', 'evt-1') == 1
+
+
+async def test_current_revision_is_unknown_before_the_calendar_is_synced(
+    repo: EventRepo, source: WorkshopReminders
+) -> None:
+    # Its stored events may be from before a restart.
+    await store(repo, CALENDAR, luma_event('evt-1', NOW + DAY))
+    settings = server_settings(calendar_id=CALENDAR)
+
+    assert await source.current_revision(GUILD, settings, 'event', 'evt-1') is None
+
+
+@pytest.mark.parametrize(
+    ('calendar_id', 'subject', 'luma_id'),
+    [
+        (CALENDAR, 'event', 'evt-elsewhere'),  # another calendar's
+        (CALENDAR, 'event', 'evt-unknown'),
+        (CALENDAR, 'contest', 'evt-1'),  # not a workshop
+        (None, 'event', 'evt-1'),  # a server that follows no calendar
+    ],
+    ids=['other calendar', 'unknown', 'other subject', 'no calendar'],
+)
+async def test_current_revision_is_unknown_for_what_the_server_does_not_have(
+    repo: EventRepo,
+    source: WorkshopReminders,
+    calendar_id: str | None,
+    subject: str,
+    luma_id: str,
+) -> None:
+    await store(repo, CALENDAR, luma_event('evt-1', NOW + DAY))
+    await store(repo, OTHER_CALENDAR, luma_event('evt-elsewhere', NOW + DAY))
+    source.mark_synced(CALENDAR)
+    source.mark_synced(OTHER_CALENDAR)
+    settings = server_settings(calendar_id=calendar_id)
+
+    assert await source.current_revision(GUILD, settings, subject, luma_id) is None

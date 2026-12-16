@@ -139,6 +139,16 @@ Reading a site and posting meet only in the database, so a site that is down
 doesn't stop reminders of what is already known. The weekly problem, the algorithm
 of the month and contest results plan their own posts, but publish the same way.
 
+`kcpc.reconcile` settles a post whose send may not have arrived. It looks for the
+post in the channel, and resends it only if the search was possible: without View
+Channel or Read Message History it can't search (without the latter, Discord returns
+an empty history, not an error), so the post waits, with a warning once a day. It resends only while the feature is on, the post
+hasn't expired, and the feature's resend check (`core/publishing.ResendChecks`)
+agrees: a reminder whose occurrence was moved, cancelled or reinstated, results the
+server turned off, or an algorithm topic since replaced, is given up. A post that
+can't be settled before it expires is given up as lost, and `publish` sends nothing
+already expired.
+
 ### Codeforces data
 
 `ContestCache` sends `ContestListRefresh`, which wakes the caches of rating changes
@@ -295,6 +305,7 @@ which each of the three link paths reports.
 | `;remind` keeps its own timers, checked, kept by time and retried, rather than moving to KCPC's reminder engine (#29) | The move needs a contest source over TLE's cache, and every server's settings moved from `user.db` to KCPC's | No record of sends: a restart forgets them, and a timed-out send retried minutes later can post twice. "One reminder system" stays open |
 | The bot closes in steps, each within a time limit (#31) | A close that stopped at its first failure left the bot connected, part of it closed, and `;meta kill` never exited | A step that fails or hangs costs at most its limit; the process then ends with code 1 |
 | A task's wait that fails is tried again, and `stop()` waits for the task to end (#31) | A failed wait ended a task with no trace, and a monitor stopped and started again found itself still running | `;meta tasks` shows each task's failures and last error |
+| A post is resent only after a search that could find it, and only if its feature's check still wants it (#32) | An empty history was read as a post not sent, and a bot without Read Message History sees only empty histories, so posts went out twice; old text was resent for features turned off or events that had moved | A post that can't be checked waits until it expires, then counts as lost. `;algo reroll` waits until this month's post is checked. A grouped reminder with one changed occurrence is given up whole |
 | A problem is one per contest and index, but solved by its name (#30) | Problems of one name in different contests are different, and the list kept only one of each name | A member who solved one problem of a name isn't offered another of it: never a solved problem, at the cost of a few unsolved ones |
 | Marking who left skips a server that is unavailable or not chunked, and refuses to mark at least 10 handles, and more than half, inactive at once (#27) | A member list that only partly loaded makes members who are there look gone | `mark_active_members` reactivates and deactivates in one transaction; only `/_updatestatus force:true` passes the limit |
 
@@ -339,7 +350,12 @@ Update `test_access_table.py`, `test_command_catalog.py` and, for a slash form,
 4. In `cog_load`, add jobs last, and undo earlier steps on an error: discord.py
    doesn't call `cog_unload` then.
 5. Put `kcpc_admin_only()` on each admin command, and add the rules.
-6. Update `test_extensions.py`, `test_boot.py`, `test_feature_texts.py` and the tests
+6. For automatic posts, register a resend check in `services.resend_checks` for its
+   feature and key prefix, before the steps undone on an error, and unregister it in
+   `cog_unload`. Without one, a post whose send may not have arrived is never resent.
+   `always_resend` suits a post that nothing can make out of date. A reminder source
+   needs none: `ReminderEngine.register` adds checks that compare `current_revision`.
+7. Update `test_extensions.py`, `test_boot.py`, `test_feature_texts.py` and the tests
    of a TLE command.
 
 **Contest site.** On clist.by, add a `ClistSource` to `clist_sources`. Otherwise write
@@ -363,6 +379,9 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
 - **Stored settings keep every field.** A new default, such as another contest
   platform, doesn't reach servers that have already changed that feature's settings.
 - **Job names, delivery keys and topic slugs are stored.** Don't rename them.
+- **A delivery key's prefix finds its resend check.** The part before the first `:`
+  (`remind`, `notice`, `results`, `algo`, `weekly`) and the feature choose the check;
+  a key with a new prefix waits until it expires unless a check is registered for it.
 - **A reminder revision means one start and one state.** If a source uses it again,
   the new post counts as already made.
 - **Event waits are one-shot.** An event sent while its task is running is missed.

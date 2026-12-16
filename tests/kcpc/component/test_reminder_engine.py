@@ -12,6 +12,7 @@ import sqlite3
 from collections.abc import Collection, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import pytest
@@ -26,7 +27,16 @@ from tle.kcpc.core.ledger import (
     DeliveryStatus,
 )
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome, PublishResult
+from tle.kcpc.core.publishing import (
+    RESEND,
+    PublishOutcome,
+    PublishResult,
+    ResendChecks,
+    ResendDecision,
+    Verdict,
+    always_resend,
+    give_up,
+)
 from tle.kcpc.core.reminders import (
     Notice,
     NoticeKind,
@@ -101,6 +111,9 @@ class FakeSource:
         self.calls: list[Call] = []
         self.failing_guilds: set[int] = set()
         self.error: type[Exception] = RuntimeError
+        # Whether it can tell an occurrence's current revision, as a real
+        # source can once it has synced.
+        self.synced = True
         self._policy = policy
 
     def policy(self, settings: FeatureSettings) -> ReminderPolicy:
@@ -114,6 +127,16 @@ class FakeSource:
         if guild_id in self.failing_guilds:
             raise self.error(f'no occurrences for guild {guild_id}')
         return [item for item in self.items if start <= item.start < end]
+
+    async def current_revision(
+        self, guild_id: int, settings: FeatureSettings, subject: str, subject_id: str
+    ) -> int | None:
+        if not self.synced:
+            return None
+        for item in self.items:
+            if (item.subject, item.subject_id) == (subject, subject_id):
+                return item.revision
+        return None
 
     def render(self, notice: Notice) -> OutgoingMessage:
         self.rendered.append(notice)
@@ -140,9 +163,14 @@ class OutcomePublisher:
 
 @pytest.fixture
 def publisher(
-    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger
+    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger, clock: FakeClock
 ) -> FakePublisher:
-    return FakePublisher(guild_settings, ledger)
+    return FakePublisher(guild_settings, ledger, clock=clock)
+
+
+@pytest.fixture
+def checks() -> ResendChecks:
+    return ResendChecks()
 
 
 @pytest.fixture
@@ -151,8 +179,9 @@ def engine(
     ledger: DeliveryLedger,
     publisher: FakePublisher,
     clock: FakeClock,
+    checks: ResendChecks,
 ) -> ReminderEngine:
-    return ReminderEngine(guild_settings, ledger, publisher, clock)
+    return ReminderEngine(guild_settings, ledger, publisher, clock, checks=checks)
 
 
 async def set_up(
@@ -1115,3 +1144,256 @@ async def test_the_fake_publisher_posts_for_one_guild_and_feature(
 ) -> None:
     with pytest.raises(ValueError, match='exactly one guild and feature'):
         await publisher.publish(deliveries, OutgoingMessage())
+
+
+# Resend checks: a reminder or notice whose send may not have arrived goes out
+# again only for its occurrence's current revision.
+
+
+async def sent_reminder(
+    engine: ReminderEngine, ledger: DeliveryLedger, clock: FakeClock
+) -> DeliveryRecord:
+    """The 1h reminder of evt-1, posted."""
+    await tick_at(clock, engine, S - HOUR)
+    return await get(ledger, reminder_key('60m'))
+
+
+async def resend_decision(
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    records: Sequence[DeliveryRecord],
+) -> ResendDecision:
+    check = checks.check_for(records[0])
+    assert check is not None
+    settings = await guild_settings.get(GUILD, WORKSHOPS)
+    return await check(records, settings)
+
+
+def keyed(key: str) -> Any:
+    """What ResendChecks.check_for reads of a record: its feature and key."""
+    return SimpleNamespace(feature=WORKSHOPS, key=key)
+
+
+async def test_registering_a_source_adds_resend_checks_for_its_reminders_and_notices(
+    engine: ReminderEngine, checks: ResendChecks, source: FakeSource
+) -> None:
+    assert checks.check_for(keyed(reminder_key('60m'))) is not None
+    assert checks.check_for(keyed('notice:1:event:evt-1:moved:r1')) is not None
+
+    engine.unregister(WORKSHOPS)
+
+    assert checks.check_for(keyed(reminder_key('60m'))) is None
+    assert checks.check_for(keyed('notice:1:event:evt-1:moved:r1')) is None
+
+
+async def test_a_source_whose_checks_cannot_register_is_not_registered(
+    engine: ReminderEngine, checks: ResendChecks, guild_settings: GuildSettingsRepo
+) -> None:
+    await set_up(guild_settings)
+    checks.register(WORKSHOPS, 'notice', always_resend)
+
+    with pytest.raises(ValueError):
+        engine.register(FakeSource())
+
+    assert engine.features == []
+    # The reminders' check, registered first, was taken back.
+    assert checks.check_for(keyed(reminder_key('60m'))) is None
+
+
+async def test_a_reminder_of_an_unchanged_occurrence_is_resent(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    reminder = await sent_reminder(engine, ledger, clock)
+
+    assert await resend_decision(checks, guild_settings, [reminder]) == RESEND
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        [{'start': S + 2 * HOUR}],
+        [{'cancelled': True}],
+        [{'cancelled': True}, {'cancelled': False}],
+    ],
+    ids=['moved', 'cancelled', 'reinstated'],
+)
+async def test_a_reminder_of_an_occurrence_that_changed_is_given_up(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    changes: list[dict[str, Any]],
+) -> None:
+    # Its stored text gives what members were told then: once, it went out
+    # again as it was.
+    reminder = await sent_reminder(engine, ledger, clock)
+    for change in changes:
+        source.change('evt-1', **change)
+
+    assert await resend_decision(checks, guild_settings, [reminder]) == give_up(
+        'changed'
+    )
+
+
+@pytest.mark.parametrize(
+    ('changes', 'expected'),
+    [
+        (
+            [{'start': S + 10 * MINUTE}],
+            ['evt-1 1440m r0', 'evt-1 moved r1', 'evt-1 60m r1'],
+        ),
+        (
+            [{'cancelled': True}, {'cancelled': False}],
+            ['evt-1 1440m r0', 'evt-1 60m r2'],
+        ),
+    ],
+    ids=['moved', 'reinstated'],
+)
+async def test_a_reminder_given_up_as_changed_goes_out_for_the_new_revision(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    publisher: FakePublisher,
+    changes: list[dict[str, Any]],
+    expected: list[str],
+) -> None:
+    # Once, it counted as handled, and members got no reminder at all.
+    await tick_at(clock, engine, S - DAY)
+    publisher.fail_next(PublishOutcome.PENDING)
+    await tick_at(clock, engine, S - HOUR)
+    unsent = await get(ledger, reminder_key('60m'))
+    for change in changes:
+        source.change('evt-1', **change)
+    # As the publisher does with a post it didn't find.
+    decision = await resend_decision(checks, guild_settings, [unsent])
+    assert decision == give_up('changed')
+    await ledger.mark_skipped(unsent.batch, 'changed')
+
+    await tick_at(clock, engine, S - 50 * MINUTE)
+
+    assert posted(publisher) == expected
+
+
+async def test_a_resend_waits_while_the_source_cannot_tell(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    # Such as just after a restart, before the source has synced.
+    reminder = await sent_reminder(engine, ledger, clock)
+    source.synced = False
+
+    decision = await resend_decision(checks, guild_settings, [reminder])
+
+    assert decision.verdict is Verdict.WAIT
+
+
+@pytest.mark.parametrize(
+    ('kind', 'policy', 'wanted'),
+    [
+        ('60m', ReminderPolicy(offsets=(DAY,)), False),
+        ('60m', ReminderPolicy(offsets=(DAY, HOUR)), True),
+        ('start', ReminderPolicy(offsets=(HOUR,)), False),
+        ('start', ReminderPolicy(offsets=(HOUR,), announce_start=True), True),
+    ],
+    ids=['offset dropped', 'offset kept', 'start posts off', 'start posts on'],
+)
+async def test_a_reminder_the_guild_no_longer_wants_is_given_up(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    kind: str,
+    policy: ReminderPolicy,
+    wanted: bool,
+) -> None:
+    reminder = replace(await sent_reminder(engine, ledger, clock), kind=kind)
+    source._policy = policy
+
+    decision = await resend_decision(checks, guild_settings, [reminder])
+
+    assert decision == (RESEND if wanted else give_up('not-wanted'))
+
+
+async def test_a_notice_of_the_current_revision_is_resent(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    # No offset to check: a notice says what changed.
+    reminder = await sent_reminder(engine, ledger, clock)
+    source.change('evt-1', start=S + 2 * HOUR)
+    notice = replace(
+        reminder, key='notice:1:event:evt-1:moved:r1', kind='moved', revision=1
+    )
+
+    assert await resend_decision(checks, guild_settings, [notice]) == RESEND
+
+
+async def test_a_group_is_given_up_if_any_occurrence_changed(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    reminder = await sent_reminder(engine, ledger, clock)
+    # One the source doesn't know (it would wait), then one that changed.
+    unknown = replace(reminder, subject_id='evt-9')
+    source.change('evt-1', start=S + 2 * HOUR)
+
+    decision = await resend_decision(checks, guild_settings, [unknown, reminder])
+
+    assert decision == give_up('changed')
+
+
+async def test_a_record_without_a_revision_is_given_up(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    reminder = replace(await sent_reminder(engine, ledger, clock), revision=None)
+
+    assert await resend_decision(checks, guild_settings, [reminder]) == give_up(
+        'unknown'
+    )
+
+
+@pytest.mark.parametrize('cleared', ['subject', 'subject_id'])
+async def test_a_record_without_a_subject_is_given_up(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    cleared: str,
+) -> None:
+    sent = await sent_reminder(engine, ledger, clock)
+    reminder = replace(sent, **{cleared: None})
+
+    assert await resend_decision(checks, guild_settings, [reminder]) == give_up(
+        'unknown'
+    )

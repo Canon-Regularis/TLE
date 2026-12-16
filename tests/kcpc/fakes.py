@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from tle.kcpc.core.clock import Clock
 from tle.kcpc.core.ledger import Delivery, DeliveryLedger
 from tle.kcpc.core.messages import OutgoingMessage
 from tle.kcpc.core.publishing import PublishOutcome, PublishResult
@@ -39,18 +40,27 @@ class FakePublisher:
     It does what ``DiscordPublisher`` does with a working channel. It raises
     ``RuntimeError`` inside a database transaction, and ``ValueError`` unless
     the deliveries share one guild and feature. It returns NOT_CONFIGURED,
-    recording nothing, while the feature is disabled or has no channel. Then it
+    recording nothing, while the feature is disabled or has no channel. Given
+    a ``clock``, a post with a delivery whose ``expires_at`` has passed is
+    never sent: each new delivery is recorded as skipped ('expired'), and it
+    returns SKIPPED, or ALREADY_HANDLED if none is new. (Without one, tests
+    may replay past slots with the clock where it is.) Otherwise it
     claims the deliveries, returning ALREADY_HANDLED if none is new, records
     the post, confirms it in the ledger and returns SENT. ``fail_next`` makes
     posts fail instead, and ``undeliverable_next`` makes them UNDELIVERABLE.
     """
 
     def __init__(
-        self, guild_settings: GuildSettingsRepo, ledger: DeliveryLedger
+        self,
+        guild_settings: GuildSettingsRepo,
+        ledger: DeliveryLedger,
+        *,
+        clock: Clock | None = None,
     ) -> None:
         self.posts: list[Post] = []
         self._settings = guild_settings
         self._ledger = ledger
+        self.clock = clock
         self._failures: deque[PublishOutcome | Exception] = deque()
         self._undeliverable: deque[str] = deque()
         self._message_ids = itertools.count(FIRST_MESSAGE_ID)
@@ -97,6 +107,20 @@ class FakePublisher:
         if self._undeliverable:
             reason = self._undeliverable.popleft()
             return PublishResult(PublishOutcome.UNDELIVERABLE, reason=reason)
+        now = None if self.clock is None else self.clock.now()
+        if now is not None and any(
+            d.expires_at is not None and d.expires_at <= now for d in deliveries
+        ):
+            recorded = [
+                delivery.key
+                for delivery in deliveries
+                if await self._ledger.record_skip(delivery, 'expired')
+            ]
+            if not recorded:
+                return PublishResult(PublishOutcome.ALREADY_HANDLED)
+            return PublishResult(
+                PublishOutcome.SKIPPED, reason='expired', keys=tuple(recorded)
+            )
         claimed, batch = await self._ledger.claim(
             deliveries, channel_id=config.channel_id, message=message
         )

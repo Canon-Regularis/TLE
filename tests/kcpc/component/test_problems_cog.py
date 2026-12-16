@@ -24,6 +24,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, TypeVar, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 
@@ -48,7 +49,7 @@ from tle.kcpc.core.errors import ExternalServiceError, KcpcUserError
 from tle.kcpc.core.http import HttpClient
 from tle.kcpc.core.ledger import Delivery, DeliveryLedger
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome
+from tle.kcpc.core.publishing import PublishOutcome, always_resend
 from tle.kcpc.core.reminders import ReminderEngine
 from tle.kcpc.core.schedule import Every
 from tle.kcpc.core.scheduler import ScheduledJob, Scheduler
@@ -432,9 +433,9 @@ def feature_registry() -> FeatureRegistry:
 
 @pytest.fixture
 def publisher(
-    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger
+    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger, clock: FakeClock
 ) -> FakePublisher:
-    return FakePublisher(guild_settings, ledger)
+    return FakePublisher(guild_settings, ledger, clock=clock)
 
 
 @pytest.fixture
@@ -3421,3 +3422,50 @@ async def test_a_bug_gets_an_apology_and_is_logged(
     assert reply(ctx, ephemeral=True).description == UNEXPECTED_ERROR_MESSAGE
     (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert record.exc_info is not None and str(record.exc_info[1]) == 'boom'
+
+
+# The resend check of its posts.
+
+
+def weekly_post() -> Any:
+    """What ResendChecks.check_for reads of one of its posts' records."""
+    return SimpleNamespace(feature=WEEKLY, key='weekly:1:problem:2026-11-06')
+
+
+async def test_the_cog_registers_its_resend_check_while_loaded(
+    bot: KcpcBot, services: KcpcServices
+) -> None:
+    post = weekly_post()
+    assert services.resend_checks.check_for(post) is not None
+    assert services.resend_checks.check_for(post) is always_resend
+
+    await bot.remove_cog('KcpcProblems')
+
+    assert services.resend_checks.check_for(post) is None
+
+
+async def test_a_load_that_cannot_register_its_resend_check_changes_nothing(
+    admin_bot: KcpcBot, services: KcpcServices
+) -> None:
+    services.resend_checks.register(WEEKLY, 'weekly', always_resend)
+
+    with pytest.raises(ValueError, match='already registered'):
+        await load_problems(admin_bot)
+
+    assert_nothing_left_by_a_failed_load(admin_bot)
+    assert services.scheduler.status() == []
+    # Still the other one.
+    assert services.resend_checks.check_for(weekly_post()) is always_resend
+
+
+async def test_a_failed_load_takes_its_resend_check_back(
+    admin_bot: KcpcBot, services: KcpcServices
+) -> None:
+    kcpc = command_named(admin_bot, 'kcpc')
+    assert isinstance(kcpc, commands.HybridGroup)
+    kcpc.add_command(commands.hybrid_group(name='weekly')(other_weekly))
+
+    with pytest.raises(commands.CommandRegistrationError):
+        await load_problems(admin_bot)
+
+    assert services.resend_checks.check_for(weekly_post()) is None

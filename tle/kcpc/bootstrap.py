@@ -15,6 +15,7 @@ from tle.kcpc.core.db import Database
 from tle.kcpc.core.http import HttpClient
 from tle.kcpc.core.ledger import DeliveryLedger
 from tle.kcpc.core.migrations import open_database
+from tle.kcpc.core.publishing import ResendChecks
 from tle.kcpc.core.reminders import ReminderEngine
 from tle.kcpc.core.schedule import Every
 from tle.kcpc.core.scheduler import ScheduledJob, Scheduler
@@ -73,8 +74,15 @@ def _assemble(
     features.register(WORKSHOPS_SPEC, replace=True)
     guild_settings = GuildSettingsRepo(db, clock, features)
     ledger = DeliveryLedger(db, clock)
-    publisher = DiscordPublisher(bot, guild_settings, ledger, clock)
-    reminders = ReminderEngine(guild_settings, ledger, publisher, clock)
+    # One for all: the publisher asks the checks that the reminders and the
+    # features register.
+    resend_checks = ResendChecks()
+    publisher = DiscordPublisher(
+        bot, guild_settings, ledger, clock, checks=resend_checks
+    )
+    reminders = ReminderEngine(
+        guild_settings, ledger, publisher, clock, checks=resend_checks
+    )
     scheduler = Scheduler(db, clock, ready=bot.wait_until_ready)
     # The publisher that features post through: it leaves alone the posts it
     # is still sending, which another instance would not know about.
@@ -91,6 +99,7 @@ def _assemble(
         publisher=publisher,
         reminders=reminders,
         scheduler=scheduler,
+        resend_checks=resend_checks,
     )
 
 

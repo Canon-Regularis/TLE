@@ -7,8 +7,11 @@ it skipped if Discord refused the message. When the outcome of a send is unknown
 (a timeout, a Discord 5xx, or an unexpected error once the send has begun) the
 batch stays claimed, and ``reconcile`` later looks for the marker in the
 channel: a post that is there is confirmed, and one that is not is sent again
-while it is still worth sending. Every send of a batch carries the same nonce,
-so Discord also answers a repeat within a few minutes with the first post.
+while it is still worth sending: unexpired, its feature on, and wanted by its
+feature's ``ResendCheck``. A post that can't be looked for, as the bot can't
+read the channel's history, is never sent again; it waits until it can be, or
+until it expires. Every send of a batch carries the same nonce, so Discord also
+answers a repeat within a few minutes with the first post.
 
 Call ``publish`` outside any database transaction (see ``Publisher.publish``).
 """
@@ -31,7 +34,13 @@ from tle.kcpc.bot.embeds import find_batch_marker, to_embed
 from tle.kcpc.core.clock import Clock
 from tle.kcpc.core.ledger import Delivery, DeliveryLedger, DeliveryRecord
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome, PublishResult
+from tle.kcpc.core.publishing import (
+    PublishOutcome,
+    PublishResult,
+    ResendChecks,
+    Verdict,
+    key_prefix,
+)
 from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo
 
 logger = logging.getLogger(__name__)
@@ -54,6 +63,11 @@ _THREAD_POST_PERMISSIONS = (
     'read_message_history',
 )
 
+# What the bot needs to search a channel for its posts. Without Read Message
+# History, Discord answers with an empty history rather than an error, which
+# would look like a post that never arrived.
+_SEARCH_PERMISSIONS = ('view_channel', 'read_message_history')
+
 # Failures after which a request may or may not have reached Discord.
 _NETWORK_ERRORS = (asyncio.TimeoutError, aiohttp.ClientError, OSError)
 
@@ -75,12 +89,15 @@ class ReconcileReport:
 
     - confirmed: the post was found in its channel, so it is marked sent.
     - resent: it was not found and still worth sending, so it was sent again.
-    - lost: it was not found, and has expired or has no stored message.
-    - skipped: its channel is gone, the channel's history can't be read or is
-      too long to search in full, or Discord refused the resend.
-    - pending: left for the next run, because Discord could not be reached, the
-      guild is unavailable, the resend failed unexpectedly, or the batch is
-      being sent right now.
+    - lost: given up without being found: it expired before it could be found
+      or sent again, has no stored message, its feature was turned off, or its
+      feature no longer wants it.
+    - skipped: its channel is gone, the channel's history is too long to
+      search in full, or Discord refused the resend.
+    - pending: left for the next run, because the bot can't read the channel's
+      history or send there, Discord could not be reached, the guild is
+      unavailable, its feature can't tell yet (or has no resend check), the
+      resend failed unexpectedly, or the batch is being sent right now.
     - failed: settling it raised an unexpected error, which was logged.
     """
 
@@ -126,11 +143,16 @@ class DiscordPublisher:
         *,
         stale_after: timedelta = timedelta(minutes=2),
         alert_interval: timedelta = timedelta(days=1),
+        checks: ResendChecks | None = None,
     ) -> None:
+        """``checks`` are the features' resend checks, shared with what
+        registers them (``KcpcServices.resend_checks``).
+        """
         self._bot = bot
         self._settings = settings
         self._ledger = ledger
         self._clock = clock
+        self._checks = ResendChecks() if checks is None else checks
         self._stale_after = stale_after
         self._alerts = _Throttle(clock, alert_interval)
         # Batches being sent right now. discord.py retries 5xx responses itself,
@@ -153,6 +175,9 @@ class DiscordPublisher:
         claim must be committed before the post is sent (``Publisher.publish``
         explains why). The check comes first, so misuse fails even while the
         feature is off.
+
+        A post with a delivery whose ``expires_at`` has passed is never sent:
+        its deliveries are recorded as skipped ('expired').
         """
         self._ledger.require_outside_transaction()
         guild_id, feature = _scope(deliveries)
@@ -181,6 +206,8 @@ class DiscordPublisher:
         if missing:
             reason = 'missing-permissions: ' + ', '.join(missing)
             return self._undeliverable(guild_id, channel.id, feature, reason)
+        if self._any_expired(deliveries):
+            return await self._skip_expired(deliveries, feature)
         role = self._mention_role(channel, feature, config, message)
         claimed, batch = await self._ledger.claim(
             deliveries, channel_id=channel.id, message=message
@@ -195,8 +222,13 @@ class DiscordPublisher:
 
         Each post is looked for in its channel. A post that is there is
         confirmed. One that is not is sent again under the same batch if every
-        delivery is unexpired and the message was stored, and otherwise given
-        up as lost. An error in one batch is logged, and the others still run.
+        delivery is unexpired, the message was stored, its feature is on, and
+        the feature's resend check wants it; otherwise it is given up as lost,
+        or left for the next run while the feature can't tell. A post that
+        can't be looked for, as the bot can't read the channel's history,
+        waits, and is never sent again while unchecked. Anything past its
+        expiry is given up. An error in one batch is logged, and the others
+        still run.
         """
         bot_user = self._bot.user
         if bot_user is None:  # not logged in, so our own posts can't be recognised
@@ -448,9 +480,13 @@ class DiscordPublisher:
         self, records: Sequence[DeliveryRecord], bot_user_id: int
     ) -> _Settled:
         first = records[0]
+        expired = self._any_expired(records)
+        config = await self._settings.get(first.guild_id, first.feature)
         channel = self._post_channel(first.guild_id, first.channel_id)
         if channel is None:
             if self._guild_unavailable(first.guild_id):
+                if expired:
+                    return await self._expire(first, 'the guild was unavailable')
                 logger.info(
                     'Guild %d is unavailable, so KCPC batch %s waits for it',
                     first.guild_id,
@@ -467,22 +503,20 @@ class DiscordPublisher:
                 first.guild_id,
             )
             return _Settled.SKIPPED
+        # First: without Read Message History, the history comes back empty, as
+        # if the post had never arrived (without View Channel, Discord refuses).
+        unsearchable = _missing(channel, _SEARCH_PERMISSIONS)
+        if unsearchable:
+            return await self._unverifiable(
+                first, channel, config, expired, unsearchable
+            )
         claimed_at = min(record.claimed_at for record in records)
         try:
             post = await self._find_post(channel, first.batch, claimed_at, bot_user_id)
         except discord.Forbidden:
-            await self._skip(
-                first,
-                'unverifiable',
-                "KCPC can't read the history of channel %d in guild %d, so it "
-                "can't tell whether a %s post (batch %s) arrived, and skipped it. "
-                'Give the bot Read Message History there.',
-                channel.id,
-                first.guild_id,
-                first.feature,
-                first.batch,
+            return await self._unverifiable(
+                first, channel, config, expired, _SEARCH_PERMISSIONS
             )
-            return _Settled.SKIPPED
         except _HistoryTooLong:
             await self._skip(
                 first,
@@ -499,6 +533,10 @@ class DiscordPublisher:
             )
             return _Settled.SKIPPED
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            if expired:
+                return await self._expire(
+                    first, f'searching its channel kept failing ({exc!r})'
+                )
             logger.info(
                 'Could not search channel %d for KCPC batch %s (%r); will retry',
                 channel.id,
@@ -507,9 +545,40 @@ class DiscordPublisher:
             )
             return _Settled.PENDING
         if post is not None:
+            # It went out, whatever has changed since.
             await self._ledger.confirm(first.batch, post.id)
             return _Settled.CONFIRMED
-        return await self._resend_or_give_up(channel, records)
+        return await self._resend_or_give_up(channel, records, config)
+
+    async def _unverifiable(
+        self,
+        first: DeliveryRecord,
+        channel: PostChannel,
+        config: FeatureSettings,
+        expired: bool,
+        missing: Sequence[str],
+    ) -> _Settled:
+        """A post whose channel can't be searched: never sent again unchecked.
+        It waits until the bot can search, unless it has expired or its
+        feature was turned off.
+        """
+        if expired:
+            return await self._expire(first, "its channel's history couldn't be read")
+        off = _off_reason(config)
+        if off is not None:
+            return await self._give_up(first, off, _OFF_TEXT[off], alert=False)
+        self._alert(
+            (first.guild_id, channel.id, 'unverifiable'),
+            "KCPC can't read the history of channel %d in guild %d, so it can't "
+            'tell whether a %s post (batch %s) arrived. It is never sent again '
+            'unchecked: give the bot %s there, or it is given up once it expires.',
+            channel.id,
+            first.guild_id,
+            first.feature,
+            first.batch,
+            _permission_names(missing),
+        )
+        return _Settled.PENDING
 
     async def _find_post(
         self,
@@ -540,21 +609,101 @@ class DiscordPublisher:
             raise _HistoryTooLong
         return None
 
-    def _any_expired(self, records: Sequence[DeliveryRecord]) -> bool:
+    def _any_expired(self, deliveries: Sequence[Delivery | DeliveryRecord]) -> bool:
         now = self._clock.now()
         return any(
-            record.expires_at is not None and record.expires_at <= now
-            for record in records
+            delivery.expires_at is not None and delivery.expires_at <= now
+            for delivery in deliveries
+        )
+
+    async def _skip_expired(
+        self, deliveries: Sequence[Delivery], feature: str
+    ) -> PublishResult:
+        """Record a post that expired before it was sent as skipped, unsent."""
+        recorded = [
+            delivery.key
+            for delivery in deliveries
+            if await self._ledger.record_skip(delivery, 'expired')
+        ]
+        if not recorded:
+            return PublishResult(PublishOutcome.ALREADY_HANDLED)
+        logger.info(
+            'A KCPC %s post (%s) expired before it was sent, so it was skipped',
+            feature,
+            ', '.join(recorded),
+        )
+        return PublishResult(
+            PublishOutcome.SKIPPED, reason='expired', keys=tuple(recorded)
         )
 
     async def _resend_or_give_up(
-        self, channel: PostChannel, records: Sequence[DeliveryRecord]
+        self,
+        channel: PostChannel,
+        records: Sequence[DeliveryRecord],
+        config: FeatureSettings,
     ) -> _Settled:
         """Send a post that never arrived again, unless it is no longer possible
-        or worth it: its message was not stored, or a delivery has expired."""
+        or worth it: its message was not stored, a delivery has expired, its
+        feature was turned off, or its feature's resend check doesn't want it.
+        It waits while the bot can't send there or the feature can't tell.
+
+        Expiry is read from the clock here, and again after the check: the
+        search before, and the check, can take a while.
+        """
         first = records[0]
-        if first.payload is not None and not self._any_expired(records):
-            return await self._resend(channel, first, first.payload)
+        if first.payload is None or self._any_expired(records):
+            return await self._lose(channel, first)
+        off = _off_reason(config)
+        if off is not None:
+            return await self._give_up(first, off, _OFF_TEXT[off], alert=False)
+        missing = missing_post_permissions(channel)
+        if missing:
+            self._alert(
+                (first.guild_id, channel.id, 'cannot-resend'),
+                'A KCPC %s post (batch %s) never arrived in channel %d of guild %d, '
+                'and the bot lacks %s there to send it again. It waits, and is '
+                'given up once it expires.',
+                first.feature,
+                first.batch,
+                channel.id,
+                first.guild_id,
+                _permission_names(missing),
+            )
+            return _Settled.PENDING
+        check = self._checks.check_for(first)
+        if check is None:
+            self._alert(
+                ('no-check', first.feature, key_prefix(first.key)),
+                'No resend check is registered for KCPC %s posts (%s), so batch %s '
+                "isn't sent again: it waits, and is given up once it expires.",
+                first.feature,
+                key_prefix(first.key),
+                first.batch,
+            )
+            return _Settled.PENDING
+        decision = await check(records, config)
+        if decision.verdict is Verdict.WAIT:
+            logger.info(
+                "KCPC batch %s waits: its %s feature can't tell yet whether to send "
+                'it again (%s)',
+                first.batch,
+                first.feature,
+                decision.reason,
+            )
+            return _Settled.PENDING
+        if decision.verdict is Verdict.GIVE_UP:
+            reason = decision.reason or 'not-wanted'
+            return await self._give_up(
+                first, reason, f'its feature no longer wants it ({reason})', alert=False
+            )
+        if self._any_expired(records):
+            return await self._lose(channel, first)
+        return await self._resend(channel, first, first.payload, config)
+
+    async def _lose(self, channel: PostChannel, first: DeliveryRecord) -> _Settled:
+        """Give up a post that never arrived and can't be sent again: its
+        message was not stored, or it expired.
+        """
         await self._skip(
             first,
             'lost',
@@ -569,13 +718,41 @@ class DiscordPublisher:
         return _Settled.LOST
 
     async def _resend(
-        self, channel: PostChannel, record: DeliveryRecord, message: OutgoingMessage
+        self,
+        channel: PostChannel,
+        record: DeliveryRecord,
+        message: OutgoingMessage,
+        config: FeatureSettings,
     ) -> _Settled:
         """Send the post again under its batch, mentioning the current role."""
-        config = await self._settings.get(record.guild_id, record.feature)
         role = self._mention_role(channel, record.feature, config, message)
         result = await self._send(channel, record.feature, record.batch, message, role)
         return _RESEND_SETTLED[result.outcome]
+
+    async def _expire(self, record: DeliveryRecord, why: str) -> _Settled:
+        """Give up a post that expired before KCPC could check it."""
+        return await self._give_up(
+            record,
+            'expired',
+            f'it expired before KCPC could check whether it arrived: {why}',
+            alert=True,
+        )
+
+    async def _give_up(
+        self, record: DeliveryRecord, reason: str, why: str, *, alert: bool
+    ) -> _Settled:
+        """Mark ``record``'s batch skipped for ``reason``, never to be sent
+        again. ``alert``: admins hear of it (a post that may be missing);
+        otherwise, as for a post its feature no longer wants, it is logged.
+        """
+        msg = 'A KCPC %s post (batch %s) in channel %s of guild %d was given up: %s.'
+        args = (record.feature, record.batch, record.channel_id, record.guild_id, why)
+        await self._ledger.mark_skipped(record.batch, reason)
+        if alert:
+            self._alert((record.guild_id, record.channel_id, reason), msg, *args)
+        else:
+            logger.info(msg, *args)
+        return _Settled.LOST
 
     async def _skip(
         self, record: DeliveryRecord, reason: str, msg: str, *args: object
@@ -603,19 +780,49 @@ class DiscordPublisher:
             logger.info(msg, *args)
 
 
+# Why a post of a feature that is off is given up, and what the log says.
+_OFF_TEXT = {
+    'disabled': 'its feature was turned off',
+    'no-channel': 'its feature has no channel any more',
+}
+
+
+def _off_reason(config: FeatureSettings) -> str | None:
+    """'disabled' or 'no-channel' if the feature can't post now; else None."""
+    if not config.enabled:
+        return 'disabled'
+    if config.channel_id is None:
+        return 'no-channel'
+    return None
+
+
+def _missing(channel: PostChannel, names: Sequence[str]) -> list[str]:
+    permissions = channel.permissions_for(channel.guild.me)
+    return [name for name in names if not getattr(permissions, name)]
+
+
+def _permission_names(names: Sequence[str]) -> str:
+    """Permissions as Discord names them, as in 'View Channel and Read Message
+    History'.
+    """
+    shown = [name.replace('_', ' ').title() for name in names]
+    if len(shown) <= 1:
+        return ''.join(shown)
+    return ', '.join(shown[:-1]) + ' and ' + shown[-1]
+
+
 def missing_post_permissions(channel: PostChannel) -> list[str]:
     """The permissions the bot lacks in ``channel`` to post there.
 
     Names are ``discord.Permissions`` attributes. Read Message History is
     needed too, for the reconciler to find the bot's posts.
     """
-    permissions = channel.permissions_for(channel.guild.me)
     required = (
         _THREAD_POST_PERMISSIONS
         if isinstance(channel, discord.Thread)
         else _POST_PERMISSIONS
     )
-    return [name for name in required if not getattr(permissions, name)]
+    return _missing(channel, required)
 
 
 def can_ping_role(channel: PostChannel, role: discord.Role) -> bool:

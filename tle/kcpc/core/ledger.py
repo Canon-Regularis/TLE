@@ -40,7 +40,13 @@ class Delivery:
 
     ``subject``, ``subject_id`` and ``kind`` identify what the delivery is about
     (e.g. 'event', a Luma id and the reminder offset), for ``latest_for`` and
-    ``history_for``. Past ``expires_at``, (re)sending it is pointless.
+    ``history_for``. Past ``expires_at``, (re)sending it is pointless: the
+    publisher never sends it then, and gives up a claim that couldn't be
+    checked by then. A claim without one can wait for its check indefinitely.
+
+    ``key`` starts with a prefix naming what made it, up to its first colon
+    (such as 'remind'), by which the publisher finds the feature's resend check
+    (see ``core.publishing.ResendChecks``).
     """
 
     key: str

@@ -369,6 +369,14 @@ class ContestRepo:
         )
         return None if row is None else _stored_contest(row)
 
+    async def by_key(self, platform: str, external_id: str) -> StoredContest | None:
+        """The contest ``external_id`` of ``platform``; None if unknown."""
+        row = await self._db.fetchone(
+            f'{_SELECT_CONTESTS} WHERE platform = ? AND external_id = ?',
+            (platform, external_id),
+        )
+        return None if row is None else _stored_contest(row)
+
     async def source_state(self, source: str) -> SourceState | None:
         """How syncing the source has gone; None if it was never attempted."""
         row = await self._db.fetchone(_SELECT_STATE, (source,))

@@ -39,6 +39,7 @@ from tle.kcpc.features.algo.service import (
     ALGO,
     ALGO_JOB,
     FOOTER,
+    KEY_PREFIX,
     POST_DAY,
     POST_TIME,
     AlgoService,
@@ -151,6 +152,8 @@ class KcpcAlgo(KcpcCog):
             self._schedule,
         )
         self._nest_subcommands()
+        # Before the steps undone on a failure: another's check stays.
+        services.resend_checks.register(ALGO, KEY_PREFIX, self._service.check_resend)
         try:
             if not attach_admin_group(self.bot, self.algo_admin):
                 withhold_admin_group(self, self.algo_admin)
@@ -167,11 +170,13 @@ class KcpcAlgo(KcpcCog):
         except BaseException:
             # Detaching a group that isn't attached does nothing.
             detach_admin_group(self.bot, self.algo_admin)
+            services.resend_checks.unregister(ALGO, KEY_PREFIX)
             raise
 
     async def cog_unload(self) -> None:
         """Stop the job and take the admin commands away."""
         await self.services.scheduler.remove(ALGO_JOB)
+        self.services.resend_checks.unregister(ALGO, KEY_PREFIX)
         detach_admin_group(self.bot, self.algo_admin)
 
     def _nest_subcommands(self) -> None:

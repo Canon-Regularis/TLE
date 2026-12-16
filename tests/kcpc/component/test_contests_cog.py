@@ -38,6 +38,7 @@ from tle.kcpc.core.errors import ExternalServiceError, KcpcUserError
 from tle.kcpc.core.http import HttpClient
 from tle.kcpc.core.ledger import DeliveryLedger
 from tle.kcpc.core.messages import OutgoingMessage
+from tle.kcpc.core.publishing import always_resend
 from tle.kcpc.core.reminders import Notice, ReminderEngine, ReminderPolicy
 from tle.kcpc.core.schedule import Every
 from tle.kcpc.core.scheduler import ScheduledJob, Scheduler
@@ -284,9 +285,9 @@ def feature_registry() -> FeatureRegistry:
 
 @pytest.fixture
 def publisher(
-    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger
+    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger, clock: FakeClock
 ) -> FakePublisher:
-    return FakePublisher(guild_settings, ledger)
+    return FakePublisher(guild_settings, ledger, clock=clock)
 
 
 @pytest.fixture
@@ -2367,3 +2368,50 @@ async def test_atcoder_handles_come_from_the_handle_registry(
     (post,) = publisher.posts
     assert post.keys == (f'results:{GUILD}:atcoder:abc478',)
     assert post.message.title == 'Results: AtCoder Beginner Contest 478'
+
+
+# The resend check of its posts.
+
+
+def results_post() -> Any:
+    """What ResendChecks.check_for reads of one of its posts' records."""
+    return SimpleNamespace(feature=CONTESTS, key='results:1:atcoder:abc400')
+
+
+async def test_the_cog_registers_its_resend_check_while_loaded(
+    bot: KcpcBot, services: KcpcServices
+) -> None:
+    post = results_post()
+    assert services.resend_checks.check_for(post) is not None
+
+    await bot.remove_cog('KcpcContests')
+
+    assert services.resend_checks.check_for(post) is None
+
+
+async def test_a_load_that_cannot_register_its_resend_check_changes_nothing(
+    admin_bot: KcpcBot, services: KcpcServices
+) -> None:
+    services.resend_checks.register(CONTESTS, 'results', always_resend)
+
+    with pytest.raises(ValueError, match='already registered'):
+        await load_contests(admin_bot)
+
+    assert_nothing_left_by_a_failed_load(admin_bot)
+    assert services.scheduler.status() == []
+    assert services.reminders.features == []
+    # Still the other one.
+    assert services.resend_checks.check_for(results_post()) is always_resend
+
+
+async def test_a_failed_load_takes_its_resend_check_back(
+    admin_bot: KcpcBot, services: KcpcServices
+) -> None:
+    kcpc = command_named(admin_bot, 'kcpc')
+    assert isinstance(kcpc, commands.HybridGroup)
+    kcpc.add_command(commands.hybrid_group(name='contests')(other_contests))
+
+    with pytest.raises(commands.CommandRegistrationError):
+        await load_contests(admin_bot)
+
+    assert services.resend_checks.check_for(results_post()) is None
