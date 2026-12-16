@@ -9,6 +9,7 @@ back and a few problems that have been there for years.
 """
 
 import asyncio
+import dataclasses
 import os
 import re
 from collections.abc import AsyncIterator
@@ -18,7 +19,7 @@ import pytest
 
 from tle.config import DEFAULT_HTTP_USER_AGENT
 from tle.kcpc.core.clock import SystemClock
-from tle.kcpc.core.http import DEFAULT_POLICIES, HostPolicy, HttpClient
+from tle.kcpc.core.http import DEFAULT_POLICIES, HttpClient
 from tle.kcpc.platforms.atcoder.editorials import AtCoderEditorialsClient
 from tle.kcpc.platforms.atcoder.problems import AtCoderProblemsClient
 from tle.kcpc.platforms.codeforces import fetch_problems
@@ -49,7 +50,10 @@ CODEFORCES_PROBLEM = '1520D'
 
 @pytest.fixture
 async def http() -> AsyncIterator[HttpClient]:
-    policies = {**DEFAULT_POLICIES, 'kenkoooo.com': HostPolicy(min_interval=PACE)}
+    # Slower than the bot, but with the bot's limits otherwise: its files are
+    # larger than most hosts may send.
+    kenkoooo = dataclasses.replace(DEFAULT_POLICIES['kenkoooo.com'], min_interval=PACE)
+    policies = {**DEFAULT_POLICIES, 'kenkoooo.com': kenkoooo}
     client = HttpClient(
         user_agent=DEFAULT_HTTP_USER_AGENT, clock=SystemClock(), policies=policies
     )

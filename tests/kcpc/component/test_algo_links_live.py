@@ -14,6 +14,7 @@ import pytest
 
 from tle.config import DEFAULT_HTTP_USER_AGENT
 from tle.kcpc.core.clock import SystemClock
+from tle.kcpc.core.errors import ExternalServiceError
 from tle.kcpc.core.http import HostPolicy, HttpClient
 from tle.kcpc.features.algo.catalog import ALGO_TOPICS
 
@@ -29,6 +30,9 @@ pytestmark = [
 ]
 
 PACE = 2.0  # seconds between requests to a site
+# Some articles pass the 2 MiB the bot allows a site it reads; it only links
+# these.
+PAGE_LIMIT = 16 * 1024 * 1024
 NOT_RETRIED = frozenset(range(300, 500)) - {429}
 LINKS = sorted(
     {
@@ -42,10 +46,8 @@ LINKS = sorted(
 
 @pytest.fixture
 async def http() -> AsyncIterator[HttpClient]:
-    policies = {
-        'www.geeksforgeeks.org': HostPolicy(min_interval=PACE),
-        'cp-algorithms.com': HostPolicy(min_interval=PACE),
-    }
+    policy = HostPolicy(min_interval=PACE, max_body_bytes=PAGE_LIMIT)
+    policies = {'www.geeksforgeeks.org': policy, 'cp-algorithms.com': policy}
     client = HttpClient(
         user_agent=DEFAULT_HTTP_USER_AGENT, clock=SystemClock(), policies=policies
     )
@@ -58,8 +60,12 @@ async def test_every_link_answers_where_the_catalog_says(http: HttpClient) -> No
         """What is wrong with ``url``; None if nothing is."""
         page, anchor = urldefrag(url)
         # A 404, say, comes back rather than raising, so that each broken link
-        # is named; 429s and 5xx responses are retried as usual.
-        response = await http.get(page, allow_status=NOT_RETRIED)
+        # is named; 429s and 5xx responses are retried as usual. A redirect to
+        # another site, which the client won't follow, is named too.
+        try:
+            response = await http.get(page, allow_status=NOT_RETRIED, service='It')
+        except ExternalServiceError as exc:
+            return f'{url}: {exc}'
         if response.status != 200:
             return f'{url}: HTTP {response.status}'
         # The catalog keeps each article where any redirect ended.
