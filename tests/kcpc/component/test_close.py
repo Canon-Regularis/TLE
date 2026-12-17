@@ -218,7 +218,7 @@ async def test_the_backups_and_kcpc_have_longer_than_the_other_steps(
     db_path: Path, steps: Steps, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     # A copy in progress gets time to end (it is never cancelled), and KCPC's
-    # own steps each have the default limit.
+    # own steps together need more than one step's limit.
     monkeypatch.setattr(tle_main, 'BACKUPS_STOP_TIME_LIMIT', 5.0)
     monkeypatch.setattr(tle_main, 'KCPC_SHUTDOWN_TIME_LIMIT', 5.0)
     slow = Backups if step == 'stop the backups' else KcpcServices
@@ -250,6 +250,18 @@ def test_meta_kill_waits_longer_than_the_bot_takes_to_close() -> None:
     # And Docker's grace period lets every step run out of time, with room
     # to exit.
     assert longest + 10 <= 70
+
+
+def test_kcpc_steps_fit_in_the_time_the_bot_gives_kcpc() -> None:
+    # Once, they added up to it exactly: if the others ran out of time,
+    # closing kcpc.db, the last, was cut short.
+    parts = SimpleNamespace(scheduler=None, http=None, db=None)
+    for owner in ('scheduler', 'http', 'db'):
+        setattr(parts, owner, SimpleNamespace(stop=None, close=None))
+    steps = KcpcServices._shutdown_steps(parts)  # type: ignore[arg-type]
+
+    assert [step.description for step in steps][-1] == 'close the database'
+    assert shutdown.time_limit_of(steps) < tle_main.KCPC_SHUTDOWN_TIME_LIMIT
 
 
 async def test_the_error_that_ended_the_run_is_logged_before_a_hard_exit(

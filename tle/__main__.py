@@ -41,7 +41,8 @@ logger = logging.getLogger(__name__)
 # other step has shutdown.STEP_TIME_LIMIT. The backups wait for a copy in
 # progress rather than cancel it: one that takes longer is left running, and
 # ends with the process (its .partial file is removed by the next copy). KCPC's
-# own steps each have STEP_TIME_LIMIT.
+# own steps together have less (see KcpcServices.shutdown), so that its last
+# one, closing kcpc.db, is never cut short.
 BACKUPS_STOP_TIME_LIMIT = 15.0
 KCPC_SHUTDOWN_TIME_LIMIT = 15.0
 

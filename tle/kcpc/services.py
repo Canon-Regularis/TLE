@@ -23,6 +23,12 @@ from tle.util.shutdown import Step, run_steps
 
 logger = logging.getLogger(__name__)
 
+# The time closing the HTTP client has, which closes only a session and a
+# resolver. It is less than STEP_TIME_LIMIT so that KCPC's steps together
+# take less than the time the bot gives KCPC to shut down (see tle.__main__):
+# the database, closed last, still has all of its time.
+HTTP_CLOSE_TIME_LIMIT = 4.0
+
 
 @dataclass
 class KcpcServices:
@@ -70,13 +76,14 @@ class KcpcServices:
         still run. Idempotent.
         """
         return await run_steps(
-            (
-                Step('stop the scheduler', self.scheduler.stop),
-                Step('close the HTTP client', self.http.close),
-                Step('close the database', self.db.close),
-            ),
-            logger=logger,
-            what='KCPC shutdown',
+            self._shutdown_steps(), logger=logger, what='KCPC shutdown'
+        )
+
+    def _shutdown_steps(self) -> tuple[Step, ...]:
+        return (
+            Step('stop the scheduler', self.scheduler.stop),
+            Step('close the HTTP client', self.http.close, HTTP_CLOSE_TIME_LIMIT),
+            Step('close the database', self.db.close),
         )
 
 

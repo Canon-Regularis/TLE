@@ -23,6 +23,7 @@ import jwt
 from aiohttp import web
 
 from tle.util import codeforces_api as cf, handle_linking
+from tle.util.shutdown import Step, run_steps
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,12 @@ _CF_TOKEN_URL = 'https://codeforces.com/oauth/token'
 _CF_ISSUER = 'https://codeforces.com'
 
 _STATE_TTL = 5 * 60  # 5 minutes
+
+# The times stopping the server and closing its HTTP session have, as the bot
+# closes. Together less than the shutdown.STEP_TIME_LIMIT the bot gives
+# ``OAuthServer.stop``, so that the session is closed in time.
+SERVER_STOP_TIME_LIMIT = 3.0
+SESSION_CLOSE_TIME_LIMIT = 1.0
 
 # What the member is told, privately, when their account couldn't be linked.
 LINK_FAILED_TEXT = (
@@ -213,14 +220,34 @@ class OAuthServer:
         await site.start()
         logger.info('OAuth callback server listening on port %d', self.port)
 
-    async def stop(self) -> None:
-        # The session closes even if the server fails to.
-        try:
-            if self._runner:
-                await self._runner.cleanup()
-        finally:
-            if self._session:
-                await self._session.close()
+    async def stop(self) -> bool:
+        """Stop the server, then close its HTTP session, each within a time
+        limit; whether both finished.
+
+        The session closes even if the server fails to stop, or is still
+        stopping (a callback in progress can hold it up), when its time runs
+        out.
+        """
+        return await run_steps(
+            (
+                Step('stop the server', self._stop_server, SERVER_STOP_TIME_LIMIT),
+                Step(
+                    'close its HTTP session',
+                    self._close_session,
+                    SESSION_CLOSE_TIME_LIMIT,
+                ),
+            ),
+            logger=logger,
+            what='OAuth server',
+        )
+
+    async def _stop_server(self) -> None:
+        if self._runner:
+            await self._runner.cleanup()
+
+    async def _close_session(self) -> None:
+        if self._session:
+            await self._session.close()
 
     async def _handle_callback(self, request: web.Request) -> web.Response:
         from tle import constants
