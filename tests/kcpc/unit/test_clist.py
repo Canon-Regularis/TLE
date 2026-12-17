@@ -10,7 +10,7 @@ made up.
 
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -524,6 +524,19 @@ class TestUpcoming:
 
         with pytest.raises(ExternalServiceError, match=UNREADABLE):
             await client.upcoming('codechef.com')
+
+    async def test_a_large_page_is_parsed_in_a_thread(
+        self,
+        site: FakeClist,
+        client: ClistClient,
+        threads: list[Callable[..., object]],
+    ) -> None:
+        site.serve(page(first_object()) + b' ' * (64 * 1024))
+
+        contests = await listed(client, 'codechef.com')
+
+        assert contests == [parse_contest(first_object())]
+        assert len(threads) == 1
 
     async def test_json_nested_too_deeply_is_unreadable(
         self, site: FakeClist, client: ClistClient

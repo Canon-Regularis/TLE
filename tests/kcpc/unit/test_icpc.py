@@ -6,7 +6,7 @@ UKIEPC is (compact JSON, its keys in the same order, dates as UTC midnights,
 """
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -342,6 +342,17 @@ class TestFetch:
         contest = await client.fetch('UK/IE PC?')
         assert contest is not None and contest.code == 'UK/IE PC?'
         assert site.paths == ['/api/contest/public/UK%2FIE%20PC%3F']
+
+    async def test_a_large_answer_is_parsed_in_a_thread(
+        self,
+        site: FakeIcpc,
+        client: IcpcClient,
+        threads: list[Callable[..., object]],
+    ) -> None:
+        site.reply(FIXTURE.read_bytes() + b' ' * (64 * 1024))
+
+        assert await client.fetch(CODE) == EXPECTED_FIXTURE_CONTEST
+        assert len(threads) == 1
 
     async def test_404_means_no_such_contest(
         self, site: FakeIcpc, client: IcpcClient

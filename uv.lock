@@ -2698,7 +2698,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "aiocache", specifier = ">=0.12,<1" },
-    { name = "aiohttp", specifier = ">=3.9,<4" },
+    { name = "aiohttp", specifier = ">=3.14.1,<4" },
     { name = "aiosqlite", specifier = ">=0.19,<1" },
     { name = "discord-py", specifier = ">=2.4,<3" },
     { name = "icalendar", specifier = ">=6.1,<8" },

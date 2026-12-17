@@ -1,6 +1,10 @@
-"""Fixtures shared by the KCPC tests: a fake clock and a migrated in-memory kcpc.db."""
+"""Fixtures shared by the KCPC tests.
 
-from collections.abc import AsyncIterator
+A fake clock, a migrated in-memory kcpc.db, and a spy on ``asyncio.to_thread``.
+"""
+
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -68,3 +72,17 @@ def guild_settings(
     db: Database, clock: FakeClock, feature_registry: FeatureRegistry
 ) -> GuildSettingsRepo:
     return GuildSettingsRepo(db, clock, feature_registry)
+
+
+@pytest.fixture
+def threads(monkeypatch: pytest.MonkeyPatch) -> list[Callable[..., object]]:
+    """The functions the test runs through ``asyncio.to_thread``, in order."""
+    run: list[Callable[..., object]] = []
+    to_thread = asyncio.to_thread
+
+    async def spy(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        run.append(func)
+        return await to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', spy)
+    return run

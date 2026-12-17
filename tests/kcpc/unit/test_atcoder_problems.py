@@ -13,7 +13,7 @@ ID starts. The submissions are of a made-up user.
 import json
 import logging
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -452,6 +452,7 @@ UNREADABLE_FILES: dict[str, dict[str, object]] = {
     'problems-html': {'problem_rows': b'<html><body>Not Found</body></html>'},
     'problems-cut-off': {'problem_rows': b'[{"id":"abc479_a",'},
     'problems-not-utf-8': {'problem_rows': b'["\xff\xfe"]'},
+    'problems-nested-too-deeply': {'problem_rows': b'[' * 100_000 + b']' * 100_000},
     'problems-object': {'problem_rows': {'abc479_a': ROW}},
     'problems-null': {'problem_rows': None},
     'row-list': {'problem_rows': [list(ROW.values())]},
@@ -731,6 +732,18 @@ class TestFetchSubmissions:
             (SUBMISSIONS, {'user': 'fake_user', 'from_second': '0'})
         ]
 
+    async def test_a_large_page_is_parsed_in_a_thread(
+        self,
+        site: FakeKenkoooo,
+        client: AtCoderProblemsClient,
+        threads: list[Callable[..., object]],
+    ) -> None:
+        body = fixture('user_submissions.json') + b' ' * (64 * 1024)
+        site.reply('submissions', body)
+
+        assert await client.fetch_submissions('fake_user', 0) == EXPECTED_SUBMISSIONS
+        assert len(threads) == 1
+
     async def test_asks_from_the_second_given_for_the_user_as_given(
         self, site: FakeKenkoooo, client: AtCoderProblemsClient
     ) -> None:
@@ -829,6 +842,7 @@ class TestFetchSubmissions:
             encoded([{**submission_row(1, 1700000000), 'result': None}]),
             encoded([{k: v for k, v in submission_row(1, 0).items() if k != 'id'}]),
             encoded([submission_row(1, 1700000000), None]),
+            b'[' * 100_000 + b']' * 100_000,
         ],
         ids=[
             'empty',
@@ -842,6 +856,7 @@ class TestFetchSubmissions:
             'no-result',
             'no-id',
             'one-bad',
+            'nested-too-deeply',
         ],
     )
     async def test_a_list_that_cannot_be_read_is_refused(
