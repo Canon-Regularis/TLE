@@ -17,6 +17,7 @@ without anything going out twice.
 
 import asyncio
 import functools
+import itertools
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Hashable, Mapping, Sequence
@@ -89,12 +90,15 @@ class Occurrence:
     Sources may subclass it, as a frozen dataclass whose new fields have
     defaults, to carry more for ``render``: notices hold the occurrences given
     to ``plan``. Sources bump ``revision`` when the start changes, on
-    cancelling and on reinstating. Delivery keys include it, so each revision
-    can get notices of its own.
+    cancelling and on reinstating, and when anything else ``render`` shows
+    changes, such as the title. Delivery keys include it, so each revision
+    can get notices of its own, and a reminder that never arrived, given up
+    as out of date, goes out again under the new one.
 
     So a source must never reuse a (subject, subject_id) revision for another
-    start or cancelled state: the ledger would take the posts about the new
-    one for posts already made, and they would never go out. A source that
+    start, cancelled state or anything else shown: the ledger would take the
+    posts about the new one for posts already made, and they would never go
+    out. A source that
     merges several feeds, such as Luma calendars that list one event, must
     keep the revisions increasing across all of them.
     """
@@ -218,24 +222,39 @@ class ReminderSource(Protocol):
 
         It must show every occurrence of the notice, within Discord's limits:
         once the post is sent, each one counts as told, so one left out would
-        never be posted.
+        never be posted. It must depend on ``notice`` alone (no clock, settings
+        or guild): a post that may not have arrived is sent again only if
+        rendering its notice again gives the message stored.
         """
         ...
 
-    async def current_revision(
+    def unfollowed(
+        self, settings: FeatureSettings, subject: str, subject_id: str
+    ) -> str | None:
+        """Why the guild with ``settings`` no longer hears of (subject,
+        subject_id) at all, such as 'platform-off'; None if it may.
+
+        Asked from the settings alone, before ``current_occurrence``: a post
+        about something the guild stopped following is given up for good,
+        rather than wait, and go out if the guild follows it again.
+        """
+        ...
+
+    async def current_occurrence(
         self,
         guild_id: int,
         settings: FeatureSettings,
         subject: str,
         subject_id: str,
-    ) -> int | None:
-        """The revision of the occurrence (subject, subject_id) as the guild
-        with ``settings`` would hear of it now; None while that can't be told:
-        the source hasn't loaded its occurrences yet, the guild doesn't follow
-        it, or it isn't known.
+    ) -> Occurrence | None:
+        """The occurrence (subject, subject_id) as the guild with ``settings``
+        would hear of it now, as ``occurrences`` would list it; None while
+        that can't be told: the source hasn't loaded its occurrences yet, or
+        it isn't known.
 
         The publisher asks before sending a post again whose first send may
-        not have arrived: one about another revision is out of date.
+        not have arrived: one about another revision is out of date, and so
+        is one that ``render`` would now word differently.
         """
         ...
 
@@ -494,6 +513,13 @@ def _notice(
     did. Every post gives its start, so a notice counts as well as a reminder:
     a second move is reported from the start that the first MOVED notice gave,
     and a move back to a start that members were reminded of is reported too.
+
+    A notice of the same kind and start claimed since that post, and still
+    claimed, waits for the reconciler: a change that keeps the start, such as
+    a new title, makes a new revision with nothing new to tell, and if the
+    claimed one arrived, a second would repeat it. Given up as changed, it no
+    longer holds this up; nor does one claimed before that post, which the
+    post has corrected since.
     """
     told = _last_sent(records)
     if told is None or now >= occurrence.start:
@@ -516,9 +542,26 @@ def _notice(
         needed = NoticeKind.MOVED if moved and newer else None
     if needed is None or _has_record(records, needed, revision):
         return None
+    since_told = itertools.dropwhile(lambda record: record is not told, records)
+    if _on_its_way(list(since_told)[1:], needed, occurrence.start):
+        return None
     if needed is NoticeKind.MOVED:
         return Notice(needed, (occurrence,), previous_start=told.occurrence_start)
     return Notice(needed, (occurrence,))
+
+
+def _on_its_way(
+    records: Sequence[DeliveryRecord], kind: NoticeKind, start: datetime
+) -> bool:
+    """Whether ``records`` has a ``kind`` notice for ``start`` that is still
+    claimed: it may yet arrive.
+    """
+    return any(
+        record.kind == kind.value
+        and record.status is DeliveryStatus.CLAIMED
+        and record.occurrence_start == start
+        for record in records
+    )
 
 
 def _given_up_as_changed(record: DeliveryRecord, revision: int) -> bool:
@@ -716,31 +759,114 @@ class ReminderEngine:
         settings: FeatureSettings,
     ) -> ResendDecision:
         """Whether a reminder or notice that may not have arrived is sent again:
-        only if each occurrence it is about still has the revision it was made
-        for, and, for a reminder, the guild still wants reminders at its offset.
-        A change to any one gives the post up; one the source can't tell yet
-        waits.
+        only if the guild still follows each occurrence it is about, each one
+        still has the revision it was made for, the post still reads as
+        ``render`` would word it now, and, for a reminder, the guild still
+        wants reminders at its offset. Otherwise the post is given up; while
+        the source can't tell yet, it waits.
+
+        A group is given up whole, and each record counts as handled but for
+        one given up as changed under an older revision: so the members that
+        did not change, or that the guild still follows, are not reminded of
+        again at that offset.
         """
         policy = source.policy(settings)
-        kinds = {reminder_kind(offset) for offset in policy.offsets}
+        wanted = {reminder_kind(offset): offset for offset in policy.offsets}
         if policy.announce_start:
-            kinds.add(reminder_kind(_AT_START))
+            wanted[reminder_kind(_AT_START)] = _AT_START
         waiting: ResendDecision | None = None
+        current: list[Occurrence] = []
         for record in records:
             if record.subject is None or record.subject_id is None:
                 return give_up('unknown')
             if record.revision is None:
                 return give_up('unknown')
-            if prefix == REMINDER_PREFIX and record.kind not in kinds:
+            if prefix == REMINDER_PREFIX and record.kind not in wanted:
                 return give_up('not-wanted')
-            current = await source.current_revision(
+            unfollowed = source.unfollowed(settings, record.subject, record.subject_id)
+            if unfollowed is not None:
+                return give_up(unfollowed)
+            occurrence = await source.current_occurrence(
                 record.guild_id, settings, record.subject, record.subject_id
             )
-            if current is None:
+            if occurrence is None:
                 waiting = waiting or wait('unknown-revision')
-            elif current != record.revision:
+            elif occurrence.revision != record.revision:
                 return give_up(_CHANGED)
-        return waiting or RESEND
+            else:
+                current.append(occurrence)
+        if waiting is not None:
+            return waiting
+        if not await self._reads_as_now(source, prefix, records, current, wanted):
+            first = records[0]
+            # Each change to what a post shows gives a new revision, so this is
+            # a change in how posts are worded, as a new version of the bot
+            # can make: the post is given up rather than sent as it was.
+            logger.warning(
+                'A KCPC %s post (batch %s) in guild %d would now read differently, '
+                'though what it is about has not changed, so it was given up '
+                'rather than sent again as it was.',
+                first.feature,
+                first.batch,
+                first.guild_id,
+            )
+            return give_up(_CHANGED)
+        return RESEND
+
+    async def _reads_as_now(
+        self,
+        source: ReminderSource,
+        prefix: str,
+        records: Sequence[DeliveryRecord],
+        current: Sequence[Occurrence],
+        wanted: Mapping[str, timedelta],
+    ) -> bool:
+        """Whether the batch's stored post is the one ``source`` would render
+        now, from ``current``, the occurrences it is about as they are now.
+
+        A MOVED notice gave the start members had been told before; it matches
+        if any start they could have been told gives the same post, as which
+        one it was depends on what had arrived when it was made.
+        """
+        first = records[0]
+        kinds = {record.kind for record in records}
+        if first.payload is None or len(kinds) != 1 or first.kind is None:
+            return False
+        if prefix == REMINDER_PREFIX:
+            ordered = tuple(sorted(current, key=_by_title))
+            notices = [Notice(NoticeKind.REMINDER, ordered, offset=wanted[first.kind])]
+        else:
+            try:
+                kind = NoticeKind(first.kind)
+            except ValueError:
+                return False
+            if kind is NoticeKind.REMINDER or len(current) != 1:
+                return False
+            if kind is NoticeKind.MOVED:
+                notices = [
+                    Notice(kind, (current[0],), previous_start=start)
+                    for start in await self._starts_told_before(first)
+                ]
+            else:
+                notices = [Notice(kind, (current[0],))]
+        return any(source.render(notice) == first.payload for notice in notices)
+
+    async def _starts_told_before(
+        self, record: DeliveryRecord
+    ) -> list[datetime | None]:
+        """Each start that members could have been told of ``record``'s
+        occurrence before ``record`` was made, and None.
+        """
+        assert record.subject is not None and record.subject_id is not None
+        history = await self._ledger.history_for(
+            record.guild_id, record.subject, [record.subject_id]
+        )
+        earlier = itertools.takewhile(
+            lambda other: other.key != record.key, history[record.subject_id]
+        )
+        starts = {other.occurrence_start for other in earlier}
+        starts.discard(None)
+        return [None, *sorted(start for start in starts if start is not None)]
 
     @property
     def features(self) -> list[str]:

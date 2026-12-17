@@ -307,7 +307,9 @@ class TestListedAgain:
             changed.url,
             changed.location,
         )
-        assert (row.fingerprint, row.revision) == (changed.fingerprint(), 0)
+        # What members are shown changed: a post about revision 0 that never
+        # arrived is given up rather than sent again as it was.
+        assert (row.fingerprint, row.revision) == (changed.fingerprint(), 1)
 
     @pytest.mark.parametrize(
         'delay',
@@ -1140,6 +1142,22 @@ class TestRevisions:
         assert await revisions() == (2, 5)
         await syncer.now([event], CALENDAR)  # moved back
         assert await revisions() == (6, 5)
+
+    async def test_a_change_that_keeps_the_start_goes_above_them_too(
+        self, syncer: Syncer, repo: EventRepo
+    ) -> None:
+        # Its posts are about another revision than any server was told of.
+        event = luma_event('evt-shared', at(days=3))
+        await syncer.now([event], CALENDAR)
+        await syncer.now([replace(event, start=at(days=4), end=None)], OTHER_CALENDAR)
+        mine = await stored(repo, 'evt-shared', CALENDAR)
+        theirs = await stored(repo, 'evt-shared', OTHER_CALENDAR)
+        assert (mine.revision, theirs.revision) == (0, 1)
+
+        report = await syncer.later([replace(event, location='Elsewhere')], CALENDAR)
+
+        assert (report.updated, report.moved) == (1, 0)
+        assert (await stored(repo, 'evt-shared', CALENDAR)).revision == 2
 
 
 class TestRobustness:

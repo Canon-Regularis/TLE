@@ -826,10 +826,21 @@ async def test_reminders_wait_for_the_first_sync_since_the_bot_started(
     ]
 
 
-# The revision a resend is checked against.
+# What a resend is checked against: the contest as the server would hear of
+# it now.
 
 
-async def test_current_revision_is_the_stored_contests(
+async def revision_of(
+    source: ContestReminders,
+    settings: FeatureSettings,
+    subject: str,
+    subject_id: str,
+) -> int | None:
+    found = await source.current_occurrence(GUILD, settings, subject, subject_id)
+    return None if found is None else found.revision
+
+
+async def test_the_current_occurrence_is_the_stored_contest(
     repo: ContestRepo, source: ContestReminders
 ) -> None:
     await repo.add([codeforces_round(2051, S)], now=NOW)
@@ -838,22 +849,39 @@ async def test_current_revision_is_the_stored_contests(
     settings = server_settings()
     manual = f'manual:{club.contest_id}'
 
-    assert (
-        await source.current_revision(GUILD, settings, 'contest', 'codeforces:2051')
-        == 0
-    )
-    assert await source.current_revision(GUILD, settings, 'contest', manual) == 0
+    assert await revision_of(source, settings, 'contest', 'codeforces:2051') == 0
+    assert await revision_of(source, settings, 'contest', manual) == 0
     # Cancelled by an admin: a new revision.
     await repo.cancel_manual(club.contest_id, now=NOW)
-    assert await source.current_revision(GUILD, settings, 'contest', manual) == 1
+    assert await revision_of(source, settings, 'contest', manual) == 1
 
 
-async def test_current_revision_is_unknown_before_its_platform_is_synced(
+async def test_the_current_occurrence_is_as_the_reminders_list_it(
+    repo: ContestRepo, source: ContestReminders
+) -> None:
+    # With the times an admin set: a resend compares what it would render.
+    await repo.add([codeforces_round(2051, S)], now=NOW)
+    stored = await repo.by_key('codeforces', '2051')
+    assert stored is not None
+    await repo.set_time(stored.contest_id, S + HOUR, S + 3 * HOUR, by='admin', now=NOW)
+    mark_all_synced(source)
+    settings = server_settings()
+
+    (listed,) = await source.occurrences(GUILD, settings, S, S + DAY)
+    found = await source.current_occurrence(
+        GUILD, settings, 'contest', 'codeforces:2051'
+    )
+
+    assert found == listed
+    assert (found.start, found.end, found.revision) == (S + HOUR, S + 3 * HOUR, 1)
+
+
+async def test_the_current_occurrence_is_unknown_before_its_platform_is_synced(
     repo: ContestRepo, source: ContestReminders
 ) -> None:
     await repo.add([codeforces_round(2051, S)], now=NOW)
 
-    found = await source.current_revision(
+    found = await source.current_occurrence(
         GUILD, server_settings(), 'contest', 'codeforces:2051'
     )
 
@@ -871,7 +899,7 @@ async def test_current_revision_is_unknown_before_its_platform_is_synced(
     ],
     ids=['not followed', 'unknown', 'no start', 'no colon', 'other subject'],
 )
-async def test_current_revision_is_unknown_for_what_the_server_does_not_have(
+async def test_the_current_occurrence_is_unknown_for_what_the_server_lacks(
     repo: ContestRepo,
     source: ContestReminders,
     platforms: tuple[str, ...],
@@ -882,17 +910,40 @@ async def test_current_revision_is_unknown_for_what_the_server_does_not_have(
     mark_all_synced(source)
     settings = server_settings(platforms=platforms)
 
-    assert await source.current_revision(GUILD, settings, subject, subject_id) is None
+    assert await source.current_occurrence(GUILD, settings, subject, subject_id) is None
 
 
-async def test_current_revision_reads_an_external_id_with_a_colon(
+async def test_the_current_occurrence_reads_an_external_id_with_a_colon(
     repo: ContestRepo, source: ContestReminders
 ) -> None:
     await repo.add([atcoder_contest('abc:400', S)], now=NOW)
     mark_all_synced(source)
 
-    found = await source.current_revision(
-        GUILD, server_settings(), 'contest', 'atcoder:abc:400'
-    )
+    found = await revision_of(source, server_settings(), 'contest', 'atcoder:abc:400')
 
     assert found == 0
+
+
+@pytest.mark.parametrize(
+    ('platforms', 'subject', 'subject_id', 'reason'),
+    [
+        (('atcoder',), 'contest', 'codeforces:2051', 'platform-off'),
+        (('atcoder',), 'contest', 'atcoder:abc:400', None),
+        # Followed, though not synced yet: it waits for the sync.
+        (PLATFORMS, 'contest', 'icpc:9584', None),
+        (('atcoder',), 'contest', 'codeforces', None),  # not a contest's key
+        (('atcoder',), 'event', 'codeforces:2051', None),  # not a contest
+    ],
+    ids=['not followed', 'followed', 'not synced', 'no colon', 'other subject'],
+)
+def test_a_contest_of_a_platform_the_server_no_longer_follows_is_unfollowed(
+    source: ContestReminders,
+    platforms: tuple[str, ...],
+    subject: str,
+    subject_id: str,
+    reason: str | None,
+) -> None:
+    # As its results are.
+    settings = server_settings(platforms=platforms)
+
+    assert source.unfollowed(settings, subject, subject_id) == reason

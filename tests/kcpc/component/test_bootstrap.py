@@ -15,7 +15,7 @@ from aiohttp.test_utils import TestServer
 from discord.ext import commands
 
 from tle.config import Settings
-from tle.kcpc import bootstrap
+from tle.kcpc import bootstrap, services as services_module
 from tle.kcpc.bootstrap import RECONCILE_JOB, REMINDERS_JOB, build_services
 from tle.kcpc.bot.publisher import DiscordPublisher, ReconcileReport
 from tle.kcpc.core.clock import FakeClock, SystemClock
@@ -501,7 +501,7 @@ async def test_a_failed_shutdown_step_is_logged_and_the_rest_still_run(
     monkeypatch.setattr(services.scheduler, 'stop', stop_then_fail)
 
     with caplog.at_level(logging.ERROR, logger=SERVICES_LOGGER):
-        await shut_down(services)
+        assert not await shut_down(services)
 
     assert await is_closed(services.db)
     assert await http_is_closed(services)
@@ -509,6 +509,102 @@ async def test_a_failed_shutdown_step_is_logged_and_the_rest_still_run(
     assert record.levelno == logging.ERROR
     assert record.getMessage() == 'KCPC shutdown: could not stop the scheduler'
     assert record.exc_info is not None
+
+
+@pytest.mark.parametrize('trouble', ['fails', 'hangs'])
+async def test_a_database_close_that_fails_or_hangs_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+    services: KcpcServices,
+    caplog: pytest.LogCaptureFixture,
+    trouble: str,
+) -> None:
+    monkeypatch.setattr(shutdown, 'STEP_TIME_LIMIT', 1.0)
+    close = services.db.close
+
+    async def close_then_trouble() -> None:
+        await close()
+        if trouble == 'fails':
+            raise RuntimeError('stuck')
+        await asyncio.Event().wait()
+
+    # Undone before the test's databases are closed for good, which would
+    # otherwise run into the trouble too.
+    with monkeypatch.context() as patch:
+        patch.setattr(services.db, 'close', close_then_trouble)
+        with caplog.at_level(logging.ERROR, logger=SERVICES_LOGGER):
+            assert not await shut_down(services)
+
+    assert not services.scheduler.running
+    assert await http_is_closed(services)
+    assert await is_closed(services.db)
+    (record,) = [r for r in caplog.records if r.name == SERVICES_LOGGER]
+    if trouble == 'fails':
+        assert record.getMessage() == 'KCPC shutdown: could not close the database'
+        assert record.exc_info is not None
+    else:
+        assert record.getMessage() == (
+            'KCPC shutdown: could not close the database within 1 seconds'
+        )
+
+
+async def test_the_database_has_its_time_even_after_the_other_steps_hang(
+    monkeypatch: pytest.MonkeyPatch,
+    services: KcpcServices,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # KCPC's steps and the time the bot gives them, at a tenth of their size:
+    # once, they added up to that time exactly, and closing kcpc.db, the last
+    # step, was cut short.
+    monkeypatch.setattr(shutdown, 'STEP_TIME_LIMIT', 0.5)
+    monkeypatch.setattr(services_module, 'HTTP_CLOSE_TIME_LIMIT', 0.4)
+    kcpc_time_limit = 1.5
+    closed = []
+
+    def then_hang(name: str, action: Callable[[], Awaitable[None]]):
+        async def run() -> None:
+            await action()
+            closed.append(name)
+            await asyncio.Event().wait()
+
+        return run
+
+    with monkeypatch.context() as patch:
+        for owner, name in (
+            (services.scheduler, 'stop'),
+            (services.http, 'close'),
+            (services.db, 'close'),
+        ):
+            patch.setattr(owner, name, then_hang(name, getattr(owner, name)))
+        with caplog.at_level(logging.ERROR):
+            assert not await asyncio.wait_for(
+                shutdown.run_steps(
+                    [
+                        shutdown.Step(
+                            'shut KCPC down', services.shutdown, kcpc_time_limit
+                        )
+                    ],
+                    logger=logging.getLogger('tle.__main__'),
+                    what='Shutdown',
+                ),
+                SHUTDOWN_TIMEOUT,
+            )
+
+    assert closed == ['stop', 'close', 'close']
+    # Not cut short: KCPC says itself what failed.
+    assert [r for r in caplog.records if r.name == 'tle.__main__'] == []
+    assert [r.getMessage() for r in caplog.records if r.name == SERVICES_LOGGER] == [
+        'KCPC shutdown: could not stop the scheduler within 0.5 seconds',
+        'KCPC shutdown: could not close the HTTP client within 0.4 seconds',
+        'KCPC shutdown: could not close the database within 0.5 seconds',
+    ]
+
+
+def test_kcpc_shutdown_steps_take_less_than_the_time_the_bot_gives_them(
+    services: KcpcServices,
+) -> None:
+    # The bot gives KCPC tle.__main__.KCPC_SHUTDOWN_TIME_LIMIT, 15 s, checked
+    # against this in tests/kcpc/component/test_close.py.
+    assert shutdown.time_limit_of(services._shutdown_steps()) == 14.0
 
 
 def test_get_services_returns_the_bots_services(services: KcpcServices) -> None:
@@ -534,6 +630,7 @@ async def test_a_hung_shutdown_step_is_logged_and_the_rest_still_run(
 ) -> None:
     # Once, a step that hung held up the rest, and the bot's close with them.
     monkeypatch.setattr(shutdown, 'STEP_TIME_LIMIT', 0.5)
+    monkeypatch.setattr(services_module, 'HTTP_CLOSE_TIME_LIMIT', 0.5)
     close = services.http.close
 
     async def hang() -> None:

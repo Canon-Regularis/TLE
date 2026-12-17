@@ -36,6 +36,20 @@ class Step:
     time_limit: float | None = None
 
 
+def time_limit_of(steps: Iterable[Step]) -> float:
+    """The longest ``run_steps`` can take over ``steps``: the sum of their time
+    limits, with STEP_TIME_LIMIT as it is now for those without one.
+
+    A step that runs ``run_steps`` itself needs more than this, with room to
+    spare, or its last step can be cut short: each step takes a little longer
+    than its limit.
+    """
+    return sum(
+        STEP_TIME_LIMIT if step.time_limit is None else step.time_limit
+        for step in steps
+    )
+
+
 async def run_steps(
     steps: Iterable[Step], *, logger: logging.Logger, what: str
 ) -> bool:
@@ -67,6 +81,8 @@ async def _run_step(step: Step, *, logger: logging.Logger, what: str) -> bool:
         # step that ignores its cancellation.
         done, _ = await asyncio.wait({running}, timeout=limit)
     except asyncio.CancelledError:
+        # Cancelled from outside, such as by the time limit of a step that ran
+        # these steps: the step is cut short, and not kept to end on its own.
         running.cancel()
         raise
     if not done:

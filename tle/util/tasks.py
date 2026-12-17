@@ -338,9 +338,25 @@ class Task:
             self._subscription.close()
             self._subscription = None
 
+    def _stopping_now(self) -> bool:
+        """Whether the code running is this task, being stopped. An error then,
+        such as one in a ``finally`` block, ends the task rather than being
+        ignored: ignored, it would swallow the cancellation, and ``stop`` would
+        wait for ever.
+        """
+        return asyncio.current_task() in self._stopping
+
     def _on_done(self, task: 'asyncio.Task[None]') -> None:
         if task in self._stopping:
             self._stopping.discard(task)
+            if not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    # Stopping it was expected, but not this.
+                    self._record_failure(error)
+                    self.logger.error(
+                        f'Task `{self.name}` failed as it stopped.', exc_info=error
+                    )
             return
         if task is self.asyncio_task:
             self._ended = True
@@ -382,6 +398,8 @@ class Task:
                 finally:
                     self._next_run = None
             except Exception as ex:
+                if self._stopping_now():
+                    raise
                 failed += 1
                 pause = min(WAIT_RETRY_FIRST * 2 ** min(failed - 1, 16), WAIT_RETRY_MAX)
                 self._record_failure(ex)
@@ -420,6 +438,8 @@ class Task:
             except asyncio.CancelledError:
                 raise
             except Exception as ex:
+                if self._stopping_now():
+                    raise
                 if isinstance(ex, cf.CodeforcesApiError):
                     # The task runs again, and the client warns about what
                     # matters: an outage that lasts, or a refusal it doesn't
@@ -452,6 +472,8 @@ class Task:
         except asyncio.CancelledError:
             raise
         except Exception:
+            if self._stopping_now():
+                raise
             self.logger.warning(
                 f'The exception handler of task `{self.name}` failed, ignoring.',
                 exc_info=True,

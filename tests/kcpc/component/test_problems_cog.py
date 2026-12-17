@@ -3436,8 +3436,10 @@ async def test_the_cog_registers_its_resend_check_while_loaded(
     bot: KcpcBot, services: KcpcServices
 ) -> None:
     post = weekly_post()
-    assert services.resend_checks.check_for(post) is not None
-    assert services.resend_checks.check_for(post) is always_resend
+    cog = bot.get_cog('KcpcProblems')
+    assert isinstance(cog, KcpcProblems)
+    # The weekly service's: a post is sent again only as it would read now.
+    assert services.resend_checks.check_for(post) == cog._weekly.check_resend
 
     await bot.remove_cog('KcpcProblems')
 

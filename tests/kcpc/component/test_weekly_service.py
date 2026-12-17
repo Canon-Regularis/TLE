@@ -27,9 +27,20 @@ from tests.kcpc.fakes import FakePublisher
 from tle.kcpc.core.clock import UTC, FakeClock
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.errors import ExternalServiceError, KcpcUserError
-from tle.kcpc.core.ledger import Delivery, DeliveryLedger, DeliveryStatus
+from tle.kcpc.core.ledger import (
+    Delivery,
+    DeliveryLedger,
+    DeliveryRecord,
+    DeliveryStatus,
+)
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome, PublishResult
+from tle.kcpc.core.publishing import (
+    RESEND,
+    PublishOutcome,
+    PublishResult,
+    ResendDecision,
+    give_up,
+)
 from tle.kcpc.core.schedule import Weekly
 from tle.kcpc.core.scheduler import JobStatus, ScheduledJob, Scheduler
 from tle.kcpc.core.settings import FeatureRegistry, GuildSettingsRepo, default_registry
@@ -59,6 +70,7 @@ from tle.kcpc.features.problems.weekly import (
     WeeklyPlan,
     WeeklyReport,
     WeeklyService,
+    _solution_post,
     problem_key,
     solution_key,
 )
@@ -2349,6 +2361,316 @@ class TestSolutionLinks:
         with pytest.raises(KcpcUserError):
             await finder.atcoder('abc300', 'abc300_d')
         assert editorials.requests == ['abc300_d', 'abc300_z', 'abc300_d']
+
+
+class TestResend:
+    """A weekly post that may not have arrived is sent again only as it would
+    read now: once, a claimed post went out again whatever had changed.
+    """
+
+    @staticmethod
+    async def pending_problem(
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+        *rotation: str,
+    ) -> tuple[WeeklyProblem, DeliveryRecord]:
+        """The problem of 2 October, whose post may not have arrived."""
+        await set_up(guild_settings, GUILD, *(rotation or ('codeforces:medium:any',)))
+        publisher.fail_next(PublishOutcome.PENDING)
+        await service.run_guild(GUILD, friday(2))
+        row = await row_of(repo, friday(2))
+        record = await ledger.get(problem_key(GUILD, row.week))
+        assert record is not None and record.status is DeliveryStatus.CLAIMED
+        return row, record
+
+    @staticmethod
+    async def claimed_solution(
+        ledger: DeliveryLedger, row: WeeklyProblem
+    ) -> DeliveryRecord:
+        """Its solution's post, claimed as a run claims it, and left so."""
+        delivery = Delivery(
+            key=solution_key(GUILD, row.week),
+            guild_id=GUILD,
+            feature=WEEKLY,
+            subject='weekly',
+            subject_id=row.week,
+            kind='solution',
+            occurrence_start=row.slot,
+        )
+        await ledger.claim([delivery], channel_id=CHANNEL, message=_solution_post(row))
+        record = await ledger.get(delivery.key)
+        assert record is not None
+        return record
+
+    @staticmethod
+    async def decide(
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        *records: DeliveryRecord,
+    ) -> ResendDecision:
+        settings = await guild_settings.get(GUILD, WEEKLY)
+        return await service.check_resend(records, settings)
+
+    async def test_a_problem_post_that_reads_as_now_is_sent_again(
+        self,
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+    ) -> None:
+        _, record = await self.pending_problem(
+            service, guild_settings, publisher, ledger, repo
+        )
+
+        assert await self.decide(service, guild_settings, record) == RESEND
+
+    @pytest.mark.parametrize('catalog_now', ['unloaded', 'refetched'])
+    async def test_a_problem_posts_difficulty_is_not_compared(
+        self,
+        make_service: Callable[..., WeeklyService],
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+        editorials: FakeEditorials,
+        clock: FakeClock,
+        caplog: pytest.LogCaptureFixture,
+        catalog_now: str,
+    ) -> None:
+        # An estimate, read from AtCoder's list only once that is loaded, as
+        # it isn't just after a restart: giving the post up for it would lose
+        # the week's problem and its solution.
+        editorials.add(page('arc150_a', official(editorial_url('arc150', 1))))
+        service = make_service(rng=InOrder())
+        _, record = await self.pending_problem(
+            service, guild_settings, publisher, ledger, repo, 'atcoder:hard:any'
+        )
+        assert record.payload is not None and '**Difficulty:**' in str(
+            record.payload.description
+        )
+        if catalog_now == 'unloaded':
+            problems = ProblemCatalog(
+                cast(AtCoderProblemsClient, FakeAtCoderProblems()), clock
+            )
+        else:
+            problems = ProblemCatalog(cast(AtCoderProblemsClient, Rerated()), clock)
+            assert await problems.refresh() == {}
+        later = make_service(rng=InOrder(), problems=problems)
+        assert later._problem_post(await row_of(repo, friday(2))) != record.payload
+
+        assert await self.decide(later, guild_settings, record) == RESEND
+        assert logged(caplog, logging.WARNING) == []
+
+    async def test_a_problem_post_whose_solution_time_changed_is_given_up(
+        self,
+        service: WeeklyService,
+        make_service: Callable[..., WeeklyService],
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # The club's time zone changed (KCPC_TIMEZONE, after a restart), so
+        # the post would give another time for the solution.
+        row, record = await self.pending_problem(
+            service, guild_settings, publisher, ledger, repo
+        )
+        later = make_service(schedule=Weekly(FRIDAY, POST_TIME, zone('UTC')))
+
+        assert await self.decide(later, guild_settings, record) == give_up('changed')
+        assert logged(caplog, logging.WARNING) == [
+            f'The weekly problem post of guild {GUILD} for {row.week} (batch '
+            f'{record.batch}) would now read differently, so it was given up '
+            'rather than sent again as it was.'
+        ]
+
+    async def test_a_solution_post_that_reads_as_now_is_sent_again(
+        self,
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+    ) -> None:
+        await set_up(guild_settings, GUILD, 'codeforces:medium:any')
+        await service.run_guild(GUILD, friday(2))
+        solution = await self.claimed_solution(ledger, await row_of(repo, friday(2)))
+
+        assert await self.decide(service, guild_settings, solution) == RESEND
+
+    async def test_a_solution_post_whose_link_changed_is_given_up(
+        self,
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+    ) -> None:
+        # As only a crash between its claim and marking it posted allows.
+        await set_up(guild_settings, GUILD, 'codeforces:medium:any')
+        await service.run_guild(GUILD, friday(2))
+        solution = await self.claimed_solution(ledger, await row_of(repo, friday(2)))
+        await repo.set_solution(GUILD, friday(2), BLOG, set_by=ADMIN)
+
+        assert await self.decide(service, guild_settings, solution) == give_up(
+            'changed'
+        )
+
+    async def test_a_post_whose_problem_is_gone_is_given_up(
+        self,
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+    ) -> None:
+        _, record = await self.pending_problem(
+            service, guild_settings, publisher, ledger, repo
+        )
+
+        gone = replace(record, subject_id='2020-01-03')
+
+        assert await self.decide(service, guild_settings, gone) == give_up('gone')
+
+    @pytest.mark.parametrize(
+        'changes',
+        [{'subject_id': None}, {'kind': None}, {'kind': 'other'}, {'payload': None}],
+        ids=['no week', 'no kind', 'other kind', 'no message'],
+    )
+    async def test_a_post_that_cannot_be_read_is_given_up(
+        self,
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+        changes: dict[str, Any],
+    ) -> None:
+        _, record = await self.pending_problem(
+            service, guild_settings, publisher, ledger, repo
+        )
+
+        unreadable = replace(record, **changes)
+
+        assert await self.decide(service, guild_settings, unreadable) == give_up(
+            'unknown'
+        )
+
+    async def test_an_admin_cannot_change_the_link_of_a_solution_on_its_way(
+        self,
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+    ) -> None:
+        # Else they would be told the post will link it, and it would be
+        # given up instead.
+        await set_up(guild_settings, GUILD, 'codeforces:medium:any')
+        await service.run_guild(GUILD, friday(2))
+        await self.claimed_solution(ledger, await row_of(repo, friday(2)))
+
+        with pytest.raises(KcpcUserError, match='on its way already'):
+            await service.set_solution(GUILD, friday(2), BLOG, set_by=ADMIN)
+
+        assert (await row_of(repo, friday(2))).solution_url is None
+
+    @pytest.mark.parametrize('settled', ['sent', 'given up'])
+    async def test_a_solution_whose_post_is_settled_keeps_its_link(
+        self,
+        service: WeeklyService,
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+        settled: str,
+    ) -> None:
+        # Settled by the reconciler after a crash left it claimed: no post
+        # can carry another link now, though the row isn't marked posted.
+        await set_up(guild_settings, GUILD, 'codeforces:medium:any')
+        await service.run_guild(GUILD, friday(2))
+        row = await row_of(repo, friday(2))
+        solution = await self.claimed_solution(ledger, row)
+        if settled == 'sent':
+            await ledger.confirm(solution.batch, 1)
+        else:
+            await ledger.mark_skipped(solution.batch, 'lost')
+
+        stored = await service.set_solution(GUILD, friday(2), BLOG, set_by=ADMIN)
+
+        assert stored is not None
+        assert (stored.solution_posted, stored.solution_url) == (
+            True,
+            row.solution_url,
+        )
+
+    async def test_a_solution_left_unconfirmed_by_a_run_is_sent_again(
+        self,
+        make_service: Callable[..., WeeklyService],
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+        editorials: FakeEditorials,
+    ) -> None:
+        # As the run built it, after finding a newer editorial: it reads as now.
+        editorials.add(page('arc150_a', official(editorial_url('arc150', 1))))
+        service = make_service(rng=InOrder())
+        await set_up(guild_settings, GUILD, 'atcoder:hard:any')
+        await service.run_guild(GUILD, friday(2))
+        newer = editorial_url('arc150', 2)
+        editorials.add(page('arc150_a', official(newer)))
+        publisher.fail_next(PublishOutcome.PENDING)
+        await service.run_guild(GUILD, friday(9))
+        row = await row_of(repo, friday(2))
+        solution = await ledger.get(solution_key(GUILD, row.week))
+        assert solution is not None and solution.status is DeliveryStatus.CLAIMED
+        assert row.solution_url == newer
+        assert solution.payload == _solution_post(row)
+
+        assert await self.decide(service, guild_settings, solution) == RESEND
+
+    async def test_a_solution_on_its_way_keeps_the_editorial_it_was_made_with(
+        self,
+        make_service: Callable[..., WeeklyService],
+        guild_settings: GuildSettingsRepo,
+        publisher: FakePublisher,
+        ledger: DeliveryLedger,
+        repo: WeeklyRepo,
+        editorials: FakeEditorials,
+    ) -> None:
+        # A run after a restart finds the post claimed: a newer editorial
+        # found then would make the reconciler give the post up.
+        first = editorial_url('arc150', 1)
+        editorials.add(page('arc150_a', official(first)))
+        service = make_service(rng=InOrder())
+        await set_up(guild_settings, GUILD, 'atcoder:hard:any')
+        await service.run_guild(GUILD, friday(2))
+        row = await row_of(repo, friday(2))
+        assert row.solution_url == first
+        await self.claimed_solution(ledger, row)
+        editorials.add(page('arc150_a', official(editorial_url('arc150', 2))))
+        asked = len(editorials.requests)
+
+        await service.run_guild(GUILD, friday(9))
+
+        assert editorials.requests[asked:].count('arc150_a') == 0
+        assert (await row_of(repo, friday(2))).solution_url == first
+
+
+class Rerated(FakeAtCoderProblems):
+    """AtCoder's list as fetched a day later: each problem rated anew."""
+
+    async def fetch_problem_set(self) -> dict[str, AtCoderProblem]:
+        return {
+            key: replace(problem, difficulty=problem.difficulty + 37)
+            for key, problem in ATCODER_PROBLEMS.items()
+        }
 
 
 async def test_the_fake_publisher_can_make_posts_undeliverable(

@@ -32,16 +32,27 @@ import logging
 import random
 from collections import defaultdict
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 
 from tle.kcpc.core.clock import Clock
 from tle.kcpc.core.errors import ExternalServiceError, KcpcUserError
-from tle.kcpc.core.ledger import Delivery, DeliveryLedger, DeliveryStatus
+from tle.kcpc.core.ledger import (
+    Delivery,
+    DeliveryLedger,
+    DeliveryRecord,
+    DeliveryStatus,
+)
 from tle.kcpc.core.messages import OutgoingMessage
-from tle.kcpc.core.publishing import PublishOutcome, Publisher
+from tle.kcpc.core.publishing import (
+    RESEND,
+    PublishOutcome,
+    Publisher,
+    ResendDecision,
+    give_up,
+)
 from tle.kcpc.core.schedule import Weekly
-from tle.kcpc.core.settings import GuildSettingsRepo
+from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo
 from tle.kcpc.core.timeutil import discord_timestamp
 from tle.kcpc.features.problems.catalog import (
     ATCODER,
@@ -91,7 +102,7 @@ SUBJECT = 'weekly'
 PROBLEM = 'problem'
 SOLUTION = 'solution'
 # The prefix of the weekly posts' delivery keys, by which the publisher finds
-# their resend check: always_resend, as nothing changes a claimed post.
+# their resend check, WeeklyService.check_resend.
 KEY_PREFIX = 'weekly'
 MAX_QUEUED = 25  # the most problems a server may queue at once
 # Solutions of older problems that never went out are left alone: a week
@@ -112,6 +123,14 @@ _SOLUTION_DONE = frozenset(
 )
 # The ledger statuses of a post that went out, or may have.
 _POSTED = frozenset({DeliveryStatus.SENT, DeliveryStatus.CLAIMED})
+# How a problem's post gives its difficulty: an estimate, read from AtCoder's
+# list for an AtCoder problem while that is loaded, so a post sent again may
+# give an older one (see WeeklyService.check_resend).
+_DIFFICULTY = '**Difficulty:**'
+_SOLUTION_ON_ITS_WAY = (
+    'The solution post of that problem is on its way already, so it keeps the '
+    'link it has.'
+)
 _NOTHING_PICKED = "Couldn't pick this week's problem: {reasons}."
 _NOT_LOADED = "{platform} problem list isn't loaded yet"
 _NO_CANDIDATE = (
@@ -368,10 +387,29 @@ class WeeklyService:
         """Set the link an admin gave for the solution of the guild's problem for
         ``slot``; return the row as stored afterwards, as
         ``WeeklyRepo.set_solution`` does. A solution that a run is posting
-        meanwhile is posted first, and keeps its link.
+        meanwhile is posted first, and keeps its link, as does one whose post
+        is on its way: ``KcpcUserError`` then. One whose post is settled is
+        marked posted, and keeps its link too.
         """
         async with self._locks[guild_id]:
-            return await self._repo.set_solution(guild_id, slot, url, set_by=set_by)
+            row = await self._repo.get(guild_id, slot)
+            record = (
+                None
+                if row is None
+                else await self._ledger.get(solution_key(row.guild_id, row.week))
+            )
+            if row is None or record is None:
+                return await self._repo.set_solution(guild_id, slot, url, set_by=set_by)
+            if record.status is DeliveryStatus.CLAIMED:
+                # Its post may have gone out, and would be given up rather
+                # than sent again with another link (see check_resend).
+                raise KcpcUserError(_SOLUTION_ON_ITS_WAY)
+            # Settled by the reconciler after a crash: posted, or given up for
+            # good. No post can carry a new link, and the next run would mark
+            # it posted too.
+            if not row.solution_posted:
+                await self._repo.mark_solution_posted(guild_id, slot, self._clock.now())
+            return await self._repo.get(guild_id, slot)
 
     def in_lookback(self, row: WeeklyProblem) -> bool:
         """Whether the next slot's run looks back as far as ``row``: if its
@@ -430,6 +468,54 @@ class WeeklyService:
         record = await self._ledger.get(problem_key(row.guild_id, row.week))
         return record is not None and record.status in _POSTED
 
+    async def _solution_claimed(self, row: WeeklyProblem) -> bool:
+        """Whether the solution's post is in the ledger, in any status: once it
+        is, its link is what the post gives.
+        """
+        return await self._ledger.get(solution_key(row.guild_id, row.week)) is not None
+
+    async def check_resend(
+        self, records: Sequence[DeliveryRecord], settings: FeatureSettings
+    ) -> ResendDecision:
+        """Whether a weekly post that may not have arrived is sent again: only
+        as it would read now, from the guild's problem as stored. The publisher
+        has checked the rest: the feature is on, and the post hasn't expired.
+
+        A problem's post is compared without its difficulty, an estimate that
+        AtCoder's list gives only once loaded, and that the list's daily fetch
+        can change: so a post is never given up, losing the week's problem
+        and its solution, for that alone. Only reads, so as never to wait for
+        a run.
+        """
+        for record in records:
+            payload = record.payload
+            if (
+                record.subject_id is None
+                or record.kind not in (PROBLEM, SOLUTION)
+                or payload is None
+            ):
+                return give_up('unknown')
+            row = await self._repo.get_week(record.guild_id, record.subject_id)
+            if row is None:
+                return give_up('gone')
+            if record.kind == PROBLEM:
+                now = self._problem_post(row, difficulty=False)
+                stored = _without_difficulty(payload)
+            else:
+                now, stored = _solution_post(row), payload
+            if now != stored:
+                logger.warning(
+                    'The weekly %s post of guild %d for %s (batch %s) would now '
+                    'read differently, so it was given up rather than sent again '
+                    'as it was.',
+                    record.kind,
+                    record.guild_id,
+                    record.subject_id,
+                    record.batch,
+                )
+                return give_up('changed')
+        return RESEND
+
     async def _unposted_row(
         self, guild_id: int, source: str, problem_id: str
     ) -> WeeklyProblem | None:
@@ -460,8 +546,16 @@ class WeeklyService:
         return describe_difficulty(row.source, row.difficulty, None)
 
     async def _post_solution(self, row: WeeklyProblem, slot: datetime) -> PostResult:
-        """Post the solution of ``row``'s problem at ``slot``, and record it."""
-        if row.source == ATCODER and row.solution_set_by is None:
+        """Post the solution of ``row``'s problem at ``slot``, and record it.
+
+        A newer editorial is looked for only while the post isn't in the
+        ledger: one on its way keeps the link it was made with.
+        """
+        if (
+            row.source == ATCODER
+            and row.solution_set_by is None
+            and not await self._solution_claimed(row)
+        ):
             row = await self._refresh_editorial(row)
         # As stored now, should a link have been set since the run read it.
         row = await self._repo.get(row.guild_id, row.slot) or row
@@ -515,13 +609,16 @@ class WeeklyService:
         result = await self._publisher.publish([delivery], message)
         return PostResult(row, result.outcome, result.reason)
 
-    def _problem_post(self, row: WeeklyProblem) -> OutgoingMessage:
-        """The post of ``row``'s problem, which mentions the weekly role."""
+    def _problem_post(
+        self, row: WeeklyProblem, *, difficulty: bool = True
+    ) -> OutgoingMessage:
+        """The post of ``row``'s problem, which mentions the weekly role;
+        without its difficulty line unless ``difficulty``.
+        """
         solution_at = self._schedule.next_after(row.slot)
-        lines = [
-            f'**Platform:** {platform_name(row.source)}',
-            f'**Difficulty:** {self.difficulty(row)}',
-        ]
+        lines = [f'**Platform:** {platform_name(row.source)}']
+        if difficulty:
+            lines.append(f'{_DIFFICULTY} {self.difficulty(row)}')
         if row.topic is not None:
             lines.append(f'**Topic:** {markdown.escape(row.topic)}')
         lines.append(
@@ -793,6 +890,13 @@ class WeeklyService:
 
     def _club_date(self, slot: datetime) -> date:
         return slot.astimezone(self._schedule.tz).date()
+
+
+def _without_difficulty(message: OutgoingMessage) -> OutgoingMessage:
+    """``message``, a problem's post, without its difficulty line."""
+    lines = (message.description or '').split('\n')
+    kept = [line for line in lines if not line.startswith(_DIFFICULTY)]
+    return replace(message, description='\n'.join(kept))
 
 
 def _solution_post(row: WeeklyProblem) -> OutgoingMessage:

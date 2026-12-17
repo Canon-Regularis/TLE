@@ -32,7 +32,12 @@ from discord.ext import commands
 
 from tle.kcpc.bot.embeds import find_batch_marker, to_embed
 from tle.kcpc.core.clock import Clock
-from tle.kcpc.core.ledger import Delivery, DeliveryLedger, DeliveryRecord
+from tle.kcpc.core.ledger import (
+    Delivery,
+    DeliveryLedger,
+    DeliveryRecord,
+    DeliveryStatus,
+)
 from tle.kcpc.core.messages import OutgoingMessage
 from tle.kcpc.core.publishing import (
     PublishOutcome,
@@ -98,7 +103,13 @@ class ReconcileReport:
       history or send there, Discord could not be reached, the guild is
       unavailable, its feature can't tell yet (or has no resend check), the
       resend failed unexpectedly, or the batch is being sent right now.
-    - failed: settling it raised an unexpected error, which was logged.
+    - failed: settling it raised an unexpected error, which was logged; it
+      is tried again on the next run. Once it has expired, it is given up as
+      lost instead, unless the error came once its post was found or sent
+      again: then the next run finds the post.
+
+    A batch that its own send settled after this run listed it counts in
+    none of them.
     """
 
     confirmed: int = 0
@@ -118,6 +129,8 @@ class _Settled(Enum):
     SKIPPED = 'skipped'
     PENDING = 'pending'
     FAILED = 'failed'
+    # Settled meanwhile by something else: counted in no field.
+    ELSEWHERE = 'elsewhere'
 
 
 _RESEND_SETTLED = {
@@ -129,6 +142,13 @@ _RESEND_SETTLED = {
 
 class _HistoryTooLong(Exception):
     """A channel had too many messages since a claim to search them all."""
+
+
+class _PostMayExist(Exception):
+    """Settling a batch failed once its post was found, or sent again: the
+    post may be in its channel, so the batch is left for the next run to
+    find it, even if it has expired. The error is its ``__cause__``.
+    """
 
 
 class DiscordPublisher:
@@ -227,8 +247,9 @@ class DiscordPublisher:
         or left for the next run while the feature can't tell. A post that
         can't be looked for, as the bot can't read the channel's history,
         waits, and is never sent again while unchecked. Anything past its
-        expiry is given up. An error in one batch is logged, and the others
-        still run.
+        expiry is given up, even if settling it raises, unless the error came
+        once its post was found or sent again: the next run finds that post.
+        An error in one batch is logged, and the others still run.
         """
         bot_user = self._bot.user
         if bot_user is None:  # not logged in, so our own posts can't be recognised
@@ -459,22 +480,52 @@ class DiscordPublisher:
     async def _settle_safely(
         self, records: Sequence[DeliveryRecord], bot_user_id: int
     ) -> _Settled:
-        """``_settle`` one batch, unless it is being sent; errors are logged."""
+        """``_settle`` one batch, unless it is being sent. An error is logged,
+        and the batch is left for the next run, unless it has expired: then it
+        is given up, whatever failed, unless its post may be in its channel.
+        """
         batch = records[0].batch
         if batch in self._sending:
             return _Settled.PENDING
         try:
+            # A send that outlived stale_after may have ended since the run
+            # listed the batch; its outcome is in the ledger by now.
+            current = await self._ledger.batch_records(batch)
+            if not any(record.status is DeliveryStatus.CLAIMED for record in current):
+                logger.info('KCPC batch %s was settled meanwhile', batch)
+                return _Settled.ELSEWHERE
             return await self._settle(records, bot_user_id)
         except Exception as exc:
+            post_may_exist = isinstance(exc, _PostMayExist)
+            error = exc.__cause__ if post_may_exist and exc.__cause__ else exc
             self._alert(
                 ('reconcile', batch),
                 'Could not reconcile KCPC batch %s: %s',
                 batch,
-                exc,
+                error,
                 level=logging.ERROR,
-                exc_info=exc,
+                exc_info=error,
             )
-            return _Settled.FAILED
+            # Read again: the deadline may have passed as it ran. An expired
+            # batch is given up whatever failed, or an error that recurs, such
+            # as one in reading its channel, would keep it claimed for ever;
+            # but not one whose post may be there, which the next run finds.
+            if post_may_exist or not self._any_expired(records):
+                return _Settled.FAILED
+            try:
+                return await self._expire(
+                    records[0], f'reconciling it failed ({exc!r})'
+                )
+            except Exception as give_up_exc:
+                self._alert(
+                    ('reconcile-expire', batch),
+                    'Could not give up expired KCPC batch %s: %s',
+                    batch,
+                    give_up_exc,
+                    level=logging.ERROR,
+                    exc_info=give_up_exc,
+                )
+                return _Settled.FAILED
 
     async def _settle(
         self, records: Sequence[DeliveryRecord], bot_user_id: int
@@ -546,7 +597,10 @@ class DiscordPublisher:
             return _Settled.PENDING
         if post is not None:
             # It went out, whatever has changed since.
-            await self._ledger.confirm(first.batch, post.id)
+            try:
+                await self._ledger.confirm(first.batch, post.id)
+            except Exception as exc:
+                raise _PostMayExist from exc
             return _Settled.CONFIRMED
         return await self._resend_or_give_up(channel, records, config)
 
@@ -726,7 +780,14 @@ class DiscordPublisher:
     ) -> _Settled:
         """Send the post again under its batch, mentioning the current role."""
         role = self._mention_role(channel, record.feature, config, message)
-        result = await self._send(channel, record.feature, record.batch, message, role)
+        try:
+            result = await self._send(
+                channel, record.feature, record.batch, message, role
+            )
+        except Exception as exc:
+            # Such as a confirm that failed after the post was made. One that
+            # failed before is released by then, so is not given up anyway.
+            raise _PostMayExist from exc
         return _RESEND_SETTLED[result.outcome]
 
     async def _expire(self, record: DeliveryRecord, why: str) -> _Settled:
@@ -747,7 +808,15 @@ class DiscordPublisher:
         """
         msg = 'A KCPC %s post (batch %s) in channel %s of guild %d was given up: %s.'
         args = (record.feature, record.batch, record.channel_id, record.guild_id, why)
-        await self._ledger.mark_skipped(record.batch, reason)
+        if not await self._ledger.mark_skipped(record.batch, reason):
+            # Settled already, or forgotten as it couldn't be sent: nothing
+            # was given up, so admins need not hear of it.
+            logger.info(
+                'KCPC batch %s was no longer claimed, so it was not given up (%s).',
+                record.batch,
+                reason,
+            )
+            return _Settled.ELSEWHERE
         if alert:
             self._alert((record.guild_id, record.channel_id, reason), msg, *args)
         else:

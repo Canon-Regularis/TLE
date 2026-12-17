@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import logging
 import time
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlparse
@@ -13,7 +14,7 @@ import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, oauth, shutdown
 from tle.util.oauth import (
     OAuthPending,
     OAuthServer,
@@ -250,14 +251,79 @@ class TestDescribe:
 
 
 class TestOAuthServerStop:
-    async def test_the_session_closes_even_if_the_server_fails_to(self):
+    @staticmethod
+    def server(cleanup=None, close=None):
         server = OAuthServer(MagicMock(), OAuthStateStore(), port=0)
         server._runner = MagicMock()
-        server._runner.cleanup = AsyncMock(side_effect=OSError('port busy'))
+        server._runner.cleanup = cleanup or AsyncMock()
         server._session = MagicMock()
-        server._session.close = AsyncMock()
+        server._session.close = close or AsyncMock()
+        return server
 
-        with pytest.raises(OSError):
-            await server.stop()
+    @staticmethod
+    def errors(caplog):
+        return [
+            (r.getMessage(), r.exc_info is not None)
+            for r in caplog.records
+            if r.name == 'tle.util.oauth' and r.levelno >= logging.ERROR
+        ]
+
+    async def test_it_stops_the_server_then_closes_the_session(self, caplog):
+        order = []
+        server = self.server(
+            cleanup=AsyncMock(side_effect=lambda: order.append('server')),
+            close=AsyncMock(side_effect=lambda: order.append('session')),
+        )
+
+        assert await server.stop() is True
+
+        assert order == ['server', 'session']
+        assert self.errors(caplog) == []
+
+    async def test_a_server_never_started_stops_at_once(self):
+        server = OAuthServer(MagicMock(), OAuthStateStore(), port=0)
+
+        assert await server.stop() is True
+
+    async def test_the_session_closes_even_if_the_server_fails_to(self, caplog):
+        server = self.server(cleanup=AsyncMock(side_effect=OSError('port busy')))
+
+        assert await server.stop() is False
 
         server._session.close.assert_awaited_once_with()
+        assert self.errors(caplog) == [
+            ('OAuth server: could not stop the server', True)
+        ]
+
+    async def test_the_session_closes_even_while_the_server_is_stopping(
+        self, monkeypatch, caplog
+    ):
+        # A callback in progress can hold the server up.
+        monkeypatch.setattr(oauth, 'SERVER_STOP_TIME_LIMIT', 0.05)
+        stuck = asyncio.Event()
+        server = self.server(cleanup=AsyncMock(side_effect=stuck.wait))
+
+        assert await asyncio.wait_for(server.stop(), 5) is False
+
+        server._session.close.assert_awaited_once_with()
+        assert self.errors(caplog) == [
+            ('OAuth server: could not stop the server within 0.05 seconds', False)
+        ]
+        stuck.set()
+
+    async def test_a_session_that_fails_to_close_is_logged(self, caplog):
+        server = self.server(close=AsyncMock(side_effect=RuntimeError('boom')))
+
+        assert await server.stop() is False
+
+        server._runner.cleanup.assert_awaited_once_with()
+        assert self.errors(caplog) == [
+            ('OAuth server: could not close its HTTP session', True)
+        ]
+
+    def test_both_steps_fit_in_the_time_the_bot_gives_it(self):
+        # The bot gives stop() shutdown.STEP_TIME_LIMIT (see tle.__main__).
+        assert (
+            oauth.SERVER_STOP_TIME_LIMIT + oauth.SESSION_CLOSE_TIME_LIMIT
+            < shutdown.STEP_TIME_LIMIT
+        )

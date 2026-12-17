@@ -52,7 +52,7 @@ from tle.kcpc.core.messages import (
     OutgoingMessage,
     shorten,
 )
-from tle.kcpc.core.publishing import PublishOutcome, always_resend
+from tle.kcpc.core.publishing import PublishOutcome
 from tle.kcpc.core.schedule import Every, Weekly
 from tle.kcpc.core.scheduler import ScheduledJob
 from tle.kcpc.core.settings import FeatureSettings
@@ -358,10 +358,12 @@ class KcpcProblems(KcpcCog):
         self._refresh_failures = {}
         await self._refresh_queues()
         self._nest_subcommands()
-        # Nothing changes a weekly post once claimed: the reconciler's own
-        # checks, its feature on and it unexpired, are enough. Before the
-        # steps undone on a failure: another's check stays.
-        services.resend_checks.register(WEEKLY, WEEKLY_KEY_PREFIX, always_resend)
+        # A weekly post that may not have arrived is sent again only as it
+        # would read now. Before the steps undone on a failure: another's
+        # check stays.
+        services.resend_checks.register(
+            WEEKLY, WEEKLY_KEY_PREFIX, self._weekly.check_resend
+        )
         added: list[str] = []
         try:
             if not attach_admin_group(self.bot, self.weekly_admin):

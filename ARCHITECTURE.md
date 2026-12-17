@@ -95,8 +95,9 @@ Discord refuses.
 2. the daily copies (up to 15 seconds for a copy in progress, which is never
    cancelled; one still running then ends with the process, and its `.partial` file
    never counts as a copy)
-3. KCPC's services (up to 15 seconds)
-4. the OAuth server
+3. KCPC's services (up to 15 seconds): its jobs, its HTTP client (4 seconds), then
+   `kcpc.db`, whose limits leave room for the last
+4. the OAuth server: the server (3 seconds), then its HTTP session (1 second)
 5. the Discord connection, which unloads the cogs
 6. the Codeforces connection
 7. `user.db`, then `cache.db`
@@ -144,10 +145,14 @@ post in the channel, and resends it only if the search was possible: without Vie
 Channel or Read Message History it can't search (without the latter, Discord returns
 an empty history, not an error), so the post waits, with a warning once a day. It resends only while the feature is on, the post
 hasn't expired, and the feature's resend check (`core/publishing.ResendChecks`)
-agrees: a reminder whose occurrence was moved, cancelled or reinstated, results the
-server turned off, or an algorithm topic since replaced, is given up. A post that
-can't be settled before it expires is given up as lost, and `publish` sends nothing
-already expired.
+agrees. A post is resent only as it would read now: a reminder whose occurrence
+changed since (another revision), or whose text would now differ, is given up, as is
+a weekly post that would read differently (its Difficulty line aside), results or a
+reminder of a platform the server no longer follows, a workshop reminder of a server
+left without a calendar, or an algorithm topic since replaced. A post that can't be
+settled before it expires is given up as lost, even if settling it raised an error,
+unless the error came once the post was found or sent again: it stays claimed for the
+next run to find. `publish` sends nothing already expired.
 
 ### Codeforces data
 
@@ -305,7 +310,9 @@ which each of the three link paths reports.
 | `;remind` keeps its own timers, checked, kept by time and retried, rather than moving to KCPC's reminder engine (#29) | The move needs a contest source over TLE's cache, and every server's settings moved from `user.db` to KCPC's | No record of sends: a restart forgets them, and a timed-out send retried minutes later can post twice. "One reminder system" stays open |
 | The bot closes in steps, each within a time limit (#31) | A close that stopped at its first failure left the bot connected, part of it closed, and `;meta kill` never exited | A step that fails or hangs costs at most its limit; the process then ends with code 1 |
 | A task's wait that fails is tried again, and `stop()` waits for the task to end (#31) | A failed wait ended a task with no trace, and a monitor stopped and started again found itself still running | `;meta tasks` shows each task's failures and last error |
+| KCPC's and the OAuth server's close have a limit for each part, inside their own; a task stops whatever its cleanup raises (#31) | KCPC's parts could use all of its 15 seconds, so a hang cut short closing `kcpc.db`; the OAuth session waited for the server; an error in a task's cleanup as it stopped swallowed the stop, so `stop()` never returned | Such an error is logged as the task having "failed as it stopped", and counts in `;meta tasks` |
 | A post is resent only after a search that could find it, and only if its feature's check still wants it (#32) | An empty history was read as a post not sent, and a bot without Read Message History sees only empty histories, so posts went out twice; old text was resent for features turned off or events that had moved | A post that can't be checked waits until it expires, then counts as lost. `;algo reroll` waits until this month's post is checked. A grouped reminder with one changed occurrence is given up whole |
+| A post is resent only as it would read now, and one past its expiry is given up whatever error settling it raised, unless its post may be in the channel (#32) | A changed title, link or length kept the revision, so the old text went out again; weekly posts were always resent; a reminder of a platform the server stopped following waited, and could still go out; an unexpected error kept even an expired post claimed for ever | Of a grouped reminder given up because one occurrence changed, only that one is reminded of again; given up because one is of a platform the server stopped following, none is. A workshop reminder of a server that switched calendar waits until it expires. A post found or sent again whose settling keeps failing stays claimed until it settles. A weekly solution whose post is in the ledger keeps its link: `/kcpc weekly solution` refuses while the post may not have arrived, and after it is settled counts it as posted |
 | A listing that can't be read, but whose ID can, counts as listed and unchanged (#33) | Adapters dropped a contest or workshop with a garbled time, so three reads later it was announced as cancelled while its site still listed it; and a few malformed answers (a time out of range, a charset such as `base64`, deeply nested JSON) raised errors other than `ExternalServiceError`, which a sync doesn't record as a failed read | It is never moved, reinstated or added from such a listing: a cancelled one stays cancelled, and a new one waits until it can be read. The first unreadable listing of each ID warns in the log channel, once per process |
 | KCPC's HTTP client limits what it accepts: a body per host, redirects to hosts with a policy over HTTPS at public addresses, names that resolve to public addresses, and a pause of the whole host after a 429 (#34) | aiohttp followed redirects anywhere, plain HTTP and the bot's own network included, with the first host's headers; it read a body of any size, and 65 KB of gzip could grow to 64 MiB; a 429 slowed only the call that got it | A new site needs a policy before a redirect may lead to it, and a body limit if it sends more than 2 MiB. During a pause of over a minute, requests to that site fail at once, unsent |
 | A problem is one per contest and index, but solved by its name (#30) | Problems of one name in different contests are different, and the list kept only one of each name | A member who solved one problem of a name isn't offered another of it: never a solved problem, at the cost of a few unsolved ones |
@@ -355,8 +362,10 @@ Update `test_access_table.py`, `test_command_catalog.py` and, for a slash form,
 6. For automatic posts, register a resend check in `services.resend_checks` for its
    feature and key prefix, before the steps undone on an error, and unregister it in
    `cog_unload`. Without one, a post whose send may not have arrived is never resent.
-   `always_resend` suits a post that nothing can make out of date. A reminder source
-   needs none: `ReminderEngine.register` adds checks that compare `current_revision`.
+   `always_resend` suits a post that nothing can make out of date; otherwise compare
+   the stored message with the post as it would read now, as `WeeklyService.check_resend`
+   does. A reminder source needs none: `ReminderEngine.register` adds checks that ask
+   its `unfollowed` and `current_occurrence`, and compare the revision and the render.
 7. Update `test_extensions.py`, `test_boot.py`, `test_feature_texts.py` and the tests
    of a TLE command.
 
@@ -386,8 +395,12 @@ Not first or last: `test_algo_cog.py` pins the first two and the last.
 - **A delivery key's prefix finds its resend check.** The part before the first `:`
   (`remind`, `notice`, `results`, `algo`, `weekly`) and the feature choose the check;
   a key with a new prefix waits until it expires unless a check is registered for it.
-- **A reminder revision means one start and one state.** If a source uses it again,
-  the new post counts as already made.
+- **A reminder revision means one start, one state and one text.** A source bumps it
+  whenever anything its posts show changes. If it uses one again, the new post counts
+  as already made, and a post given up as changed is never made again.
+- **A resend is compared with the post as it would read now.** A deploy that changes
+  how a reminder or weekly post reads gives up the posts left unconfirmed across it,
+  each with a warning that it "would now read differently".
 - **An adapter must report every ID it lists but can't read** (its `unreadable`), and
   catch whatever reading one entry raises. An entry it drops silently counts as
   missing, and three missing reads announce it as cancelled.

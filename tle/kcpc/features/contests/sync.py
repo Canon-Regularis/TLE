@@ -9,7 +9,9 @@ platform:
   members are shown) changed is updated, and if that changes the start members
   are told, its revision goes up, so that reminders already sent for the old
   time get a notice. So it does when a contest known only by its date gets a
-  start time. A start that an admin set hides the source's, so the source
+  start time, and when its name, link or end changes: a post about the old
+  revision that never arrived is then given up rather than sent again as it
+  was. A start that an admin set hides the source's times, so the source
   moving the contest then changes no revision. If the source moves it away
   from the admin's start, a warning says so, once.
 - Only a complete snapshot can show that a contest is gone. An upcoming contest
@@ -515,9 +517,21 @@ def _listed_again(
         return reinstated, _Change.REINSTATED
     if row.effective_start != old.effective_start:
         return replace(row, revision=old.revision + 1), _Change.MOVED
+    if _shown(row) != _shown(old):
+        # A post about the old revision that never arrived is then given up,
+        # rather than sent again with what members are no longer shown.
+        return replace(row, revision=old.revision + 1), _Change.UPDATED
     if info.fingerprint() != old.reported.fingerprint():
         return row, _Change.UPDATED
     return row, _Change.SEEN
+
+
+def _shown(record: SourceRecord) -> tuple[object, ...]:
+    """What members are shown of a contest besides its start: its name, link
+    and end, unless an admin set its times.
+    """
+    end = record.reported.end if record.override_start is None else None
+    return (record.reported.name, record.reported.url, end)
 
 
 def _missed(

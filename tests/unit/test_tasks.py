@@ -864,6 +864,144 @@ class TestStopping:
         assert 'unexpectedly' not in caplog.text
         assert 'without being stopped' not in caplog.text
 
+    @staticmethod
+    def once(error):
+        """``error`` the first time, so that a task that swallowed it can still
+        be cancelled at the end of a failing test."""
+        errors = [error]
+
+        def raise_it():
+            if errors:
+                raise errors.pop()
+
+        return raise_it
+
+    @staticmethod
+    async def stop_quickly(t, started):
+        t.start()
+        await asyncio.wait_for(started.wait(), 5)
+        # Once, an error raised as it stopped swallowed the cancellation, and
+        # stop() waited for ever.
+        await asyncio.wait_for(t.stop(), 5)
+
+    @staticmethod
+    def failed_as_it_stopped(caplog, name):
+        return [
+            (record.levelno, record.exc_info[1])
+            for record in caplog.records
+            if record.getMessage() == f'Task `{name}` failed as it stopped.'
+        ]
+
+    @pytest.mark.parametrize('error', [RuntimeError('close failed'), Boom('close')])
+    async def test_a_run_that_fails_as_it_stops_ends_and_is_logged(self, caplog, error):
+        started = asyncio.Event()
+        fail = self.once(error)
+
+        async def func(arg):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                fail()
+
+        t = Task('Closing', func, Waiter.fixed_delay(3600, run_first=False))
+        await self.stop_quickly(t, started)
+
+        assert not t.running
+        assert self.failed_as_it_stopped(caplog, 'Closing') == [(logging.ERROR, error)]
+        assert 'Exception in task' not in caplog.text
+        status = t.status()
+        assert status.phase is TaskPhase.STOPPED
+        assert (status.failures, status.last_error) == (
+            1,
+            tle_tasks.describe_error(error),
+        )
+
+    async def test_a_wait_that_fails_as_it_stops_ends_and_is_logged(
+        self, caplog, pauses
+    ):
+        started = asyncio.Event()
+        error = RuntimeError('unsubscribe failed')
+        fail = self.once(error)
+
+        async def wait():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                fail()
+
+        t = Task('Waiting', noop, Waiter(wait, run_first=True))
+        await self.stop_quickly(t, started)
+
+        assert not t.running
+        assert self.failed_as_it_stopped(caplog, 'Waiting') == [(logging.ERROR, error)]
+        assert 'could not wait' not in caplog.text
+        assert pauses == []
+
+    async def test_a_handler_that_fails_as_it_stops_ends_and_is_logged(self, caplog):
+        started = asyncio.Event()
+        error = RuntimeError('report failed')
+        fail = self.once(error)
+
+        async def func(arg):
+            raise ValueError('run failed')
+
+        async def handle(ex):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                fail()
+
+        t = Task(
+            'Handled',
+            func,
+            Waiter.fixed_delay(3600, run_first=False),
+            ExceptionHandler(handle),
+        )
+        await self.stop_quickly(t, started)
+
+        assert not t.running
+        assert self.failed_as_it_stopped(caplog, 'Handled') == [(logging.ERROR, error)]
+        assert 'exception handler' not in caplog.text
+
+    async def test_an_error_in_a_manual_run_is_still_ignored_while_it_stops(
+        self, caplog
+    ):
+        # A manual run is another task's: stopping this one doesn't end it,
+        # even while the stop is still waiting for the task's cleanup.
+        started = asyncio.Event()
+        cleaning_up = asyncio.Event()
+        cleaned_up = asyncio.Event()
+        manual = asyncio.Event()
+
+        async def func(arg):
+            if arg == 'manual':
+                await manual.wait()
+                raise ValueError('manual run failed')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning_up.set()
+                await cleaned_up.wait()
+
+        t = Task('Manual', func, Waiter.fixed_delay(3600, run_first=False))
+        t.start()
+        await asyncio.wait_for(started.wait(), 5)
+        trigger = asyncio.create_task(t.manual_trigger('manual'))
+        stopping = asyncio.create_task(t.stop())
+        await asyncio.wait_for(cleaning_up.wait(), 5)
+        manual.set()
+        await asyncio.wait_for(trigger, 5)
+        assert not stopping.done()
+        cleaned_up.set()
+        await asyncio.wait_for(stopping, 5)
+
+        assert 'Exception in task `Manual`, ignoring.' in caplog.text
+        assert self.failed_as_it_stopped(caplog, 'Manual') == []
+
 
 class TestUnexpectedEnds:
     async def test_a_task_that_ends_by_an_error_is_logged_and_its_status_says_so(

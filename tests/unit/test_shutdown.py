@@ -163,6 +163,18 @@ async def test_the_default_time_limit_is_read_as_each_step_runs(
     assert errors(caplog) == [('Test: could not do a within 0.05 seconds', False)]
 
 
+def test_the_time_limit_of_steps_is_the_sum_of_theirs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps = [Step('a', hang), Step('b', hang, 2.5), Step('c', hang)]
+    assert shutdown.time_limit_of(steps) == 12.5
+    assert shutdown.time_limit_of([]) == 0
+
+    # The default as it is now.
+    monkeypatch.setattr(shutdown, 'STEP_TIME_LIMIT', 1.0)
+    assert shutdown.time_limit_of(steps) == 4.5
+
+
 async def test_a_step_cut_short_is_kept_until_it_ends() -> None:
     # The event loop keeps only a weak reference to a task.
     started = asyncio.Event()
