@@ -7,21 +7,33 @@ crash the bot mid-send and restart it on the same kcpc.db file.
 """
 
 import asyncio
-import functools
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import discord
 import pytest
-from discord.ext import commands
 
+from tests.kcpc.discord_fakes import (
+    BOT_USER_ID,
+    CHANNEL_ID,
+    GUILD_ID,
+    NEW_ROLE_ID,
+    OTHER_CHANNEL_ID,
+    OTHER_GUILD_ID,
+    POST_PERMISSIONS,
+    ROLE_ID,
+    THREAD_POST_PERMISSIONS,
+    FakeDiscord,
+    failing_send,
+    http_error,
+)
 from tle.kcpc.bot.embeds import find_batch_marker, to_embed
 from tle.kcpc.bot.publisher import (
     DiscordPublisher,
@@ -52,21 +64,9 @@ from tle.kcpc.core.publishing import (
 )
 from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo, default_registry
 
-E = TypeVar('E', bound=discord.HTTPException)
-
 CLAIMED = DeliveryStatus.CLAIMED
 SENT = DeliveryStatus.SENT
 SKIPPED = DeliveryStatus.SKIPPED
-
-# Real snowflakes are 64-bit, beyond SQLite's REAL precision, so use big ones.
-GUILD_ID = 1_100_000_000_000_000_001
-OTHER_GUILD_ID = 1_100_000_000_000_000_002
-CHANNEL_ID = 1_200_000_000_000_000_001
-OTHER_CHANNEL_ID = 1_200_000_000_000_000_002
-ROLE_ID = 1_300_000_000_000_000_001
-NEW_ROLE_ID = 1_300_000_000_000_000_002
-BOT_USER_ID = 1_400_000_000_000_000_001
-MEMBER_ID = 1_400_000_000_000_000_002  # someone chatting in the channel
 
 FEATURE = 'workshops'
 KEY = 'remind:1:event:graphs:60:r0'
@@ -81,140 +81,6 @@ MESSAGE = OutgoingMessage(
     content='See you there!',
     footer='KCPC workshops',
 )
-
-POST_PERMISSIONS = discord.Permissions(
-    view_channel=True, send_messages=True, embed_links=True, read_message_history=True
-)
-THREAD_POST_PERMISSIONS = discord.Permissions(
-    view_channel=True,
-    send_messages_in_threads=True,
-    embed_links=True,
-    read_message_history=True,
-)
-
-
-def http_error(cls: type[E], status: int, message: str | dict[str, Any] = '') -> E:
-    return cls(MagicMock(status=status, reason='Reason'), message)
-
-
-class FakeDiscord:
-    """A bot in one guild, starting with a text channel and a mentionable role.
-
-    Sends create messages in their channel. A channel's history returns that
-    channel's messages after the given snowflake, as discord.py does: oldest
-    first unless ``oldest_first`` is False, and at most ``limit`` of them. It
-    raises instead while ``history_errors`` holds an error for the next call,
-    or every time while ``history_always_fails`` is set. Without Read Message
-    History in the channel it returns nothing, as Discord does.
-    """
-
-    def __init__(self, clock: FakeClock) -> None:
-        self._clock = clock
-        self.posts: list[MagicMock] = []
-        self.history_errors: list[BaseException] = []
-        self.history_always_fails: BaseException | None = None
-        self._authors: dict[int, MagicMock] = {}
-        self.guild = MagicMock(spec=discord.Guild, id=GUILD_ID, unavailable=False)
-        self.guild.me = MagicMock(spec=discord.Member)
-        self.roles: dict[int, MagicMock] = {}
-        self.guild.get_role.side_effect = self.roles.get
-        self.role = self.add_role(ROLE_ID)
-        self.bot = MagicMock(spec=commands.Bot)
-        self.bot.user = MagicMock(spec=discord.ClientUser, id=BOT_USER_ID)
-        self.guilds: dict[int, MagicMock] = {GUILD_ID: self.guild}
-        self.bot.get_guild.side_effect = self.guilds.get
-        self.channels: dict[int, MagicMock] = {}
-        self.bot.get_channel.side_effect = self.channels.get
-        self.channel = self.add_channel(discord.TextChannel, CHANNEL_ID)
-
-    def add_role(self, role_id: int, *, mentionable: bool = True) -> MagicMock:
-        role = MagicMock(
-            spec=discord.Role,
-            id=role_id,
-            mention=f'<@&{role_id}>',
-            mentionable=mentionable,
-        )
-        self.roles[role_id] = role
-        return role
-
-    def add_channel(
-        self,
-        kind: type[discord.abc.Messageable],
-        channel_id: int,
-        *,
-        permissions: discord.Permissions = POST_PERMISSIONS,
-    ) -> MagicMock:
-        channel = MagicMock(spec=kind, id=channel_id, guild=self.guild)
-        channel.permissions_for.return_value = permissions
-        channel.send = AsyncMock(
-            side_effect=functools.partial(self.post, channel_id=channel_id)
-        )
-        channel.history = MagicMock(
-            side_effect=functools.partial(self.history, channel_id)
-        )
-        self.channels[channel_id] = channel
-        return channel
-
-    async def post(
-        self,
-        *,
-        content: str | None = None,
-        embed: discord.Embed | None = None,
-        allowed_mentions: discord.AllowedMentions | None = None,
-        nonce: str | int | None = None,
-        channel_id: int = CHANNEL_ID,
-        author_id: int = BOT_USER_ID,
-    ) -> MagicMock:
-        """Create a message, as Discord does for a send."""
-        message = MagicMock(spec=discord.Message, content=content, nonce=nonce)
-        # Snowflakes grow with time, which history(after=...) relies on.
-        message.id = discord.utils.time_snowflake(self._clock.now()) + len(self.posts)
-        message.channel_id = channel_id
-        message.author = self._author(author_id)
-        message.embeds = [] if embed is None else [embed]
-        self.posts.append(message)
-        return message
-
-    async def chatter(self, count: int) -> None:
-        """Have a member post ``count`` messages in the channel."""
-        for _ in range(count):
-            await self.post(content='chat', author_id=MEMBER_ID)
-
-    def history(
-        self,
-        channel_id: int,
-        *,
-        limit: int | None,
-        after: discord.abc.Snowflake,
-        oldest_first: bool | None = None,
-    ) -> AsyncIterator[MagicMock]:
-        # discord.py's default order, since `after` is always given here.
-        oldest_first = True if oldest_first is None else oldest_first
-        return self._history(channel_id, limit, after.id, oldest_first)
-
-    async def _history(
-        self, channel_id: int, limit: int | None, after_id: int, oldest_first: bool
-    ) -> AsyncIterator[MagicMock]:
-        if self.history_errors:
-            raise self.history_errors.pop(0)
-        if self.history_always_fails is not None:
-            raise self.history_always_fails
-        permissions = self.channels[channel_id].permissions_for.return_value
-        if not permissions.read_message_history:
-            return  # Discord's answer: no messages, and no error
-        found = [
-            post
-            for post in self.posts
-            if post.channel_id == channel_id and post.id > after_id
-        ]
-        found.sort(key=lambda post: int(post.id), reverse=not oldest_first)
-        for message in found[:limit]:
-            yield message
-
-    def _author(self, author_id: int) -> MagicMock:
-        if author_id not in self._authors:
-            self._authors[author_id] = MagicMock(spec=discord.Member, id=author_id)
-        return self._authors[author_id]
 
 
 @pytest.fixture
@@ -299,20 +165,6 @@ def logged(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
         for record in caplog.records
         if record.name == PUBLISHER_LOGGER and record.levelno == level
     ]
-
-
-def failing_send(
-    fake: FakeDiscord, error: BaseException, *, created: bool
-) -> Callable[..., Awaitable[None]]:
-    """A send to the channel that raises ``error``, after Discord created the
-    message if ``created``."""
-
-    async def send(**kwargs: Any) -> None:
-        if created:
-            await fake.post(**kwargs)
-        raise error
-
-    return send
 
 
 async def publish_pending(
@@ -1911,6 +1763,7 @@ async def test_reconcile_leaves_a_batch_that_is_being_sent_alone(
 async def test_reconcile_carries_on_after_an_error_in_one_batch(
     publisher: DiscordPublisher,
     fake: FakeDiscord,
+    ledger: DeliveryLedger,
     clock: FakeClock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1926,8 +1779,256 @@ async def test_reconcile_carries_on_after_an_error_in_one_batch(
     assert error.getMessage().startswith('Could not reconcile KCPC batch')
     assert error.exc_info is not None
     # The failed batch is still claimed, so the next run settles it.
+    assert [(await record(ledger, key)).status for key in (KEY, OTHER_KEY)].count(
+        CLAIMED
+    ) == 1
     assert await publisher.reconcile() == ReconcileReport(resent=1)
     assert len(fake.posts) == 2
+
+
+@pytest.mark.parametrize('trouble', ['history', 'settings'])
+async def test_reconcile_gives_up_an_expired_post_whatever_the_error(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    guild_settings: GuildSettingsRepo,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    trouble: str,
+) -> None:
+    # Once, an error that recurred kept even an expired claim for ever.
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    if trouble == 'history':
+        fake.history_always_fails = RuntimeError('bug')
+    else:
+        # After publishing, which reads the settings too.
+        monkeypatch.setattr(
+            guild_settings,
+            'get',
+            AsyncMock(side_effect=sqlite3.OperationalError('database is locked')),
+        )
+    await clock.advance(STALE)
+    caplog.clear()
+    assert await publisher.reconcile() == ReconcileReport(failed=1)
+    assert (await record(ledger)).status is CLAIMED
+    await clock.advance(timedelta(hours=1))
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'expired')
+    # The error once, for admins; its repeat within the day only as information.
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r.getMessage().split(':')[0] for r in errors] == [
+        f'Could not reconcile KCPC batch {row.batch}'
+    ]
+    assert errors[0].exc_info is not None
+    (given_up,) = [m for m in logged(caplog, logging.WARNING) if 'given up' in m]
+    assert 'it expired before KCPC could check whether it arrived' in given_up
+    assert 'reconciling it failed' in given_up
+    # Settled: the next run has nothing to do.
+    assert await publisher.reconcile() == ReconcileReport()
+
+
+async def test_reconcile_gives_up_a_post_whose_check_fails_as_it_expires(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+) -> None:
+    item = delivery(expires_at=clock.now() + STALE + timedelta(seconds=1))
+    await publish_pending(publisher, fake, item, created=False)
+    await clock.advance(STALE)
+
+    async def failing_check(
+        records: Sequence[DeliveryRecord], settings: FeatureSettings
+    ) -> ResendDecision:
+        await clock.advance(timedelta(seconds=1))
+        raise RuntimeError('bug')
+
+    checks.unregister(FEATURE, 'remind')
+    checks.register(FEATURE, 'remind', failing_check)
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'expired')
+
+
+async def test_an_expired_post_that_cannot_be_given_up_is_tried_again(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    fake.history_always_fails = RuntimeError('bug')
+    await clock.advance(STALE + timedelta(hours=1))
+    caplog.clear()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            ledger,
+            'mark_skipped',
+            AsyncMock(side_effect=sqlite3.OperationalError('database is locked')),
+        )
+        assert await publisher.reconcile() == ReconcileReport(failed=1)
+
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r.getMessage().split(':')[0] for r in errors] == [
+        f'Could not reconcile KCPC batch {marker_for(KEY)}',
+        f'Could not give up expired KCPC batch {marker_for(KEY)}',
+    ]
+    assert all(r.exc_info is not None for r in errors)
+    assert (await record(ledger)).status is CLAIMED
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+    assert fake.posts == []
+    assert (await record(ledger)).reason == 'expired'
+
+
+def confirm_failing_once(
+    ledger: DeliveryLedger,
+    monkeypatch: pytest.MonkeyPatch,
+    before: Callable[[], Any] | None = None,
+) -> list[str]:
+    """Make the ledger's next confirm fail, after awaiting ``before()`` if
+    given; return the batches whose confirm was asked for."""
+    real = ledger.confirm
+    asked: list[str] = []
+
+    async def confirm(batch: str, message_id: int) -> None:
+        asked.append(batch)
+        if len(asked) == 1:
+            if before is not None:
+                await before()
+            raise sqlite3.OperationalError('database is locked')
+        await real(batch, message_id)
+
+    monkeypatch.setattr(ledger, 'confirm', confirm)
+    return asked
+
+
+async def test_an_expired_post_found_but_not_confirmed_is_left_to_be_found(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # It went out: given up, it would count as never posted.
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=True)
+    await clock.advance(STALE + timedelta(hours=1))
+    confirm_failing_once(ledger, monkeypatch)
+    caplog.clear()
+
+    assert await publisher.reconcile() == ReconcileReport(failed=1)
+    assert (await record(ledger)).status is CLAIMED
+    assert not [m for m in logged(caplog, logging.WARNING) if 'given up' in m]
+    (error,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert 'database is locked' in error.getMessage()
+
+    assert await publisher.reconcile() == ReconcileReport(confirmed=1)
+
+    (post,) = fake.posts
+    row = await record(ledger)
+    assert (row.status, row.message_id) == (SENT, post.id)
+
+
+async def test_a_post_sent_again_but_not_confirmed_as_it_expires_is_left_to_be_found(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Discord took long enough over the resend for the post to expire.
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    await clock.advance(STALE)
+    confirm_failing_once(
+        ledger, monkeypatch, before=lambda: clock.advance(timedelta(hours=1))
+    )
+
+    assert await publisher.reconcile() == ReconcileReport(failed=1)
+    assert (await record(ledger)).status is CLAIMED
+
+    assert await publisher.reconcile() == ReconcileReport(confirmed=1)
+
+    (post,) = fake.posts
+    row = await record(ledger)
+    assert (row.status, row.message_id) == (SENT, post.id)
+
+
+@pytest.mark.parametrize('outcome', ['sent', 'refused'])
+async def test_a_batch_its_send_settled_after_the_run_listed_it_is_left_alone(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    # A send that outlived stale_after, through discord.py's retries, ended
+    # as the run settled other batches: it is neither counted nor resent.
+    await publish_pending(publisher, fake, delivery(), created=outcome == 'sent')
+    await clock.advance(STALE)
+    real = ledger.stale_batches
+
+    async def listed_then_settled(claimed_before: datetime) -> Any:
+        stale = await real(claimed_before)
+        if outcome == 'sent':
+            await ledger.confirm(stale[0][0].batch, fake.posts[0].id)
+        else:
+            await ledger.mark_skipped(stale[0][0].batch, 'discord-403')
+        return stale
+
+    monkeypatch.setattr(ledger, 'stale_batches', listed_then_settled)
+    caplog.clear()
+
+    assert await publisher.reconcile() == ReconcileReport()
+
+    fake.channel.history.assert_not_called()
+    assert fake.channel.send.await_count == 1
+    assert not logged(caplog, logging.WARNING)
+
+
+async def test_a_batch_no_longer_claimed_is_not_reported_as_given_up(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As for one forgotten because it couldn't be sent: nothing was given up.
+    item = delivery(expires_at=clock.now() + timedelta(hours=1))
+    await publish_pending(publisher, fake, item, created=False)
+    fake.history_always_fails = http_error(discord.DiscordServerError, 503)
+    await clock.advance(STALE + timedelta(hours=1))
+    monkeypatch.setattr(ledger, 'mark_skipped', AsyncMock(return_value=0))
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO, logger=PUBLISHER_LOGGER):
+        report = await publisher.reconcile()
+
+    # Not counted as lost, either.
+    assert report == ReconcileReport()
+    assert not [m for m in logged(caplog, logging.WARNING) if 'given up' in m]
+    assert (
+        f'KCPC batch {marker_for(KEY)} was no longer claimed, so it was not given '
+        'up (expired).'
+    ) in logged(caplog, logging.INFO)
 
 
 async def test_reconcile_waits_until_the_bot_is_logged_in(
