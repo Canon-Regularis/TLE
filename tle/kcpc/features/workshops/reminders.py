@@ -166,21 +166,35 @@ class WorkshopReminders:
         )
         return [WorkshopOccurrence.from_event(event) for event in events]
 
-    async def current_revision(
+    def unfollowed(
+        self, settings: FeatureSettings, subject: str, subject_id: str
+    ) -> str | None:
+        """'calendar-off' for a workshop of a server that follows no calendar
+        now; None otherwise.
+
+        A server that follows another calendar now still waits for the
+        workshop: the post doesn't say which calendar it was of.
+        """
+        if subject == SUBJECT and self.calendar_for(settings) is None:
+            return 'calendar-off'
+        return None
+
+    async def current_occurrence(
         self,
         guild_id: int,
         settings: FeatureSettings,
         subject: str,
         subject_id: str,
-    ) -> int | None:
-        """The revision of the server's calendar's workshop ``subject_id`` (a
-        Luma ID); None before its calendar is synced, or if it isn't there.
+    ) -> WorkshopOccurrence | None:
+        """The server's calendar's workshop ``subject_id`` (a Luma ID), as
+        ``occurrences`` lists it; None before its calendar is synced, or if it
+        isn't there.
         """
         calendar_id = self.calendar_for(settings)
         if subject != SUBJECT or calendar_id is None or not self.is_synced(calendar_id):
             return None
         event = await self._repo.event(calendar_id, subject_id)
-        return None if event is None else event.revision
+        return None if event is None else WorkshopOccurrence.from_event(event)
 
     def render(self, notice: Notice) -> OutgoingMessage:
         """The post for ``notice``. It mentions the workshops role."""

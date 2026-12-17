@@ -4,8 +4,10 @@ Luma's feed has no change numbers, and it drops a cancelled event rather than
 marking it, so a sync compares the events it fetched with those stored:
 
 - Events are matched by Luma ID. One whose fingerprint (what members are
-  shown) changed is updated, and if its start moved its revision goes up, so
-  that reminders already sent for the old time get a notice.
+  shown) changed is updated, with a new revision: if its start moved,
+  reminders already sent for the old time get a notice, and whatever changed,
+  a post about the old revision that never arrived is given up rather than
+  sent again as it was.
 - An upcoming event missing from the feed is cancelled, with a new revision,
   once three fetches in a row have missed it, the last of them at least 20
   minutes after a feed last listed it: about half an hour, syncing every ten
@@ -400,7 +402,8 @@ def _listed_again(
 ) -> tuple[StoredEvent, _Change]:
     """``old`` brought up to date with ``event``, its listing in the feed.
 
-    ``revision`` is its new revision, if it is moved or reinstated.
+    ``revision`` is its new revision, if it is moved, changed otherwise, or
+    reinstated.
     """
     row = replace(old, miss_count=0, last_synced=now)
     fingerprint = event.fingerprint()
@@ -422,7 +425,11 @@ def _listed_again(
         return reinstated, _Change.REINSTATED
     if changed and event.start != old.start_time:
         return replace(row, revision=revision), _Change.MOVED
-    return row, _Change.UPDATED if changed else _Change.SEEN
+    if changed:
+        # What members are shown changed: a post about the old revision that
+        # never arrived is then given up, rather than sent again as it was.
+        return replace(row, revision=revision), _Change.UPDATED
+    return row, _Change.SEEN
 
 
 def _missed(

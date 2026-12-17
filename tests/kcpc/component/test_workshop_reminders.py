@@ -1007,30 +1007,40 @@ async def test_servers_on_one_calendar_each_get_their_reminders(
     assert club.posts(OTHER_GUILD) == expected
 
 
-# The revision a resend is checked against.
+# What a resend is checked against: the workshop as the server would hear of
+# it now.
 
 
-async def test_current_revision_is_the_calendars_events(
+async def revision_of(
+    source: WorkshopReminders, settings: FeatureSettings, subject: str, luma_id: str
+) -> int | None:
+    found = await source.current_occurrence(GUILD, settings, subject, luma_id)
+    return None if found is None else found.revision
+
+
+async def test_the_current_occurrence_is_the_calendars_event(
     repo: EventRepo, source: WorkshopReminders
 ) -> None:
     await store(repo, CALENDAR, luma_event('evt-1', NOW + DAY))
     source.mark_synced(CALENDAR)
     settings = server_settings(calendar_id=CALENDAR)
 
-    assert await source.current_revision(GUILD, settings, 'event', 'evt-1') == 0
+    assert await revision_of(source, settings, 'event', 'evt-1') == 0
+    (listed,) = await source.occurrences(GUILD, settings, NOW, NOW + 2 * DAY)
+    assert await source.current_occurrence(GUILD, settings, 'event', 'evt-1') == listed
     # Cancelled, as a sync records it: a new revision.
     await store(repo, CALENDAR, cancel=['evt-1'])
-    assert await source.current_revision(GUILD, settings, 'event', 'evt-1') == 1
+    assert await revision_of(source, settings, 'event', 'evt-1') == 1
 
 
-async def test_current_revision_is_unknown_before_the_calendar_is_synced(
+async def test_the_current_occurrence_is_unknown_before_the_calendar_is_synced(
     repo: EventRepo, source: WorkshopReminders
 ) -> None:
     # Its stored events may be from before a restart.
     await store(repo, CALENDAR, luma_event('evt-1', NOW + DAY))
     settings = server_settings(calendar_id=CALENDAR)
 
-    assert await source.current_revision(GUILD, settings, 'event', 'evt-1') is None
+    assert await source.current_occurrence(GUILD, settings, 'event', 'evt-1') is None
 
 
 @pytest.mark.parametrize(
@@ -1043,7 +1053,7 @@ async def test_current_revision_is_unknown_before_the_calendar_is_synced(
     ],
     ids=['other calendar', 'unknown', 'other subject', 'no calendar'],
 )
-async def test_current_revision_is_unknown_for_what_the_server_does_not_have(
+async def test_the_current_occurrence_is_unknown_for_what_the_server_lacks(
     repo: EventRepo,
     source: WorkshopReminders,
     calendar_id: str | None,
@@ -1056,4 +1066,30 @@ async def test_current_revision_is_unknown_for_what_the_server_does_not_have(
     source.mark_synced(OTHER_CALENDAR)
     settings = server_settings(calendar_id=calendar_id)
 
-    assert await source.current_revision(GUILD, settings, subject, luma_id) is None
+    assert await source.current_occurrence(GUILD, settings, subject, luma_id) is None
+
+
+@pytest.mark.parametrize(
+    ('default_calendar', 'calendar_id', 'subject', 'reason'),
+    [
+        (None, None, 'event', 'calendar-off'),
+        # Following the default calendar, or its own.
+        (CALENDAR, None, 'event', None),
+        (None, CALENDAR, 'event', None),
+        (None, None, 'contest', None),  # not a workshop
+    ],
+    ids=['no calendar', 'default calendar', 'own calendar', 'other subject'],
+)
+def test_a_workshop_of_a_server_that_follows_no_calendar_is_unfollowed(
+    repo: EventRepo,
+    default_calendar: str | None,
+    calendar_id: str | None,
+    subject: str,
+    reason: str | None,
+) -> None:
+    # A server following another calendar now still waits: a post doesn't
+    # say which calendar it was of.
+    source = WorkshopReminders(repo, default_calendar=default_calendar)
+    settings = server_settings(calendar_id=calendar_id)
+
+    assert source.unfollowed(settings, subject, 'evt-1') == reason

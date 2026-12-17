@@ -41,7 +41,8 @@ class StoredEvent:
     status: EventStatus
     # Goes up when the start changes, and on cancelling and reinstating, so
     # that reminders sent for an earlier revision can be followed by a notice;
-    # always above any revision the Luma ID had before, on any calendar.
+    # and when anything else members are shown changes (see core.reminders).
+    # Always above any revision the Luma ID had before, on any calendar.
     revision: int
     fingerprint: str  # LumaEvent.fingerprint() of the fields above
     miss_count: int  # syncs in a row whose feed did not list it

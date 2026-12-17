@@ -95,10 +95,13 @@ class FakeSource:
     """A ReminderSource listing the test's occurrences, the same in every guild.
 
     ``change`` edits an occurrence as a real source would, bumping its
-    revision. It renders each notice as a message titled after it, and keeps
-    what it rendered. It notes the settings each guild's policy was asked for,
-    and every call of ``occurrences``, which raises ``error`` for the guilds in
-    ``failing_guilds``.
+    revision; ``edit`` changes it without, as a source with a bug would. It
+    renders each notice as a message titled after it, and keeps what it
+    rendered; with ``detailed`` the message also gives each occurrence's
+    times and link, and the notice's offset and previous start. It notes the
+    settings each guild's policy was asked for, and every call of
+    ``occurrences``, which raises ``error`` for the guilds in
+    ``failing_guilds``. ``off`` is what ``unfollowed`` answers.
     """
 
     def __init__(
@@ -114,6 +117,8 @@ class FakeSource:
         # Whether it can tell an occurrence's current revision, as a real
         # source can once it has synced.
         self.synced = True
+        self.detailed = False
+        self.off: str | None = None
         self._policy = policy
 
     def policy(self, settings: FeatureSettings) -> ReminderPolicy:
@@ -128,25 +133,47 @@ class FakeSource:
             raise self.error(f'no occurrences for guild {guild_id}')
         return [item for item in self.items if start <= item.start < end]
 
-    async def current_revision(
+    def unfollowed(
+        self, settings: FeatureSettings, subject: str, subject_id: str
+    ) -> str | None:
+        return self.off
+
+    async def current_occurrence(
         self, guild_id: int, settings: FeatureSettings, subject: str, subject_id: str
-    ) -> int | None:
+    ) -> Occurrence | None:
         if not self.synced:
             return None
         for item in self.items:
             if (item.subject, item.subject_id) == (subject, subject_id):
-                return item.revision
+                return item
         return None
 
     def render(self, notice: Notice) -> OutgoingMessage:
         self.rendered.append(notice)
         titles = ', '.join(item.title for item in notice.occurrences)
-        return OutgoingMessage(title=f'{notice.kind.value}: {titles}')
+        description = None
+        if self.detailed:
+            description = '\n'.join(
+                [
+                    f'offset {notice.offset}, before {notice.previous_start}',
+                    *(
+                        f'{item.subject_id}: {item.start} to {item.end}, {item.url}'
+                        for item in notice.occurrences
+                    ),
+                ]
+            )
+        return OutgoingMessage(
+            title=f'{notice.kind.value}: {titles}', description=description
+        )
 
     def change(self, subject_id: str, **changes: Any) -> None:
         (old,) = [item for item in self.items if item.subject_id == subject_id]
         new = replace(old, revision=old.revision + 1, **changes)
         self.items[self.items.index(old)] = new
+
+    def edit(self, subject_id: str, **changes: Any) -> None:
+        (old,) = [item for item in self.items if item.subject_id == subject_id]
+        self.items[self.items.index(old)] = replace(old, **changes)
 
 
 class OutcomePublisher:
@@ -1341,11 +1368,50 @@ async def test_a_notice_of_the_current_revision_is_resent(
     # No offset to check: a notice says what changed.
     reminder = await sent_reminder(engine, ledger, clock)
     source.change('evt-1', start=S + 2 * HOUR)
+    (moved,) = [item for item in source.items if item.subject_id == 'evt-1']
     notice = replace(
-        reminder, key='notice:1:event:evt-1:moved:r1', kind='moved', revision=1
+        reminder,
+        key='notice:1:event:evt-1:moved:r1',
+        kind='moved',
+        revision=1,
+        payload=source.render(Notice(NoticeKind.MOVED, (moved,), previous_start=S)),
     )
 
     assert await resend_decision(checks, guild_settings, [notice]) == RESEND
+
+
+@pytest.mark.parametrize('kind', ['cancelled', 'reinstated', 'start'])
+async def test_each_post_left_unconfirmed_as_plan_made_it_is_resent(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    publisher: FakePublisher,
+    kind: str,
+) -> None:
+    # Rebuilt as plan builds it, each reads as it did: none is given up.
+    source.detailed = True
+    source._policy = ReminderPolicy(offsets=(HOUR,), announce_start=True)
+    await tick_at(clock, engine, S - HOUR)  # the 1h reminder
+    if kind == 'start':
+        publisher.fail_next(PublishOutcome.PENDING)
+        await tick_at(clock, engine, S)
+    else:
+        source.change('evt-1', cancelled=True)
+        if kind == 'cancelled':
+            publisher.fail_next(PublishOutcome.PENDING)
+        await tick_at(clock, engine, S - 30 * MINUTE)
+        if kind == 'reinstated':
+            source.change('evt-1', cancelled=False)
+            publisher.fail_next(PublishOutcome.PENDING)
+            await tick_at(clock, engine, S - 20 * MINUTE)
+    history = await ledger.history_for(GUILD, 'event', ['evt-1'])
+    last = history['evt-1'][-1]
+    assert (last.kind, last.status) == (kind, CLAIMED)
+
+    assert await resend_decision(checks, guild_settings, [last]) == RESEND
 
 
 async def test_a_group_is_given_up_if_any_occurrence_changed(
@@ -1397,3 +1463,232 @@ async def test_a_record_without_a_subject_is_given_up(
     assert await resend_decision(checks, guild_settings, [reminder]) == give_up(
         'unknown'
     )
+
+
+# A post is sent again only as it would read now: the stored one is compared
+# with what the source renders from the occurrences as they are now.
+
+
+@pytest.mark.parametrize(
+    'edit',
+    [
+        {'title': 'Workshop evt-1, renamed'},
+        {'end': S + 3 * HOUR},
+        {'url': 'https://luma.com/elsewhere'},
+    ],
+    ids=['title', 'end', 'url'],
+)
+async def test_a_reminder_that_would_now_read_differently_is_given_up(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    caplog: pytest.LogCaptureFixture,
+    edit: dict[str, Any],
+) -> None:
+    # With the same revision, as only a source's bug, or a new wording of the
+    # posts, would leave it: its old text never goes out.
+    source.detailed = True
+    reminder = await sent_reminder(engine, ledger, clock)
+    source.edit('evt-1', **edit)
+
+    decision = await resend_decision(checks, guild_settings, [reminder])
+
+    assert decision == give_up('changed')
+    (warning,) = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == REMINDERS_LOGGER and r.levelno == logging.WARNING
+    ]
+    assert warning == (
+        f'A KCPC workshops post (batch {reminder.batch}) in guild {GUILD} would '
+        'now read differently, though what it is about has not changed, so it '
+        'was given up rather than sent again as it was.'
+    )
+
+
+async def test_a_reminder_that_reads_as_now_is_resent_whatever_the_settings_say(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    # The role a post mentions is the guild's when it is sent, not part of
+    # its text.
+    source.detailed = True
+    reminder = await sent_reminder(engine, ledger, clock)
+    await guild_settings.update(GUILD, WORKSHOPS, role_id=1_300_000_000_000_000_009)
+
+    assert await resend_decision(checks, guild_settings, [reminder]) == RESEND
+
+
+async def test_a_reminder_of_a_group_is_compared_as_the_group_it_was(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    publisher: FakePublisher,
+) -> None:
+    # Another workshop at the same start, added after the post was made, is
+    # not in it, and changes nothing.
+    source.detailed = True
+    source.items.append(workshop('evt-0'))
+    await tick_at(clock, engine, S - HOUR)
+    (post,) = publisher.posts
+    group = [await get(ledger, item.key) for item in post.deliveries]
+    source.items.append(workshop('evt-2'))
+
+    assert await resend_decision(checks, guild_settings, group) == RESEND
+    source.edit('evt-0', title='Renamed')
+    assert await resend_decision(checks, guild_settings, group) == give_up('changed')
+
+
+async def test_a_group_is_rebuilt_in_the_order_its_post_gave(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    publisher: FakePublisher,
+) -> None:
+    # A post lists its group by title, and the ledger by key.
+    source.items.append(replace(workshop('evt-9'), title='A workshop'))
+    await tick_at(clock, engine, S - HOUR)
+    (post,) = publisher.posts
+    group = [await get(ledger, item.key) for item in post.deliveries]
+    assert [record.subject_id for record in group] == ['evt-1', 'evt-9']
+    assert post.message.title == 'reminder: A workshop, Workshop evt-1'
+
+    assert await resend_decision(checks, guild_settings, group) == RESEND
+
+
+@pytest.mark.parametrize(
+    ('told_before', 'decision'),
+    [(S, RESEND), (None, RESEND), (S + 5 * HOUR, give_up('changed'))],
+    ids=['as told', 'without a start', 'another start'],
+)
+async def test_a_moved_notice_matches_any_start_members_could_have_been_told(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    publisher: FakePublisher,
+    told_before: datetime | None,
+    decision: ResendDecision,
+) -> None:
+    # Which start it gave depends on what had arrived when it was made, which
+    # may have changed since: any start of an earlier post will do.
+    source.detailed = True
+    await sent_reminder(engine, ledger, clock)
+    source.change('evt-1', start=S + 2 * HOUR)
+    await tick_at(clock, engine, S - 50 * MINUTE)
+    notice = await get(ledger, 'notice:1100000000000000001:event:evt-1:moved:r1')
+    assert notice.payload is not None
+    (moved,) = source.items
+    stored = source.render(
+        Notice(NoticeKind.MOVED, (moved,), previous_start=told_before)
+    )
+
+    found = await resend_decision(
+        checks, guild_settings, [replace(notice, payload=stored)]
+    )
+
+    assert found == decision
+
+
+async def test_a_moved_notice_does_not_match_a_start_told_only_later(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    # The reminder of the new start came after it: no start it could give.
+    source.detailed = True
+    await sent_reminder(engine, ledger, clock)
+    later = S + 2 * HOUR
+    source.change('evt-1', start=later)
+    await tick_at(clock, engine, S - 50 * MINUTE)
+    notice = await get(ledger, 'notice:1100000000000000001:event:evt-1:moved:r1')
+    await tick_at(clock, engine, later - HOUR)
+    assert (await get(ledger, reminder_key('60m', 1))).occurrence_start == later
+    (moved,) = source.items
+    stored = source.render(Notice(NoticeKind.MOVED, (moved,), previous_start=later))
+
+    found = await resend_decision(
+        checks, guild_settings, [replace(notice, payload=stored)]
+    )
+
+    assert found == give_up('changed')
+
+
+async def test_a_batch_of_posts_of_different_kinds_is_given_up(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    # One post is one notice: a batch that isn't can't be rebuilt, even if
+    # its first record's kind would give the post stored.
+    source.items.append(workshop('evt-0'))
+    await tick_at(clock, engine, S - HOUR)
+    group = sorted(
+        [await get(ledger, reminder_key('60m'))]
+        + [await get(ledger, reminder_key('60m').replace('evt-1', 'evt-0'))],
+        key=lambda record: record.key,
+    )
+    assert await resend_decision(checks, guild_settings, group) == RESEND
+    mixed = [group[0], replace(group[1], kind='1440m')]
+
+    found = await resend_decision(checks, guild_settings, mixed)
+
+    assert found == give_up('changed')
+
+
+async def test_a_post_about_what_the_guild_no_longer_follows_is_given_up(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+) -> None:
+    # At once, even while the source can't tell anything else: following it
+    # again must not bring an old post back.
+    reminder = await sent_reminder(engine, ledger, clock)
+    source.synced = False
+    source.off = 'platform-off'
+
+    decision = await resend_decision(checks, guild_settings, [reminder])
+
+    assert decision == give_up('platform-off')
+
+
+async def test_a_render_that_fails_is_not_taken_for_a_change(
+    engine: ReminderEngine,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    checks: ResendChecks,
+    guild_settings: GuildSettingsRepo,
+    source: FakeSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The error reaches the publisher, which logs it and tries again, and
+    # gives the post up once it expires.
+    reminder = await sent_reminder(engine, ledger, clock)
+    monkeypatch.setattr(source, 'render', lambda notice: 1 / 0)
+
+    with pytest.raises(ZeroDivisionError):
+        await resend_decision(checks, guild_settings, [reminder])

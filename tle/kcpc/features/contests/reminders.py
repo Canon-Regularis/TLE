@@ -163,16 +163,29 @@ class ContestReminders:
         )
         return [ContestOccurrence.from_contest(contest) for contest in contests]
 
-    async def current_revision(
+    def unfollowed(
+        self, settings: FeatureSettings, subject: str, subject_id: str
+    ) -> str | None:
+        """'platform-off' for a contest of a platform the server no longer
+        follows, as for its results; None otherwise.
+        """
+        platform, sep, _ = subject_id.partition(':')
+        followed = contest_settings(settings).platforms
+        if subject == SUBJECT and sep and platform not in followed:
+            return 'platform-off'
+        return None
+
+    async def current_occurrence(
         self,
         guild_id: int,
         settings: FeatureSettings,
         subject: str,
         subject_id: str,
-    ) -> int | None:
-        """The revision of the contest ``subject_id`` (``platform:external_id``);
-        None for a platform the server doesn't follow or this process hasn't
-        synced yet, or a contest unknown or without a start time.
+    ) -> ContestOccurrence | None:
+        """The contest ``subject_id`` (``platform:external_id``), as
+        ``occurrences`` lists it; None for a platform the server doesn't follow
+        or this process hasn't synced yet, or a contest unknown or without a
+        start time.
         """
         platform, sep, external_id = subject_id.partition(':')
         if subject != SUBJECT or not sep:
@@ -184,7 +197,7 @@ class ContestReminders:
         contest = await self._repo.by_key(platform, external_id)
         if contest is None or contest.start is None:
             return None
-        return contest.revision
+        return ContestOccurrence.from_contest(contest)
 
     def render(self, notice: Notice) -> OutgoingMessage:
         """The post for ``notice``. It mentions the contests role."""

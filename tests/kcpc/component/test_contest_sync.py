@@ -346,6 +346,20 @@ class TestListedAgain:
 
         assert (report.updated, report.moved, report.changed) == (1, 0, True)
         assert (await record(repo, 'abc478')).reported == renamed
+        # What members are shown changed: a post about revision 0 that never
+        # arrived is given up rather than sent again as it was.
+        assert (await stored(repo, 'abc478')).revision == 1
+
+    async def test_a_change_members_are_not_shown_is_no_new_revision(
+        self, syncer: Syncer, repo: ContestRepo
+    ) -> None:
+        # Its date, once its start is known: a post shows the start.
+        info = replace(contest('abc478', at(days=1)), start_date=at(days=1).date())
+        await syncer.now([replace(info, start_date=None)])
+
+        report = await syncer.later([info])
+
+        assert (report.updated, report.moved) == (1, 0)
         assert (await stored(repo, 'abc478')).revision == 0
 
     async def test_a_new_start_is_a_move_with_a_new_revision(
@@ -703,7 +717,7 @@ class TestAdminTimes:
         await syncer.now([info])
 
         await repo.set_time(1, at(days=2), at(days=2, hours=3), by=ADMIN, now=NOW)
-        assert (await stored(repo, 'abc478')).revision == 0  # the same start
+        assert (await stored(repo, 'abc478')).revision == 1  # a new end
         await syncer.later([info])
         await repo.set_time(1, at(days=3), None, by=ADMIN, now=at(minutes=10))
         await syncer.later([info])
@@ -712,8 +726,29 @@ class TestAdminTimes:
         assert (row.start, row.end, row.revision) == (
             at(days=3),
             at(days=3, hours=3),
-            1,
+            2,
         )
+
+    async def test_under_an_admins_times_only_the_sources_name_and_link_count(
+        self, syncer: Syncer, repo: ContestRepo
+    ) -> None:
+        # The admin's times hide the source's, so a source moving the contest
+        # changes nothing members are shown; a new name does.
+        info = contest('abc478', at(days=2))
+        await syncer.now([info])
+        await repo.set_time(1, at(days=3), None, by=ADMIN, now=NOW)
+
+        await syncer.later([replace(info, start=at(days=2, hours=1))])
+        await syncer.later(
+            [replace(info, start=at(days=2, hours=1), end=at(days=2, hours=9))]
+        )
+        assert (await stored(repo, 'abc478')).revision == 1
+        await syncer.later(
+            [replace(info, start=at(days=2, hours=1), name='Renamed', url=None)]
+        )
+
+        row = await stored(repo, 'abc478')
+        assert (row.name, row.start, row.revision) == ('Renamed', at(days=3), 2)
 
     async def test_a_contest_started_by_an_admins_time_is_never_missed(
         self, syncer: Syncer, repo: ContestRepo

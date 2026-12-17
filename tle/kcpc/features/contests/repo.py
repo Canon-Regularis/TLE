@@ -113,7 +113,8 @@ class StoredContest:
     url: str | None
     status: ContestStatus
     # Goes up when the start changes, and on cancelling and reinstating, so
-    # that reminders sent for an earlier revision can be followed by a notice.
+    # that reminders sent for an earlier revision can be followed by a notice;
+    # and when anything else members are shown changes (see core.reminders).
     revision: int
     miss_count: int  # complete snapshots in a row that did not list it
     first_seen: datetime
@@ -499,9 +500,10 @@ class ContestRepo:
         This writes or replaces the contest's override, which syncing never
         touches, recording ``by`` as who set it. It works for a contest of any
         platform. ``end`` None keeps the contest's duration if it has one, and
-        leaves its end unknown otherwise. If the start that members are told
-        changes, the contest gets a new revision, so that members reminded of
-        the old start hear of the new one.
+        leaves its end unknown otherwise. If the start or end that members are
+        told changes, the contest gets a new revision: members reminded of the
+        old start hear of the new one, and a post about the old times that
+        never arrived is given up rather than sent again.
 
         Raises ``KcpcUserError`` if there is no such contest or if it is
         cancelled, and ``ValueError`` if ``end`` is not after ``start``.
@@ -533,7 +535,7 @@ class ContestRepo:
                     to_epoch(now),
                 ),
             )
-            if start != contest.start:
+            if start != contest.start or end != contest.end:
                 await self._db.execute(_NEXT_REVISION, (contest_id,))
             return await self._existing(contest_id)
 

@@ -634,23 +634,24 @@ class TestSetTime:
             )
         ]
 
-    async def test_only_a_new_start_is_a_new_revision(self, repo: ContestRepo) -> None:
+    async def test_only_new_times_are_a_new_revision(self, repo: ContestRepo) -> None:
+        # A new end too: a post about the old times that never arrived is
+        # given up, rather than sent again with them.
         await repo.add([contest('abc478', at(days=2))], now=NOW)
 
-        same_start = await repo.set_time(
+        new_end = await repo.set_time(
+            1, at(days=2), at(days=2, hours=3), by=ADMIN, now=NOW
+        )
+        same = await repo.set_time(
             1, at(days=2), at(days=2, hours=3), by=ADMIN, now=NOW
         )
         moved = await repo.set_time(1, at(days=3), None, by=ADMIN, now=NOW)
         moved_again = await repo.set_time(1, at(days=4), None, by=ADMIN, now=NOW)
         set_back = await repo.set_time(1, at(days=2), None, by=ADMIN, now=NOW)
 
-        assert [c.revision for c in (same_start, moved, moved_again, set_back)] == [
-            0,
-            1,
-            2,
-            3,
-        ]
-        assert same_start.end == at(days=2, hours=3)
+        revisions = [c.revision for c in (new_end, same, moved, moved_again, set_back)]
+        assert revisions == [1, 1, 2, 3, 4]
+        assert new_end.end == at(days=2, hours=3)
 
     async def test_without_an_end_the_contest_keeps_its_duration(
         self, repo: ContestRepo
@@ -682,9 +683,10 @@ class TestSetTime:
         assert (no_end.start, no_end.end, no_end.revision) == (expected_start, None, 1)
         assert no_end.time_confirmed
         assert (no_end.start_date, no_end.source_start) == (UKIEPC_DAY, None)
+        # A new end too is a new revision.
         assert (with_end.end, with_end.revision) == (
             expected_start + timedelta(hours=5),
-            1,
+            2,
         )
         upcoming = await repo.upcoming(NOW, platforms=PLATFORMS, limit=5)
         assert [c.start for c in upcoming] == [expected_start]

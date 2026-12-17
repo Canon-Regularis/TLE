@@ -970,6 +970,73 @@ def test_a_return_still_on_its_way_is_announced_again_after_another_change() -> 
     ]
 
 
+# Notices still claimed, then a change that keeps the start (a new title): the
+# revision moves on with nothing new to tell.
+MOVED_ON_ITS_WAY = [record('1440m', start=S - HOUR), record('moved', revision=1)]
+RETURN_ON_ITS_WAY = [
+    record('1440m'),
+    record('cancelled', revision=1),
+    record('reinstated', revision=2),
+]
+
+
+@pytest.mark.parametrize(
+    ('records', 'revision'),
+    [(MOVED_ON_ITS_WAY, 2), (RETURN_ON_ITS_WAY, 3)],
+    ids=['moved', 'reinstated'],
+)
+def test_a_notice_on_its_way_holds_back_another_for_the_same_start(
+    records: list[DeliveryRecord], revision: int
+) -> None:
+    # If it arrived, a second would repeat it.
+    on_its_way = [*records[:-1], replace(records[-1], status=CLAIMED)]
+
+    assert brief(BEFORE, occurrence(revision=revision), records=on_its_way) == []
+
+
+@pytest.mark.parametrize(
+    ('records', 'revision', 'kind'),
+    [(MOVED_ON_ITS_WAY, 2, 'moved'), (RETURN_ON_ITS_WAY, 3, 'reinstated')],
+    ids=['moved', 'reinstated'],
+)
+def test_a_notice_given_up_as_changed_is_sent_for_the_new_revision(
+    records: list[DeliveryRecord], revision: int, kind: str
+) -> None:
+    given_up = [
+        *records[:-1],
+        replace(records[-1], status=SKIPPED, reason='changed'),
+    ]
+
+    assert brief(BEFORE, occurrence(revision=revision), records=given_up) == [
+        f'send {kind} evt-1'
+    ]
+
+
+def test_a_notice_on_its_way_from_before_the_last_post_holds_back_nothing() -> None:
+    # Moved to S, whose notice may not have arrived; to S + 1h, whose notice
+    # did; then back to S: members must hear of it.
+    records = [
+        record('1440m', start=S - HOUR),
+        record('moved', revision=1, status=CLAIMED),
+        record('moved', start=S + HOUR, revision=2),
+    ]
+
+    notice = only_notice(BEFORE, occurrence(revision=3), records=records)
+
+    assert (notice.kind, notice.previous_start) == (NoticeKind.MOVED, S + HOUR)
+
+
+def test_a_notice_on_its_way_for_another_start_holds_back_nothing() -> None:
+    records = [
+        record('1440m', start=S - 2 * HOUR),
+        record('moved', start=S - HOUR, revision=1, status=CLAIMED),
+    ]
+
+    notice = only_notice(BEFORE, occurrence(revision=2), records=records)
+
+    assert (notice.kind, notice.previous_start) == (NoticeKind.MOVED, S - 2 * HOUR)
+
+
 def test_a_second_cancellation_and_return_are_announced_again() -> None:
     records = [
         record('1440m'),
