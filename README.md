@@ -469,7 +469,14 @@ member who already has a Codeforces handle can't link another, and
 `;handle remove`, which have no slash form. TLE keeps the handle of a member
 who leaves, for if they come back, so nobody else can link it until it is
 removed. Where Codeforces OAuth is set up, TLE's `/handle identify` links a
-Codeforces account too, telling the member privately how it went. AtCoder
+Codeforces account too. After signing in, a page names the Codeforces
+account, the Discord account by its username, and the server, and nothing is
+linked until that browser ticks the box that says the Discord account is
+theirs and presses Link there, within 5 minutes; Don't link links nothing. So a
+sign-in link forwarded to someone else gets nobody their account unless they
+choose to give it. The member is told privately how it went, and never who
+signed in when it wasn't confirmed. A handle set meanwhile by a moderator or
+with `/link codeforces` cancels the sign-in. AtCoder
 links are KCPC's own, and TLE's features don't use them.
 
 #### Weekly problem and /randproblem
