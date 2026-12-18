@@ -1085,15 +1085,23 @@ class Handles(commands.Cog):
     async def _set(
         self, ctx: commands.Context, member: discord.Member, user: cf.User
     ) -> handle_linking.LinkResult:
-        return await self._set_from_oauth(ctx.guild, member, user)
+        result = await self._set_from_oauth(ctx.guild, member, user)
+        # Their sign-ins with /handle identify, started or waiting on the page,
+        # can no longer link anything.
+        store = getattr(self.bot, 'oauth_state_store', None)
+        if store is not None:
+            store.revoke(member.id)
+        return result
 
     @handle.command(brief='Sign in to Codeforces to link your account')
     async def identify(self, ctx: commands.Context) -> None:
         """Link your Codeforces account by signing in to Codeforces.
 
-        You get a sign-in link that works for 5 minutes, then a message saying
-        whether your account was linked. Only you see them: with ;handle
-        identify, both come by direct message.
+        You get a sign-in link that works for 5 minutes. After you sign in, a
+        page names your Discord account and the server: tick the box that says
+        it is yours and press Link there, and you get a message saying whether
+        your account was linked. Only you see them: with ;handle identify,
+        both come by direct message.
 
         Examples:
             /handle identify
@@ -1106,10 +1114,7 @@ class Handles(commands.Cog):
             )
 
         if await self.bot.user_db.get_handle(ctx.author.id, ctx.guild.id):
-            raise HandleCogError(
-                'You have already linked a Codeforces handle. To change it, ask a '
-                'moderator.'
-            )
+            raise HandleCogError(oauth.ALREADY_LINKED_TEXT)
 
         self.bot.oauth_state_store.revoke(ctx.author.id)
 
@@ -1133,8 +1138,9 @@ class Handles(commands.Cog):
             )
         )
         msg = (
-            'Press the button to sign in to Codeforces and link your account.'
-            " The link works for 5 minutes, and I'll tell you here how it went."
+            'Press the button to sign in to Codeforces, then confirm on the page'
+            ' that names your Discord account. The link works for 5 minutes, and'
+            " I'll tell you here how it went."
         )
         if ctx.interaction:
             await ctx.send(msg, view=view, ephemeral=True)

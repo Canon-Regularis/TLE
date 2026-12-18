@@ -718,8 +718,9 @@ async def test_prefix_identify_sends_the_link_by_direct_message(
     assert pending_sign_in(signing_in).interaction is None
     member.send.assert_awaited_once()
     assert member.send.await_args.args == (
-        'Press the button to sign in to Codeforces and link your account. The link '
-        "works for 5 minutes, and I'll tell you here how it went.",
+        'Press the button to sign in to Codeforces, then confirm on the page that '
+        "names your Discord account. The link works for 5 minutes, and I'll tell "
+        'you here how it went.',
     )
     assert replies(ctx) == ["I've sent you the sign-in link in a direct message."]
 
@@ -738,6 +739,89 @@ async def test_prefix_identify_with_direct_messages_closed_says_so(
         "I couldn't send you a direct message. Allow direct messages from this "
         "server's members and try again, or use `/handle identify`."
     ]
+
+
+async def test_identify_with_a_handle_says_to_ask_a_moderator(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    signing_in: oauth.OAuthStateStore,
+) -> None:
+    await link(user_db)
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).identify.callback(cog, ctx)
+
+    assert (
+        str(raised.value)
+        == oauth.ALREADY_LINKED_TEXT
+        == (
+            'You have already linked a Codeforces handle. To change it, ask a '
+            'moderator.'
+        )
+    )
+    assert signing_in._pending == {}
+
+
+async def test_handle_set_forgets_the_members_sign_ins(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    signing_in: oauth.OAuthStateStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Neither a sign-in started nor one waiting on the page can link anything
+    # once a moderator has set the member's handle.
+    started = signing_in.create(MEMBER_ID, GUILD_ID)
+    sent_back = signing_in.create(MEMBER_ID, GUILD_ID)
+    signing_in.consume(sent_back)
+    waiting = signing_in.hold(sent_back, codeforces_user())
+    assert waiting is not None
+    others = signing_in.create(OTHER_MEMBER_ID, GUILD_ID)
+    monkeypatch.setattr(cf.user, 'info', AsyncMock(return_value=[codeforces_user()]))
+
+    await type(cog).set.callback(cog, ctx, member, HANDLE.lower())
+
+    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
+    assert signing_in.consume(started) is None
+    assert signing_in.take(waiting) is None
+    assert signing_in.consume(others) is not None
+
+
+async def test_a_refused_handle_set_forgets_no_sign_in(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    signing_in: oauth.OAuthStateStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Another member has the handle, so nothing is set.
+    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+    started = signing_in.create(MEMBER_ID, GUILD_ID)
+    monkeypatch.setattr(cf.user, 'info', AsyncMock(return_value=[codeforces_user()]))
+
+    with pytest.raises(handles.HandleCogError):
+        await type(cog).set.callback(cog, ctx, member, HANDLE.lower())
+
+    assert signing_in.consume(started) is not None
+
+
+async def test_handle_set_without_sign_in_set_up_still_links(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cf.user, 'info', AsyncMock(return_value=[codeforces_user()]))
+
+    await type(cog).set.callback(cog, ctx, member, HANDLE.lower())
+
+    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
 
 
 async def test_identify_without_sign_in_set_up_says_so_plainly(

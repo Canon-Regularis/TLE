@@ -108,6 +108,142 @@ class TestOAuthStateStore:
         assert state not in store._pending
 
 
+def held_user() -> cf.User:
+    return MagicMock(spec=cf.User, handle='Fake_Coder')
+
+
+class TestConfirmations:
+    """Sign-ins that Codeforces sent back, waiting for an answer on the page."""
+
+    def sent_back(self, store: OAuthStateStore, user_id: int = 1) -> str:
+        """A sign-in by ``user_id`` that Codeforces sent back; its state."""
+        state = store.create(user_id, 100)
+        assert store.consume(state) is not None
+        return state
+
+    def test_a_held_sign_in_is_taken_once(self):
+        store = OAuthStateStore()
+        state = self.sent_back(store)
+        user = held_user()
+
+        token = store.hold(state, user)
+        assert token is not None
+        held = store.take(token)
+
+        assert held is not None
+        assert (held.pending.user_id, held.pending.guild_id, held.user) == (
+            1,
+            100,
+            user,
+        )
+        assert store.take(token) is None
+
+    def test_a_sign_in_is_held_once(self):
+        store = OAuthStateStore()
+        state = self.sent_back(store)
+
+        assert store.hold(state, held_user()) is not None
+        assert store.hold(state, held_user()) is None
+
+    def test_only_a_sign_in_sent_back_is_held(self):
+        store = OAuthStateStore()
+        started = store.create(1, 100)
+
+        assert store.hold(started, held_user()) is None
+        assert store.hold('nonexistent', held_user()) is None
+
+    def test_peek_leaves_it_waiting(self):
+        store = OAuthStateStore()
+        token = store.hold(self.sent_back(store), held_user())
+        assert token is not None
+
+        assert store.peek(token) is not None
+        assert store.take(token) is not None
+        assert store.peek(token) is None
+
+    def test_an_unknown_token_takes_nothing(self):
+        assert OAuthStateStore().take('nonexistent') is None
+
+    def test_a_sign_in_waits_5_minutes_from_when_it_is_held(self, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(oauth, 'time', MagicMock(monotonic=lambda: clock[0]))
+        store = OAuthStateStore()
+        # Held nearly 5 minutes after Codeforces sent it back, as when
+        # Codeforces is slow to check it.
+        first, second = self.sent_back(store), self.sent_back(store)
+        clock[0] += 299
+        kept = store.hold(first, held_user())
+        lost = store.hold(second, held_user())
+        assert kept is not None and lost is not None
+
+        clock[0] += 299
+        assert store.take(kept) is not None
+        clock[0] += 2
+        assert store.take(lost) is None
+
+    def test_revoke_reaches_a_sign_in_while_codeforces_is_asked(self):
+        # A new /handle identify while the callback waits on Codeforces: the
+        # old sign-in must not show its page after all.
+        store = OAuthStateStore()
+        state = self.sent_back(store)
+
+        store.revoke(1)
+
+        assert store.hold(state, held_user()) is None
+
+    def test_revoke_forgets_the_users_held_sign_ins_alone(self):
+        store = OAuthStateStore()
+        mine = store.hold(self.sent_back(store, 1), held_user())
+        theirs = store.hold(self.sent_back(store, 2), held_user())
+        assert mine is not None and theirs is not None
+
+        store.revoke(1)
+
+        assert store.take(mine) is None
+        assert store.take(theirs) is not None
+
+    def test_expired_held_sign_ins_are_pruned(self):
+        store = OAuthStateStore()
+        token = store.hold(self.sent_back(store), held_user())
+        assert token is not None
+        store._confirmations[token].created_at = time.monotonic() - 600
+
+        store.create(2, 100)
+
+        assert token not in store._confirmations
+
+    def test_a_sign_in_stuck_with_codeforces_is_pruned_from_being_sent_back(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        # Signed in late, then Codeforces slow: still held. Only a callback
+        # that never finished is dropped.
+        clock = [1000.0]
+        monkeypatch.setattr(oauth, 'time', MagicMock(monotonic=lambda: clock[0]))
+        store = OAuthStateStore()
+        state = store.create(1, 100)
+        clock[0] += 299
+        assert store.consume(state) is not None
+
+        clock[0] += oauth._EXCHANGE_TTL
+        store.create(2, 100)
+        kept = state in store._exchanging
+        clock[0] += 1
+        store.create(2, 100)
+
+        assert kept
+        assert state not in store._exchanging
+
+    def test_released_sign_ins_are_held_no_more(self):
+        store = OAuthStateStore()
+        state = self.sent_back(store)
+
+        store.release(state)
+        store.release(state)  # twice is harmless
+
+        assert store._exchanging == {}
+        assert store.hold(state, held_user()) is None
+
+
 class TestBuildAuthUrl:
     def test_contains_required_params(self):
         url = build_auth_url('my_client', 'https://example.com/callback', 'abc123')
@@ -184,6 +320,29 @@ class TestDecodeIdToken:
         )
         with pytest.raises(jwt.InvalidIssuerError):
             decode_id_token(token, 'my_secret', 'my_client')
+
+
+class TestDecodeIdTokenTimes:
+    """A token without its times could be replayed for ever."""
+
+    @pytest.mark.parametrize('missing', ['exp', 'iat'])
+    def test_a_token_without_its_times_is_refused(self, missing):
+        claims = {
+            'sub': '12345',
+            'iss': 'https://codeforces.com',
+            'aud': 'my_client',
+            'exp': time.time() + 300,
+            'iat': time.time(),
+            'handle': 'tourist',
+        }
+        del claims[missing]
+        secret = 'a-test-secret-of-32-bytes-or-more'
+        token = jwt.encode(claims, secret, algorithm='HS256')
+
+        with pytest.raises(jwt.MissingRequiredClaimError) as refused:
+            decode_id_token(token, secret, 'my_client')
+
+        assert refused.value.claim == missing
 
 
 class TestExchangeCode:

@@ -6,11 +6,16 @@ patched, so no test reaches it.
 """
 
 import asyncio
+import contextlib
+import dataclasses
 import datetime as dt
 import html
+import http.cookies
 import itertools
 import logging
+import re
 import sqlite3
+from collections.abc import Callable
 from types import ModuleType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +24,7 @@ import aiohttp
 import discord
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestServer, make_mocked_request
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from discord.ext import commands
 
 from tle import constants
@@ -111,6 +116,7 @@ def make_member(
     member = MagicMock(spec=discord.Member, id=member_id, guild=guild)
     member.mention = f'<@{member_id}>'
     member.display_name = 'Test Member'
+    member.name = 'test_member'
     member.roles = list(roles)
 
     async def add_roles(*added: MagicMock, reason: str | None = None) -> None:
@@ -130,6 +136,43 @@ def remove_guild_role(guild: MagicMock, name: str) -> None:
 
 async def handle_of(user_db: UserDbConn, member_id: int = MEMBER_ID) -> str | None:
     return await user_db.get_handle(member_id, GUILD_ID)
+
+
+async def until(condition: Callable[[], bool]) -> None:
+    """Wait, for 2 seconds at most, until ``condition`` holds."""
+    for _ in range(2000):
+        if condition():
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError('It never happened.')
+
+
+def pressed_link(token: str) -> MagicMock:
+    """A press of Link, box ticked, on the page whose form and cookie hold
+    ``token``, as the server's handler is given it: to call the handler in a
+    task of the test's own, which the test can cancel.
+    """
+    request = MagicMock(cookies={oauth.CONFIRM_COOKIE: token})
+    request.post = AsyncMock(
+        return_value={'token': token, 'action': 'link', 'mine': 'yes'}
+    )
+    return request
+
+
+class WatchedAnswers(dict[str, 'asyncio.Future[str]']):
+    """The answers being made, as OAuthServer keeps them, counting the presses
+    that found one to wait for.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = 0
+
+    def get(self, key: str, default: Any = None) -> Any:
+        found = super().get(key, default)
+        if found is not None:
+            self.waiting += 1
+        return found
 
 
 def logged(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
@@ -275,6 +318,42 @@ class TestLinkHandle:
         member.add_roles.assert_awaited_once_with(
             roles['Expert'], reason='New handle set for user'
         )
+
+    async def test_without_replace_a_members_handle_stays(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        roles: dict[str, MagicMock],
+        member: MagicMock,
+    ) -> None:
+        await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+
+        with pytest.raises(handle_linking.AlreadyLinkedError):
+            await handle_linking.link_handle(
+                user_db, guild, member, codeforces_user(EXPERT), replace=False
+            )
+
+        assert await handle_of(user_db) == 'Their_Handle'
+        assert await user_db.fetch_cf_user(HANDLE) is None
+        member.add_roles.assert_not_awaited()
+        # By default, as ;handle set does, it is replaced.
+        await handle_linking.link_handle(
+            user_db, guild, member, codeforces_user(EXPERT)
+        )
+        assert await handle_of(user_db) == HANDLE
+
+    async def test_without_replace_a_member_without_a_handle_is_linked(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        roles: dict[str, MagicMock],
+        member: MagicMock,
+    ) -> None:
+        await handle_linking.link_handle(
+            user_db, guild, member, codeforces_user(EXPERT), replace=False
+        )
+
+        assert await handle_of(user_db) == HANDLE
 
     async def test_a_missing_rank_role_changes_nothing(
         self,
@@ -1014,24 +1093,125 @@ def interaction() -> MagicMock:
     return interaction
 
 
+@dataclasses.dataclass
+class Page:
+    """A page the OAuth server answered with: its text, headers and the
+    confirmation cookie it set, if any.
+    """
+
+    status: int
+    text: str
+    headers: Any
+    cookie: http.cookies.Morsel[str] | None
+
+    @property
+    def token(self) -> str:
+        """The token of the confirmation page's form."""
+        match = re.search(r'name="token" value="([^"]*)"', self.text)
+        assert match is not None, self.text
+        return match.group(1)
+
+
+async def page_of(response: aiohttp.ClientResponse) -> Page:
+    return Page(
+        response.status,
+        await response.text(),
+        response.headers,
+        response.cookies.get(oauth.CONFIRM_COOKIE),
+    )
+
+
+class Browser:
+    """A browser signing in through the OAuth server, over HTTP: Codeforces
+    sends it to the callback, then it answers the page there.
+
+    It keeps no cookies itself, so that each test says what it sends.
+    """
+
+    def __init__(
+        self,
+        bot: MagicMock,
+        interaction: discord.Interaction | None = None,
+        *,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self.store = oauth.OAuthStateStore()
+        self.server = oauth.OAuthServer(bot, self.store, port=0)
+        # What start() opens, which only exchange_code uses: a mock, unless given.
+        self.server._session = MagicMock() if session is None else session
+        self.interaction = interaction
+
+    async def __aenter__(self) -> 'Browser':
+        self.client = TestClient(
+            TestServer(self.server.make_app(), host='127.0.0.1'),
+            cookie_jar=aiohttp.DummyCookieJar(),
+        )
+        await self.client.start_server()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.client.close()
+
+    def start(self) -> str:
+        """The member starts a sign-in with /handle identify; its state."""
+        return self.store.create(MEMBER_ID, GUILD_ID, interaction=self.interaction)
+
+    async def sign_in(
+        self, state: str | None = None, *, cookie: str | None = None
+    ) -> Page:
+        """Codeforces sends the browser back for ``state``, by default a
+        sign-in the member starts now; the browser sends ``cookie``, if any,
+        as on a reload of the page.
+        """
+        if state is None:
+            state = self.start()
+        self.state = state
+        params = {'state': state, 'code': 'test-code'}
+        headers = {} if not cookie else {'Cookie': f'{oauth.CONFIRM_COOKIE}={cookie}'}
+        async with self.client.get(
+            '/callback', params=params, headers=headers
+        ) as response:
+            return await page_of(response)
+
+    async def answer(
+        self,
+        token: str | None,
+        action: str = 'link',
+        *,
+        cookie: str | None = None,
+        mine: bool = True,
+    ) -> Page:
+        """Press ``action`` on the page whose form holds ``token``, sending
+        ``cookie`` (by default, the token too, as the browser that signed in
+        does), with the box that says the account is theirs ticked if ``mine``.
+        """
+        form = {'action': action}
+        if token is not None:
+            form['token'] = token
+        if mine:
+            form['mine'] = 'yes'
+        sent = token if cookie is None else cookie
+        headers = {} if not sent else {'Cookie': f'{oauth.CONFIRM_COOKIE}={sent}'}
+        async with self.client.post('/confirm', data=form, headers=headers) as response:
+            return await page_of(response)
+
+
 async def oauth_callback(
     bot: MagicMock,
     interaction: discord.Interaction | None = None,
     *,
     session: aiohttp.ClientSession | None = None,
-) -> Any:
-    """Codeforces redirecting the member back, after they authorized the bot.
-
-    The member signed in with /handle identify, whose ``interaction`` is
-    kept, or without one with ;handle identify. ``session`` is what start()
-    opens, which only exchange_code uses: a mock, unless given.
+    action: str = 'link',
+) -> Page:
+    """The member signing in with /handle identify, whose ``interaction`` is
+    kept, or without one with ;handle identify; then pressing ``action`` on
+    the page, if the callback shows it. The last page.
     """
-    store = oauth.OAuthStateStore()
-    state = store.create(MEMBER_ID, GUILD_ID, interaction=interaction)
-    server = oauth.OAuthServer(bot, store, port=0)
-    server._session = MagicMock() if session is None else session
-    request = make_mocked_request('GET', f'/callback?state={state}&code=test-code')
-    return await server._handle_callback(request)
+    async with Browser(bot, interaction, session=session) as browser:
+        page = await browser.sign_in()
+        if page.cookie is None:
+            return page
+        return await browser.answer(page.token, action)
 
 
 def oauth_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
@@ -1385,6 +1565,688 @@ class TestOAuthCallback:
         assert 'Authorization denied: &lt;script&gt;alert(1)&lt;/script&gt;' in (
             response.text
         )
+
+
+# What the page and its answer guard against: a member who forwards their
+# sign-in link, so that someone else signs in to Codeforces with it.
+@pytest.mark.usefixtures('oauth_flow', 'handles')
+class TestOAuthConfirmation:
+    async def test_the_callback_alone_links_nothing_and_tells_nobody(
+        self,
+        bot: MagicMock,
+        member: MagicMock,
+        interaction: MagicMock,
+        user_db: UserDbConn,
+    ) -> None:
+        async with Browser(bot, interaction) as browser:
+            page = await browser.sign_in()
+
+        assert page.status == 200
+        assert await handle_of(user_db) is None
+        member.add_roles.assert_not_awaited()
+        # The member who started it must not learn who signed in.
+        interaction.followup.send.assert_not_awaited()
+        member.send.assert_not_awaited()
+        assert browser.store._pending == {}
+
+    async def test_the_page_names_the_account_the_member_and_the_server(
+        self, bot: MagicMock
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+
+        # By the username first, which nobody else can have, then by the name
+        # the server shows, which the member chooses.
+        assert (
+            f'Link the Codeforces account <b><bdi>{HANDLE}</bdi></b> to the Discord '
+            'account\n<b>@<bdi>test_member</bdi></b>, shown as &quot;<bdi>Test '
+            'Member</bdi>&quot; in the server\n<b><bdi>Test Server</bdi></b>?'
+        ) in page.text
+        assert (
+            'Link it only if the Discord account @<bdi>test_member</bdi> is yours.'
+        ) in page.text
+        assert '<form method="post" action="confirm">' in page.text
+        # Link needs the box ticked; Don't link doesn't.
+        assert (
+            '<input type="checkbox" name="mine" value="yes" required>\n'
+            'The Discord account @<bdi>test_member</bdi> is mine'
+        ) in page.text
+        assert '<button type="submit" name="action" value="link">' in page.text
+        assert (
+            '<button type="submit" name="action" value="decline" formnovalidate>'
+        ) in page.text
+
+    async def test_names_on_the_page_are_escaped(
+        self, bot: MagicMock, guild: MagicMock, member: MagicMock
+    ) -> None:
+        member.display_name = '<script>alert(1)</script>'
+        member.name = 'a&b'
+        guild.name = '"Club" <i>'
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+
+        assert '<script>' not in page.text and '<i>' not in page.text
+        assert '<b>@<bdi>a&amp;b</bdi></b>' in page.text
+        assert (
+            'shown as &quot;<bdi>&lt;script&gt;alert(1)&lt;/script&gt;</bdi>&quot;'
+        ) in page.text
+        assert '<b><bdi>&quot;Club&quot; &lt;i&gt;</bdi></b>' in page.text
+
+    async def test_a_name_with_right_to_left_marks_cannot_reorder_the_page(
+        self, bot: MagicMock, member: MagicMock
+    ) -> None:
+        # An override left open would run to the end of the sentence, hiding
+        # the @username, which the forwarder can't choose.
+        member.display_name = 'victim\u202e'
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+
+        assert 'shown as &quot;<bdi>victim\u202e</bdi>&quot; in the server' in page.text
+
+    async def test_the_cookie_ties_the_page_to_the_browser_that_signed_in(
+        self, bot: MagicMock
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+
+        cookie = page.cookie
+        assert cookie is not None
+        assert cookie.value == page.token
+        assert cookie['httponly'] is True
+        assert cookie['samesite'] == 'Strict'
+        assert cookie['secure'] is True  # the callback is on https
+        assert cookie['max-age'] == '300'
+        assert cookie['path'] == '/'
+
+    async def test_a_callback_on_plain_http_sets_a_cookie_it_sends_back(
+        self, bot: MagicMock, user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Browsers drop a Secure cookie on plain http, but on localhost.
+        monkeypatch.setattr(
+            constants, 'OAUTH_REDIRECT_URI', 'http://192.0.2.1:8080/callback'
+        )
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            assert page.cookie is not None
+            assert not page.cookie['secure']
+            answered = await browser.answer(page.token, cookie=page.cookie.value)
+
+        assert answered.text == oauth._SUCCESS_HTML
+        assert await handle_of(user_db) == HANDLE
+
+    async def test_every_page_is_kept_by_nobody_and_framed_by_nobody(
+        self, bot: MagicMock
+    ) -> None:
+        async with Browser(bot) as browser:
+            asked = await browser.sign_in()
+            answered = await browser.answer(asked.token)
+            spent = await browser.answer(asked.token)
+
+        for page in (asked, answered, spent):
+            assert page.headers['Cache-Control'] == 'no-store'
+            assert page.headers['Referrer-Policy'] == 'no-referrer'
+            assert page.headers['X-Frame-Options'] == 'DENY'
+            assert page.headers['Content-Security-Policy'] == (
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "form-action 'self'; frame-ancestors 'none'"
+            )
+
+    @pytest.mark.parametrize(
+        ('token', 'action', 'cookie'),
+        [
+            ('not-the-token', 'link', 'not-the-token'),
+            (None, 'link', ''),
+            (None, 'link', 'another-token'),
+            ('', 'link', '<token>'),
+            ('<missing>', 'link', '<token>'),
+            (None, 'maybe', None),
+            (None, 'link', '\u00e9'),
+            ('not-the-token', 'decline', 'not-the-token'),
+            (None, 'decline', ''),
+            (None, 'decline', 'another-token'),
+        ],
+        ids=[
+            'unknown token',
+            'no cookie',
+            'another cookie',
+            'no token',
+            'no token field',
+            'unknown action',
+            'cookie not ascii',
+            "don't link, unknown token",
+            "don't link, no cookie",
+            "don't link, another cookie",
+        ],
+    )
+    async def test_an_answer_without_the_token_and_its_cookie_links_nothing(
+        self,
+        bot: MagicMock,
+        member: MagicMock,
+        user_db: UserDbConn,
+        token: str | None,
+        action: str,
+        cookie: str | None,
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            sent = {None: page.token, '<missing>': None}.get(token, token)
+            cookie = {'<token>': page.token}.get(cookie or '', cookie)
+            refused = await browser.answer(sent, action, cookie=cookie)
+            told = member.send.await_count
+            linked = await handle_of(user_db)
+            # The page's own answer still works: nothing was spent.
+            answered = await browser.answer(page.token)
+
+        assert 'Link expired or already used.' in refused.text
+        assert linked is None and told == 0
+        assert answered.text == oauth._SUCCESS_HTML
+
+    async def test_the_first_answer_counts_and_pressing_again_shows_it(
+        self, bot: MagicMock, member: MagicMock, user_db: UserDbConn
+    ) -> None:
+        # A double click on Link, or Don't link pressed after it.
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            first = await browser.answer(page.token)
+            again = await browser.answer(page.token, 'decline')
+            twice = await browser.answer(page.token)
+
+        assert first.text == again.text == twice.text == oauth._SUCCESS_HTML
+        assert await handle_of(user_db) == HANDLE
+        member.send.assert_awaited_once()  # that it is linked, and no more
+        # Each answer leaves the cookie, so that the browser still sends it
+        # when it presses again or sends the answer again on a refresh.
+        for answered in (first, again, twice):
+            assert answered.cookie is None
+
+    async def test_a_spent_answer_is_shown_again_to_its_browser_alone(
+        self, bot: MagicMock
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            await browser.answer(page.token)
+            elsewhere = await browser.answer(page.token, cookie='another')
+
+        assert 'Link expired or already used.' in elsewhere.text
+
+    async def test_link_needs_the_box_ticked(
+        self, bot: MagicMock, member: MagicMock, user_db: UserDbConn
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            unticked = await browser.answer(page.token, mine=False)
+            linked = await handle_of(user_db)
+            # Nothing was spent: the page can still be answered.
+            answered = await browser.answer(page.token)
+
+        assert html.escape(oauth._NOT_TICKED_TEXT) in unticked.text
+        assert unticked.cookie is None
+        assert linked is None
+        assert answered.text == oauth._SUCCESS_HTML
+
+    async def test_dont_link_needs_no_tick(
+        self, bot: MagicMock, user_db: UserDbConn
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            answered = await browser.answer(page.token, 'decline', mine=False)
+
+        assert 'Nothing was linked' in answered.text
+        assert await handle_of(user_db) is None
+
+    async def test_an_answer_from_another_browser_leaves_the_cookie_alone(
+        self, bot: MagicMock, user_db: UserDbConn
+    ) -> None:
+        # A page elsewhere posting here can't make the browser forget it.
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            forged = await browser.answer('forged', cookie='')
+            answered = await browser.answer(page.token)
+
+        assert 'Link expired or already used.' in forged.text
+        assert forged.cookie is None
+        assert answered.text == oauth._SUCCESS_HTML
+
+    async def test_a_body_that_is_no_form_is_refused_quietly(
+        self, bot: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Anyone can send anything here: no error, and no traceback in the log.
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            with caplog.at_level(logging.INFO):
+                async with browser.client.post(
+                    '/confirm',
+                    data=b'--x\r\nnot a form',
+                    headers={
+                        'Content-Type': 'multipart/form-data',
+                        'Cookie': f'{oauth.CONFIRM_COOKIE}={page.token}',
+                    },
+                ) as response:
+                    refused = await page_of(response)
+            answered = await browser.answer(page.token)
+
+        assert refused.status == 200
+        assert 'That was not an answer to the page. Nothing was linked.' in (
+            refused.text
+        )
+        assert warned(caplog) == []
+        assert [message for _, message in oauth_logs(caplog)] == [
+            message
+            for _, message in oauth_logs(caplog)
+            if message.startswith('Refused an answer to the sign-in page')
+        ]
+        assert len(oauth_logs(caplog)) == 1
+        assert answered.text == oauth._SUCCESS_HTML
+
+    async def test_a_reloaded_page_shows_again_in_its_browser_alone(
+        self, bot: MagicMock
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            reloaded = await browser.sign_in(browser.state, cookie=page.token)
+            elsewhere = await browser.sign_in(browser.state)
+            another = await browser.sign_in(browser.state, cookie='another-token')
+            await browser.answer(page.token)
+            after = await browser.sign_in(browser.state, cookie=page.token)
+
+        assert reloaded.text == page.text
+        # Whoever else has the callback's address doesn't get the token.
+        for other in (elsewhere, another):
+            assert 'Link expired or already used.' in other.text
+            assert page.token not in other.text
+        assert 'Link expired or already used.' in after.text
+
+    async def test_a_sign_in_revoked_while_codeforces_is_asked_shows_no_page(
+        self,
+        bot: MagicMock,
+        member: MagicMock,
+        user_db: UserDbConn,
+        user_info: AsyncMock,
+    ) -> None:
+        # The member runs /handle identify again meanwhile.
+        async with Browser(bot) as browser:
+
+            async def info(**kwargs: Any) -> list[cf.User]:
+                browser.store.revoke(MEMBER_ID)
+                return [codeforces_user()]
+
+            user_info.side_effect = info
+            page = await browser.sign_in()
+
+        assert 'Link expired or already used.' in page.text
+        assert page.cookie is None
+        assert browser.store._confirmations == {}
+        member.send.assert_not_awaited()
+
+    async def test_a_handle_set_as_link_is_pressed_is_kept(
+        self,
+        bot: MagicMock,
+        member: MagicMock,
+        user_db: UserDbConn,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # A moderator's ;handle set lands while the link waits for the
+        # database, once the rank roles are found: the check and the write are
+        # one transaction, so theirs stays.
+        rank_roles = handle_linking.bot_roles.rank_roles
+        transaction = user_db.transaction
+        roles_found: list[bool] = []
+        landed: list[bool] = []
+
+        async def found(*args: Any, **kwargs: Any) -> Any:
+            roles = await rank_roles(*args, **kwargs)
+            roles_found.append(True)
+            return roles
+
+        @contextlib.asynccontextmanager
+        async def meanwhile() -> Any:
+            if roles_found and not landed:
+                landed.append(True)
+                await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+            async with transaction() as database:
+                yield database
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            monkeypatch.setattr(handle_linking.bot_roles, 'rank_roles', found)
+            monkeypatch.setattr(user_db, 'transaction', meanwhile)
+            answered = await browser.answer(page.token)
+
+        assert landed
+        assert html.escape(oauth.ALREADY_LINKED_TEXT) in answered.text
+        assert await handle_of(user_db) == 'Their_Handle'
+        member.send.assert_awaited_once()
+        assert member.send.await_args.kwargs['embed'].description == (
+            oauth.ALREADY_LINKED_TEXT
+        )
+
+    async def test_the_page_works_for_5_minutes_after_signing_in(
+        self, bot: MagicMock, user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # However long signing in took, within the link's own 5 minutes.
+        clock = [1000.0]
+        monkeypatch.setattr(oauth, 'time', MagicMock(monotonic=lambda: clock[0]))
+
+        async with Browser(bot) as browser:
+            started = browser.start()
+            clock[0] += 299
+            page = await browser.sign_in(started)
+            clock[0] += 299
+            answered = await browser.answer(page.token)
+
+        assert answered.text == oauth._SUCCESS_HTML
+        assert await handle_of(user_db) == HANDLE
+
+    async def test_a_late_sign_in_that_codeforces_is_slow_to_check_still_shows(
+        self,
+        bot: MagicMock,
+        user_db: UserDbConn,
+        user_info: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Signed in at the link's last moment, then Codeforces took 2 minutes.
+        clock = [1000.0]
+        monkeypatch.setattr(oauth, 'time', MagicMock(monotonic=lambda: clock[0]))
+
+        async def slow(**kwargs: Any) -> list[cf.User]:
+            clock[0] += 120
+            return [codeforces_user()]
+
+        user_info.side_effect = slow
+
+        async with Browser(bot) as browser:
+            started = browser.start()
+            clock[0] += 299
+            page = await browser.sign_in(started)
+            clock[0] += 299
+            answered = await browser.answer(page.token)
+
+        assert page.token
+        assert answered.text == oauth._SUCCESS_HTML
+        assert await handle_of(user_db) == HANDLE
+
+    @pytest.mark.parametrize('outcome', ['shown', 'codeforces fails', 'linked'])
+    async def test_the_callback_waits_for_its_sign_in_no_more_once_done(
+        self,
+        bot: MagicMock,
+        user_db: UserDbConn,
+        user_info: AsyncMock,
+        outcome: str,
+    ) -> None:
+        if outcome == 'codeforces fails':
+            user_info.side_effect = cf.ClientError()
+        elif outcome == 'linked':
+            await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+
+        async with Browser(bot) as browser:
+            await browser.sign_in()
+
+        assert browser.store._exchanging == {}
+
+    async def test_a_press_while_the_first_is_answered_shows_what_it_did(
+        self, bot: MagicMock, member: MagicMock, user_db: UserDbConn
+    ) -> None:
+        # A double click on Link, the second while Discord is still told.
+        go_on = asyncio.Event()
+
+        async def slow_send(*args: Any, **kwargs: Any) -> None:
+            await go_on.wait()
+
+        member.send.side_effect = slow_send
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            answers = browser.server._answering = WatchedAnswers()
+            first = asyncio.create_task(browser.answer(page.token))
+            await until(lambda: page.token in answers)
+            second = asyncio.create_task(browser.answer(page.token))
+            await until(lambda: answers.waiting == 1)
+            go_on.set()
+            first_page, second_page = await asyncio.gather(first, second)
+
+        assert first_page.text == second_page.text == oauth._SUCCESS_HTML
+        assert first_page.cookie is None and second_page.cookie is None
+        assert await handle_of(user_db) == HANDLE
+        member.send.assert_awaited_once()
+        assert browser.server._answering == {}
+
+    @pytest.mark.parametrize('ending', ['fails', 'cancelled'])
+    async def test_a_press_while_the_first_answer_ends_unanswered_shows_it_expired(
+        self,
+        bot: MagicMock,
+        user_db: UserDbConn,
+        monkeypatch: pytest.MonkeyPatch,
+        ending: str,
+    ) -> None:
+        # The first answer fails, or is cancelled as when the server stops
+        # meanwhile: the second press doesn't wait for ever.
+        go_on = asyncio.Event()
+
+        async def failing(held: oauth.OAuthConfirmation, action: str) -> Any:
+            await go_on.wait()
+            raise RuntimeError('Something broke.')
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            answers = browser.server._answering = WatchedAnswers()
+            monkeypatch.setattr(browser.server, '_answer', failing)
+            first = asyncio.create_task(
+                browser.server._handle_confirm(pressed_link(page.token))
+            )
+            await until(lambda: page.token in answers)
+            second = asyncio.create_task(browser.answer(page.token))
+            await until(lambda: answers.waiting == 1)
+            if ending == 'fails':
+                go_on.set()
+            else:
+                first.cancel()
+            second_page = await asyncio.wait_for(second, 5)
+            first_ended = await asyncio.gather(first, return_exceptions=True)
+
+        expected = RuntimeError if ending == 'fails' else asyncio.CancelledError
+        assert isinstance(first_ended[0], expected)
+        assert 'Link expired or already used.' in second_page.text
+        assert second_page.cookie is not None
+        assert second_page.cookie['max-age'] == '0'
+        assert answers == {}
+        assert await handle_of(user_db) is None
+
+    async def test_a_waiting_press_cancelled_leaves_the_first_answer_alone(
+        self, bot: MagicMock, member: MagicMock, user_db: UserDbConn
+    ) -> None:
+        # The second press's handler is cancelled while it waits: it stops,
+        # and the first press still links and says so.
+        go_on = asyncio.Event()
+
+        async def slow_send(*args: Any, **kwargs: Any) -> None:
+            await go_on.wait()
+
+        member.send.side_effect = slow_send
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            answers = browser.server._answering = WatchedAnswers()
+            first = asyncio.create_task(browser.answer(page.token))
+            await until(lambda: page.token in answers)
+            second = asyncio.create_task(
+                browser.server._handle_confirm(pressed_link(page.token))
+            )
+            await until(lambda: answers.waiting == 1)
+            second.cancel()
+            (second_ended,) = await asyncio.gather(second, return_exceptions=True)
+            go_on.set()
+            first_page = await first
+
+        assert isinstance(second_ended, asyncio.CancelledError)
+        assert first_page.text == oauth._SUCCESS_HTML
+        assert await handle_of(user_db) == HANDLE
+        assert answers == {}
+
+    async def test_pages_kept_to_show_again_are_dropped_by_later_sign_ins(
+        self, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Signed in and answered once, as nearly every sign-in is; Don't link,
+        # so that the member can sign in again.
+        clock = [1000.0]
+        monkeypatch.setattr(oauth, 'time', MagicMock(monotonic=lambda: clock[0]))
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            await browser.answer(page.token, 'decline')
+            clock[0] += 301
+            await browser.sign_in()
+
+        assert list(browser.server._shown) == [browser.state]
+        assert browser.server._answered == {}
+
+    async def test_the_page_stops_working_after_5_minutes(
+        self,
+        bot: MagicMock,
+        member: MagicMock,
+        user_db: UserDbConn,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        clock = [1000.0]
+        monkeypatch.setattr(oauth, 'time', MagicMock(monotonic=lambda: clock[0]))
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            clock[0] += 301
+            answered = await browser.answer(page.token)
+
+        assert 'Link expired or already used.' in answered.text
+        assert await handle_of(user_db) is None
+        member.send.assert_not_awaited()
+
+    async def test_pages_kept_to_show_again_are_forgotten_after_5_minutes(
+        self, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = [1000.0]
+        monkeypatch.setattr(oauth, 'time', MagicMock(monotonic=lambda: clock[0]))
+
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            await browser.answer(page.token)
+            clock[0] += 301
+            again = await browser.answer(page.token)
+            reloaded = await browser.sign_in(browser.state, cookie=page.token)
+
+        assert 'Link expired or already used.' in again.text
+        # Its token can answer nothing now, so the cookie goes.
+        assert again.cookie is not None
+        assert again.cookie['max-age'] == '0'
+        assert 'Link expired or already used.' in reloaded.text
+        assert browser.server._shown == {}
+        assert browser.server._answered == {}
+
+    @pytest.mark.parametrize('slash', [False, True], ids=['prefix', 'slash'])
+    async def test_dont_link_links_nothing_and_tells_the_member_privately(
+        self,
+        bot: MagicMock,
+        member: MagicMock,
+        interaction: MagicMock,
+        user_db: UserDbConn,
+        slash: bool,
+    ) -> None:
+        page = await oauth_callback(
+            bot, interaction if slash else None, action='decline'
+        )
+
+        assert 'Nothing was linked' in page.text
+        assert await handle_of(user_db) is None
+        member.add_roles.assert_not_awaited()
+        send = interaction.followup.send if slash else member.send
+        send.assert_awaited_once()
+        told = send.await_args.kwargs['embed'].description
+        assert (
+            told
+            == oauth.SIGN_IN_DECLINED_TEXT
+            == (
+                'Whoever signed in to Codeforces with your link chose not to link it, '
+                'so nothing was linked. Use `/handle identify` to try again.'
+            )
+        )
+        # Never who signed in: the member may have forwarded the link.
+        assert HANDLE.lower() not in told.lower()
+        if slash:
+            assert send.await_args.kwargs['ephemeral'] is True
+            member.send.assert_not_awaited()
+
+    @pytest.mark.parametrize('slash', [False, True], ids=['prefix', 'slash'])
+    async def test_a_member_with_a_handle_is_refused_at_the_callback(
+        self,
+        bot: MagicMock,
+        member: MagicMock,
+        interaction: MagicMock,
+        user_db: UserDbConn,
+        slash: bool,
+    ) -> None:
+        # Linked since /handle identify, by a moderator or with /link.
+        await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+
+        async with Browser(bot, interaction if slash else None) as browser:
+            page = await browser.sign_in()
+
+        assert page.cookie is None
+        assert html.escape(oauth.ALREADY_LINKED_TEXT) in page.text
+        assert await handle_of(user_db) == 'Their_Handle'
+        send = interaction.followup.send if slash else member.send
+        send.assert_awaited_once()
+        assert send.await_args.kwargs['embed'].description == (
+            oauth.ALREADY_LINKED_TEXT
+        )
+
+    async def test_a_member_who_got_a_handle_since_the_page_is_refused(
+        self, bot: MagicMock, member: MagicMock, user_db: UserDbConn
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+            answered = await browser.answer(page.token)
+
+        assert html.escape(oauth.ALREADY_LINKED_TEXT) in answered.text
+        assert await handle_of(user_db) == 'Their_Handle'
+        member.add_roles.assert_not_awaited()
+        member.send.assert_awaited_once()
+        assert member.send.await_args.kwargs['embed'].description == (
+            oauth.ALREADY_LINKED_TEXT
+        )
+
+    async def test_a_sign_in_forgotten_while_the_page_waits_links_nothing(
+        self, bot: MagicMock, user_db: UserDbConn
+    ) -> None:
+        # As ;handle set and /link forget it.
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            browser.store.revoke(MEMBER_ID)
+            answered = await browser.answer(page.token)
+
+        assert 'Link expired or already used.' in answered.text
+        assert await handle_of(user_db) is None
+
+    async def test_a_member_who_left_since_the_page_is_told_to_try_again(
+        self,
+        bot: MagicMock,
+        guild: MagicMock,
+        member: MagicMock,
+        user_db: UserDbConn,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        async with Browser(bot) as browser:
+            page = await browser.sign_in()
+            guild.get_member.return_value = None
+            with caplog.at_level(logging.ERROR, logger=oauth.__name__):
+                answered = await browser.answer(page.token)
+
+        assert TRY_AGAIN_PAGE in answered.text
+        assert await handle_of(user_db) is None
+        [record] = [r for r in caplog.records if r.name == oauth.__name__]
+        assert record.getMessage() == 'OAuth confirmation error'
+        assert record.exc_info is not None
+        assert str(record.exc_info[1]) == 'Member not found in guild'
 
 
 class TestOneChoiceOfEachRole:

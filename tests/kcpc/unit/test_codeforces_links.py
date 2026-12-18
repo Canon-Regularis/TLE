@@ -22,7 +22,7 @@ from tle.kcpc.bot.codeforces_links import (
     rank_role_check,
 )
 from tle.kcpc.core.errors import ExternalServiceError, KcpcDisabledError, KcpcUserError
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, oauth
 from tle.util.db.user_db_conn import UniqueConstraintFailed, UserDbConn
 
 GUILD_ID = 1_100_000_000_000_000_001
@@ -258,6 +258,41 @@ class TestLink:
         assert await user_db.fetch_cf_user(HANDLE) == codeforces_user(1700)
         assert member.roles == [roles['Expert']]
         member.add_roles.assert_awaited_once_with(roles['Expert'], reason=LINK_REASON)
+
+    async def test_the_members_sign_ins_with_handle_identify_are_forgotten(
+        self, bot: MagicMock, guild: MagicMock, member: MagicMock
+    ) -> None:
+        # Signed in to Codeforces with TLE's /handle identify, they could link
+        # another account over this one.
+        bot.oauth_state_store = sign_ins = oauth.OAuthStateStore()
+        started = sign_ins.create(MEMBER_ID, GUILD_ID)
+        sent_back = sign_ins.create(MEMBER_ID, GUILD_ID)
+        sign_ins.consume(sent_back)
+        waiting = sign_ins.hold(sent_back, codeforces_user(1700))
+        assert waiting is not None
+        others = sign_ins.create(OTHER_MEMBER_ID, GUILD_ID)
+
+        await link(bot, guild, member, HANDLE)
+
+        assert sign_ins.consume(started) is None
+        assert sign_ins.take(waiting) is None
+        assert sign_ins.consume(others) is not None
+
+    async def test_a_refused_link_forgets_no_sign_in(
+        self,
+        bot: MagicMock,
+        guild: MagicMock,
+        member: MagicMock,
+        user_db: UserDbConn,
+    ) -> None:
+        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+        bot.oauth_state_store = sign_ins = oauth.OAuthStateStore()
+        started = sign_ins.create(MEMBER_ID, GUILD_ID)
+
+        with pytest.raises(KcpcUserError):
+            await link(bot, guild, member, HANDLE)
+
+        assert sign_ins.consume(started) is not None
 
     async def test_another_members_handle_is_a_user_error(
         self,

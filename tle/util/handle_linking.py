@@ -33,6 +33,12 @@ class HandleTakenError(HandleLinkError):
     """Another member of the guild has the handle already."""
 
 
+class AlreadyLinkedError(HandleLinkError):
+    """The member has a handle already, which ``link_handle`` was told not to
+    replace.
+    """
+
+
 @dataclasses.dataclass(frozen=True)
 class LinkResult:
     """A link that was saved: ``role_problem`` says why the member didn't get
@@ -99,6 +105,7 @@ async def link_handle(
     *,
     reason: str = 'New handle set for user',
     log: logging.Logger = logger,
+    replace: bool = True,
 ) -> LinkResult:
     """Link ``member`` to the Codeforces account ``user`` in ``guild``.
 
@@ -110,15 +117,19 @@ async def link_handle(
     The role is found and checked before anything is written, so a guild
     without one the bot may give leaves the member unlinked rather than linked
     without a role. Raises ``HandleLinkError`` for that, and
-    ``HandleTakenError`` if another member of the guild has the handle. Once
-    the link is saved, nothing raises: if Discord refuses the roles, the
-    result says why.
+    ``HandleTakenError`` if another member of the guild has the handle. With
+    ``replace`` False, a member who has a handle keeps it: ``AlreadyLinkedError``,
+    checked in the transaction that would write the link, so that a handle set
+    meanwhile, by a moderator say, is never overwritten. Once the link is
+    saved, nothing raises: if Discord refuses the roles, the result says why.
     """
     roles = await bot_roles.rank_roles(guild, user_db, adopt=True)
     rank_role_in(guild, roles, user.rank)
     try:
         # The link and the account it shows, together.
         async with user_db.transaction():
+            if not replace and await user_db.get_handle(member.id, guild.id):
+                raise AlreadyLinkedError('You have already linked a Codeforces handle.')
             await user_db.set_handle(member.id, guild.id, user.handle)
             await user_db.cache_cf_user(user)
     except db.UniqueConstraintFailed as exc:

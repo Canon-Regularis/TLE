@@ -101,6 +101,11 @@ async def link(
         )
     except handle_linking.HandleLinkError as exc:
         raise KcpcUserError(str(exc)) from exc
+    # The member's sign-ins with TLE's /handle identify can no longer link
+    # anything. Duck-typed: KCPC may not import tle.util.oauth.
+    sign_ins = getattr(bot, 'oauth_state_store', None)
+    if sign_ins is not None:
+        sign_ins.revoke(member.id)
     if result.role_problem is not None:
         raise RankRoleRefused(
             'Your Codeforces account '
