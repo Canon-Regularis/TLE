@@ -66,8 +66,9 @@ everything.
   timeout, is tried again until the contest starts. One that can't be posted,
   as its channel or role was deleted or the bot lacks a permission there, is
   reported in the log with the server and the cause.
-- **The trusted role** is the one `TLE_TRUSTED` names (by ID or name; if
-  several roles have that name, the bot gives none, so set the ID).
+- **The trusted role** is the one an admin chose with `/access staff-role`,
+  or else the one `TLE_TRUSTED` names (by ID or name; if several roles have
+  that name, the bot gives none, so choose the role).
   `/handle refer`, `;handle grandfather` and a handle rated 1900 or more
   before 11 September 2024 give it.
 - **Rank roles.** With `/roleupdate auto on`, the bot updates every linked
@@ -203,7 +204,7 @@ algorithm of the month, `/algo` and `/kcpc algo`) and `kcpc.notify`
 `CLIST_USERNAME` and `CLIST_API_KEY` (see §5 and `.env.example`).
 
 Server admins set KCPC up with `/kcpc` (or `;kcpc`). It needs the Manage
-Server permission or the `TLE_ADMIN` role. Discord only shows `/kcpc` to
+Server permission or the admin role (§3). Discord only shows `/kcpc` to
 members with Manage Server, so give admins who only have the role access
 under Server Settings → Integrations (see §3). Like most staff commands,
 `;kcpc` works in the staff channel only. `/kcpc` answers only you, wherever
@@ -439,7 +440,7 @@ seconds for each member, as each try asks the site for the profile.
 
 Links stay when a member leaves the server, for if they come back. An AtCoder
 account that a member who left had linked is free, though: whoever proves it
-is theirs takes the link over. Admins (Manage Server or the `TLE_ADMIN` role)
+is theirs takes the link over. Admins (Manage Server or the admin role)
 can unlink anyone's AtCoder account, e.g. one that a member linked but isn't
 theirs, so that its owner can link it:
 
@@ -464,8 +465,7 @@ rank, so the server needs TLE's rank roles, and the bot needs the Manage Roles
 permission with its highest role above them. If the role for a rated
 account's rank is missing, `/link codeforces` says so before giving a token. A
 member who already has a Codeforces handle can't link another, and
-`/unlink codeforces` can't remove it: moderators and admins (`TLE_MODERATOR`,
-`TLE_ADMIN`) change it with `;handle set` and remove it with
+`/unlink codeforces` can't remove it: moderators and admins change it with `;handle set` and remove it with
 `;handle remove`, which have no slash form. TLE keeps the handle of a member
 who leaves, for if they come back, so nobody else can link it until it is
 removed. Where Codeforces OAuth is set up, TLE's `/handle identify` links a
@@ -725,12 +725,18 @@ server's admins choose its bot channels and its staff channel with
 | Level | Who passes |
 | --- | --- |
 | Everyone | every member of the server |
-| Trusted | members with the role `TLE_TRUSTED` names, and moderators |
-| Moderator | members with the role `TLE_MODERATOR` names, and admins |
-| Admin | members with the role `TLE_ADMIN` names, or with the Manage Server permission |
+| Trusted | members with the server's trusted role, and moderators |
+| Moderator | members with the server's moderator role, and admins |
+| Admin | members with the server's admin role, or with the Manage Server permission |
 | Developer | members with the role `TLE_DEVELOPER` names (by ID), and admins |
 | Bot owner | the owner of the bot's application in the Discord Developer Portal, or the admins and developers of the team that owns it |
 
+- The admin, moderator and trusted roles of a server are the ones chosen
+  there with `/access staff-role`. A level with no role chosen falls back to
+  `TLE_ADMIN`, `TLE_MODERATOR` or `TLE_TRUSTED`. A name there counts only while
+  exactly one role has it: if several do, none of them gives the level, as
+  anyone who can create roles could add one. Choose the roles in each server,
+  so that a role someone names "Admin" gives nothing.
 - Staff are moderators, developers, admins and the bot owner.
 - Being the bot owner doesn't make you an admin, nor does being an admin make
   you the bot owner. The owner's commands concern every server the bot is in:
@@ -738,7 +744,7 @@ server's admins choose its bot channels and its staff channel with
   the club contests (`/kcpc contests add`, `settime`, `remove` and `sync`). They work
   in any channel, for the owner alone; the club contest commands also need the
   owner to be an admin of the server they are used in (Manage Server or the
-  `TLE_ADMIN` role).
+  admin role).
 - The bot finds its owners when it starts, so changes to the application's
   team take effect after a restart.
 - `/help` with a command says who may use it, and where.
@@ -776,6 +782,7 @@ server's admins choose its bot channels and its staff channel with
 /access bot-channels remove #general          make it an ordinary channel again
 /access staff-channel channel:#staff          set the staff channel; with no channel, clear it
 /access role which:expert role:@Experts       choose the role the bot gives; with no role, the one named after it
+/access staff-role level:admin role:@Admins   choose the admin, moderator or trusted role; with no role, the one in .env
 /access limit command:duel register off:yes   limit a command in this server
 /access reset command:duel register           clear a command's limits; all clears every limit
 ```
@@ -783,18 +790,24 @@ server's admins choose its bot channels and its staff channel with
 - Discord shows `/access` only to members with Manage Server, and its answers
   are private. Admins by role alone use `;access …` in the staff channel, or
   see the Integrations note below.
+- `/access staff-role` needs the Manage Server permission as well as the admin
+  level, so that an admin by role alone can't make another role an admin
+  role. It refuses @everyone, a role an integration manages, and a role
+  already chosen for another level. A role chosen for the trusted level is the
+  one the bot gives; it warns if it can't give it.
 - Until there is a staff channel, or once it is deleted, `;access`'s
   subcommands work in any channel. `;access` itself then only points to
   `/access show` and `/access staff-channel`, as its answer would be public.
-- `/access show` lists the bot channels, the staff channel, the developer role,
-  every limit, and the roles the bot gives (rank, ping and trusted), each with
+- `/access show` lists the bot channels, the staff channel, the staff roles
+  (chosen here, or from `.env`), the developer role, every limit, and the roles the bot gives (rank, ping and trusted), each with
   what is wrong with it and the fix. It warns about: no bot channel or staff
   channel; a staff channel that @everyone can read; channels that no longer
   exist; roles the bot gives that it can't give now; the bot lacking Manage
   Roles;
-  `TLE_ADMIN`, `TLE_MODERATOR`, `TLE_TRUSTED` or `TLE_DEVELOPER` matching no
-  role here, several, or @everyone (by the server's ID or by name), which
-  never counts; `;ratedvc`'s channel outside the bot channels; and
+  a chosen staff role that was deleted or can't be read; for a level with no
+  role chosen, `TLE_ADMIN`, `TLE_MODERATOR` or `TLE_TRUSTED` matching no role
+  here, several, or @everyone (by the server's ID or by name), which never
+  counts, and the same of `TLE_DEVELOPER`; `;ratedvc`'s channel outside the bot channels; and
   settings that aren't stored (under `--nodb`). It notes when
   `ALLOWED_GUILD_IDS` isn't set.
 
@@ -878,9 +891,11 @@ The rules fail closed:
 - If a server's stored access settings can't be read, every command but
   `/access`, `/help` and the bot owner's is refused there until an admin uses
   `/access reset all`, which clears every limit and repairs them; then set the
-  bot channels and the staff channel again, as their settings were lost too.
-  The log names the server. A stored limit that can't be read switches its
-  command off.
+  bot channels, the staff channel and the staff roles again, as their settings
+  were lost too. Until then, as the roles the server chose are unknown, no role
+  makes a member staff there: only members with Manage Server are admins. The
+  log names the server. A stored limit that can't be read switches its command
+  off, and a staff role that can't be read gives its level to nobody.
 - If the bot can't read the access settings at all when it starts, such as
   when a row of the `access_settings` table in `user.db` has a guild ID that
   isn't one, every server refuses every command but `/access`, `/help` and
@@ -911,6 +926,9 @@ After deploying the version with these access rules, do this once:
    ```text
    /access staff-channel channel:#staff
    /access bot-channels add #bot-commands
+   /access staff-role level:admin role:@Admins
+   /access staff-role level:moderator role:@Moderators
+   /access staff-role level:trusted role:@Trusted
    /access show
    ```
 
@@ -956,8 +974,15 @@ What else changes:
 | `ICPC_CONTEST_CODES` | ❌ | `UKIEPC,Northwestern-Europe-2027` | icpc.global contests to track, by abbreviation; icpc.global gives their dates, the bot owner sets their times (`/kcpc contests settime`) |
 | `CLIST_USERNAME`, `CLIST_API_KEY` | ❌ | | clist.by username and API key; with both set, the bot also tracks CodeChef, LeetCode, TopCoder and the ICPC World Finals (see §1) |
 
-Give `TLE_ADMIN`, `TLE_MODERATOR` and `TLE_TRUSTED` as role IDs: a name
-matches a role of that name in every server the bot is in, whoever made it.
+Choose the staff roles in each server with `/access staff-role` (see §3):
+`TLE_ADMIN`, `TLE_MODERATOR` and `TLE_TRUSTED` apply only where none is
+chosen. Give them as role IDs: a name matches a role of that name in every
+server the bot is in, whoever made it, and counts only while exactly one role
+has it. The bot warns at startup of each one given by name, and of each
+server where several roles share the name. Once a server has chosen them,
+don't go back to a bot from before `/access staff-role`: it can't read that
+server's settings, and a reset there, by anyone it counts as an admin, loses
+the choice.
 To copy a role's ID, turn on Developer Mode in Discord (User Settings →
 Advanced), then right-click the role under Server Settings → Roles.
 `TLE_DEVELOPER` takes an ID only; a name is ignored, with a warning when the
