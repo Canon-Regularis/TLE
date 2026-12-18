@@ -31,6 +31,7 @@ from tle.kcpc.bot.admin import (
 )
 from tle.kcpc.bot.checks import NotKcpcAdmin, kcpc_admin_only
 from tle.kcpc.features.admin.cog import KcpcAdmin, setup as add_admin_cog
+from tle.util import discord_common
 
 ADMIN_LOGGER = 'tle.kcpc.bot.admin'
 # The admin cog's own subcommands of /kcpc. Slash commands also have `show`,
@@ -481,6 +482,16 @@ def test_tles_developer_role_is_not_just_for_pings(
     monkeypatch.setattr(constants, 'TLE_DEVELOPER', ROLE_ID)
 
     assert ping_role_problem(make_role()) == "it is TLE's developer role"
+
+
+@pytest.mark.usefixtures('tle_roles')
+def test_a_staff_role_chosen_in_the_server_is_not_just_for_pings() -> None:
+    discord_common.use_chosen_staff_roles(
+        lambda guild_id: {'moderator': ROLE_ID} if guild_id == GUILD_ID else {}
+    )
+
+    assert ping_role_problem(make_role()) == "it is TLE's moderator role"
+    assert ping_role_problem(make_role(OTHER_ROLE_ID)) is None
 
 
 @pytest.mark.usefixtures('tle_roles')

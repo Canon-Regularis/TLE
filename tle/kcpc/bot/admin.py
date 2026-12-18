@@ -108,15 +108,16 @@ def withhold_admin_group(
 def ping_role_problem(role: discord.Role, *, for_members: bool = False) -> str | None:
     """Why members must not give themselves ``role``, or None if it's just for pings.
 
-    A role just for pings is none of TLE's roles (``tle.constants``, read at
-    call time), grants no permission that @everyone lacks, and changes no
-    permissions in any channel. Having any other role changes what a member
-    can do, as a server's member or verified role does. The reason reads like
+    A role just for pings is none of TLE's roles (``tle.constants``, and the
+    staff roles the server chose, read at call time), grants no permission
+    that @everyone lacks, and changes no permissions in any channel. Having
+    any other role changes what a member can do, as a server's member or
+    verified role does. The reason reads like
     "it is TLE's admin role", for admins. With ``for_members``, for a reason
     that members see, it doesn't say which of TLE's roles the role is
     (``TLE_ROLE_FOR_MEMBERS``).
     """
-    for purpose, configured in _tle_roles():
+    for purpose, configured in _tle_roles(role.guild.id):
         if _is_role(role, configured):
             if for_members:
                 return TLE_ROLE_FOR_MEMBERS
@@ -136,8 +137,9 @@ def ping_role_problem(role: discord.Role, *, for_members: bool = False) -> str |
 permission_names = discord_common.permission_names
 
 
-def _tle_roles() -> tuple[tuple[str, str | int], ...]:
-    """What each of TLE's roles is for, and its name or id.
+def _tle_roles(guild_id: int) -> tuple[tuple[str, str | int], ...]:
+    """What each of TLE's roles in server ``guild_id`` is for, and its name or
+    id: those in .env, then the staff roles the server chose.
 
     The developer role, an id, is there only when the bot has one.
     """
@@ -150,6 +152,7 @@ def _tle_roles() -> tuple[tuple[str, str | int], ...]:
     developer = constants.TLE_DEVELOPER
     if developer is not None:
         roles.append(('developer', developer))
+    roles += discord_common.chosen_staff_roles(guild_id).items()
     return tuple(roles)
 
 

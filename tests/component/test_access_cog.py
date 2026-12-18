@@ -18,6 +18,7 @@ import itertools
 import logging
 import sqlite3
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -83,6 +84,10 @@ from tle.access.cog import (
     STAFF_COUNTS_TEXT,
     STAFF_ONLY_PLACE_WARNING,
     STAFF_PLACE_WARNING,
+    STAFF_ROLES_BY_NAME_NOTE,
+    STAFF_ROLE_GONE_WARNING,
+    STAFF_ROLE_MANAGE_SERVER_TEXT,
+    STAFF_ROLE_UNREADABLE_WARNING,
     STILL_LIMITED_TEXT,
     TIDIED_ONE_TEXT,
     TIDIED_TEXT,
@@ -146,11 +151,21 @@ ACCESS_COMMANDS = {name for name in REAL_RULES if name.split()[0] == 'access'}
 # /access show's field of the roles the bot gives, in a server that has made
 # none of them but the trusted role.
 ROLES_FIELD = (
-    f'**Trusted** (`TLE_TRUSTED`): <@&{TRUSTED_ROLE_ID}>\n'
+    f'**Trusted**: <@&{TRUSTED_ROLE_ID}>\n'
     '**None yet** for `Newbie`, `Pupil`, `Specialist`, `Expert`, `Candidate '
     'Master`, `Master`, `International Master`, `Grandmaster`, `International '
     'Grandmaster`, `Legendary Grandmaster`, `Duelist`, `Virtual Contestant`: '
     'create a role with the name, or choose one with `/access role`.'
+)
+# /access show's field of the staff roles, in a server that chose none of them,
+# so that .env gives them by name.
+STAFF_ROLES_FIELD = (
+    f'**Admin**: <@&{ADMIN_ROLE_ID}>, by its name, from `TLE_ADMIN` in `.env`\n'
+    f'**Moderator**: <@&{MODERATOR_ROLE_ID}>, by its name, from `TLE_MODERATOR` '
+    'in `.env`\n'
+    f'**Trusted**: <@&{TRUSTED_ROLE_ID}>, by its name, from `TLE_TRUSTED` in '
+    '`.env`\n'
+    f'{STAFF_ROLES_BY_NAME_NOTE}'
 )
 RULES = {
     'gitgud': Rule(Who.EVERYONE, Where.BOT),
@@ -689,7 +704,7 @@ async def test_the_cog_has_the_access_commands_of_the_rule_table(
     names = {command.qualified_name for command in access_cog(bot).walk_commands()}
 
     assert names == ACCESS_COMMANDS
-    assert len(names) == 8
+    assert len(names) == 9
     assert bot.access.report_unruled(access_cog(bot).walk_commands()) == []
 
 
@@ -704,6 +719,7 @@ async def test_access_needs_manage_server_to_be_seen(bot: AccessBot) -> None:
         'bot-channels',
         'role',
         'staff-channel',
+        'staff-role',
         'limit',
         'reset',
     ]
@@ -971,6 +987,7 @@ async def test_show_lists_the_channels_the_developer_role_and_the_limits(
     assert fields(embed) == {
         'Bot channels': f'<#{BOT_CHANNEL_ID}>, <#{SECOND_BOT_CHANNEL_ID}>',
         'Staff channel': f'<#{STAFF_CHANNEL_ID}>',
+        'Staff roles': STAFF_ROLES_FIELD,
         'Developer role': f'<@&{DEVELOPER_ROLE_ID}>, from `.env`',
         'Roles the bot gives': ROLES_FIELD,
         'Limits': (
@@ -1000,6 +1017,7 @@ async def test_show_of_a_server_with_nothing_set_up_warns_of_it(
     assert fields(embed) == {
         'Bot channels': 'none yet',
         'Staff channel': 'none yet',
+        'Staff roles': STAFF_ROLES_FIELD,
         'Developer role': f'<@&{DEVELOPER_ROLE_ID}>, from `.env`',
         'Roles the bot gives': ROLES_FIELD,
         'Limits': 'none',
@@ -1137,8 +1155,14 @@ async def test_show_warns_of_tles_roles_that_match_no_role_or_several(
         text = ROLE_ID_MISSING_WARNING.format(setting=setting, role=role)
     assert warnings_of(embed) == [text]
     assert str(value) not in text.replace(setting, '')
-    # Spelt as the README and .env.example spell it.
-    assert ' ID ' in text and ' id ' not in text
+    if kind == 'missing id':
+        # Spelt as the README and .env.example spell it.
+        assert ' ID ' in text and ' id ' not in text
+    else:
+        # A name in .env is fixed by choosing the role here.
+        assert '`/access staff-role`' in text
+    if kind == 'shared':
+        assert 'none of them counts' in text
 
 
 @pytest.mark.parametrize(
@@ -1329,6 +1353,20 @@ async def test_show_of_broken_settings_says_how_to_repair_them(
 
     assert warnings_of(embed) == [BROKEN_WARNING]
     assert fields(embed) == {}
+
+
+async def test_show_of_broken_settings_warns_of_no_role_in_env(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
+) -> None:
+    # While they are broken no role makes members staff, so a name in .env
+    # that several roles share changes nothing worth a warning.
+    add_role(guild, 'Admin')
+    await break_settings(bot, user_db)
+
+    embed = await show(bot, admin, slash=True)
+
+    assert warnings_of(embed) == [BROKEN_WARNING]
+    assert 'no role makes members staff' in BROKEN_WARNING
 
 
 async def test_show_marks_limits_of_commands_the_bot_no_longer_has(
@@ -2691,7 +2729,8 @@ async def test_show_says_when_no_settings_could_be_read(
     assert fields(embed) == {}
     assert UNREADABLE_WARNING == (
         "**Warning:** the bot couldn't read its access settings, so every command "
-        "but /access, /help and the bot owner's is refused, and these settings "
+        "but /access, /help and the bot owner's is refused, no role makes members "
+        'staff (only members with Manage Server are admins), and these settings '
         "can't be changed. Ask the bot owner to check the log."
     )
 
@@ -3143,3 +3182,269 @@ async def test_changing_a_role_says_members_keep_the_old_one(
         f'Members who have {named.mention} keep it: I no longer give it or take it '
         'away. Remove it from them, or delete it, if it is no longer wanted.'
     )
+
+
+# /access staff-role: the roles that make members admins, moderators or trusted
+
+
+async def test_access_staff_role_chooses_the_role_for_a_level(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
+) -> None:
+    await configure(bot)
+    committee = add_role(guild, 'Committee')
+
+    embed = await call(bot, admin, 'access staff-role', 'admin', committee)
+
+    assert bot.access.guild_access(GUILD_ID).staff_roles == {'admin': committee.id}
+    stored = dict(await user_db.get_all_access_settings())
+    assert decode(stored[GUILD_ID])[0].staff_roles == {'admin': committee.id}
+    assert embed.title == 'Staff role chosen'
+    assert lines(embed) == [
+        f'{committee.mention} now makes members admins here, in place of '
+        '`TLE_ADMIN` in `.env`.'
+    ]
+    again = await call(bot, admin, 'access staff-role', 'admin', committee)
+    assert again.title == 'Nothing changed'
+    assert lines(again) == [f'{committee.mention} makes members admins here already.']
+
+
+async def test_only_manage_server_chooses_staff_roles(
+    bot: AccessBot, guild: MagicMock, user_db: Any
+) -> None:
+    # An admin by role alone could otherwise make any role an admin role.
+    await configure(bot)
+    by_role = make_member(guild, 'Admin')
+    committee = add_role(guild, 'Committee')
+
+    for role in (committee, None):
+        with pytest.raises(AccessCogError) as refused:
+            await call(bot, by_role, 'access staff-role', 'admin', role)
+        assert str(refused.value) == STAFF_ROLE_MANAGE_SERVER_TEXT
+    assert bot.access.guild_access(GUILD_ID).staff_roles == {}
+
+
+async def test_access_staff_role_refuses_everyone_and_managed_roles(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    integration = add_role(guild, 'Some bot', managed=True)
+
+    with pytest.raises(AccessCogError) as everyone:
+        await call(bot, admin, 'access staff-role', 'moderator', guild.default_role)
+    with pytest.raises(AccessCogError) as managed:
+        await call(bot, admin, 'access staff-role', 'trusted', integration)
+
+    # CommandError breaks @everyone, so that showing the text pings nobody.
+    assert str(everyone.value) == (
+        'Every member has @\u200beveryone, so it would make everyone moderators. '
+        'Choose another role.'
+    )
+    assert str(managed.value) == (
+        f'{integration.mention} is managed by Discord or an integration, which '
+        'decides who has it. Choose another role.'
+    )
+    assert bot.access.guild_access(GUILD_ID).staff_roles == {}
+
+
+async def test_access_staff_role_refuses_one_role_for_two_levels(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    committee = add_role(guild, 'Committee')
+    await call(bot, admin, 'access staff-role', 'admin', committee)
+
+    with pytest.raises(AccessCogError) as refused:
+        await call(bot, admin, 'access staff-role', 'moderator', committee)
+
+    assert str(refused.value) == (
+        f'{committee.mention} makes members admins here already: choose another.'
+    )
+    assert bot.access.guild_access(GUILD_ID).staff_roles == {'admin': committee.id}
+
+
+async def test_access_staff_role_without_a_role_goes_back_to_env(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    mods = add_role(guild, 'Mods')
+    await call(bot, admin, 'access staff-role', 'moderator', mods)
+
+    embed = await call(bot, admin, 'access staff-role', 'moderator', None)
+
+    assert bot.access.guild_access(GUILD_ID).staff_roles == {}
+    assert embed.title == 'Staff role cleared'
+    assert lines(embed) == [
+        '`TLE_MODERATOR` in `.env` makes members moderators here again: '
+        f'<@&{MODERATOR_ROLE_ID}>, by its name.'
+    ]
+    again = await call(bot, admin, 'access staff-role', 'moderator', None)
+    assert again.title == 'Nothing changed'
+    assert lines(again) == [
+        'No role is chosen for moderators here: `TLE_MODERATOR` in `.env` gives '
+        'it already.'
+    ]
+
+
+async def test_clearing_a_staff_role_says_when_env_gives_it_to_nobody(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    add_role(guild, 'Admin')  # a second role named Admin
+    committee = add_role(guild, 'Committee')
+    await call(bot, admin, 'access staff-role', 'admin', committee)
+
+    embed = await call(bot, admin, 'access staff-role', 'admin', None)
+
+    assert lines(embed) == [
+        '`TLE_ADMIN` in `.env` makes members admins here again: none, as 2 roles '
+        'have its name.'
+    ]
+
+
+async def test_a_new_trusted_role_leaves_the_old_one_on_members(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    regulars = add_role(guild, 'Regulars')
+
+    embed = await call(bot, admin, 'access staff-role', 'trusted', regulars)
+
+    assert lines(embed) == [
+        f'{regulars.mention} now makes members trusted members here, in place of '
+        '`TLE_TRUSTED` in `.env`.',
+        f'Members who have <@&{TRUSTED_ROLE_ID}> keep it: I no longer give it or '
+        'take it away. Remove it from them, or delete it, if it is no longer '
+        'wanted.',
+    ]
+
+
+async def test_a_trusted_role_the_bot_cannot_give_is_chosen_with_a_warning(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    high = add_role(guild, 'Veterans', position=200)
+
+    embed = await call(bot, admin, 'access staff-role', 'trusted', high)
+
+    assert bot.access.guild_access(GUILD_ID).staff_roles == {'trusted': high.id}
+    assert lines(embed)[-1] == (
+        f"**Warning:** I can't give {high.mention}: it is not below my highest "
+        'role. Move my role above it in Server Settings → Roles.'
+    )
+
+
+async def test_a_staff_role_that_is_a_role_the_bot_gives_gets_a_warning(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    experts = add_role(guild, 'Experts')
+    await call(bot, admin, 'access role', 'expert', experts)
+
+    embed = await call(bot, admin, 'access staff-role', 'moderator', experts)
+
+    assert lines(embed)[-1] == (
+        f'**Warning:** {experts.mention} is also the role I give for rank Expert, '
+        'which I can no longer give. Choose another with `/access role expert`.'
+    )
+
+
+async def test_staff_role_changes_are_logged(
+    bot: AccessBot,
+    guild: MagicMock,
+    admin: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await configure(bot)
+    committee = add_role(guild, 'Committee')
+    caplog.set_level(logging.INFO, LOGGER)
+
+    await call(bot, admin, 'access staff-role', 'admin', committee)
+    await call(bot, admin, 'access staff-role', 'admin', None)
+
+    member = f'Member {MEMBER_ID} in guild {GUILD_ID}'
+    assert logged(caplog) == [
+        f'{member} set the role for the admin level to {committee.id}',
+        f'{member} cleared the role for the admin level',
+    ]
+
+
+async def test_show_lists_the_staff_roles_chosen_here(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    await configure(bot)
+    committee = add_role(guild, 'Committee')
+    await call(bot, admin, 'access staff-role', 'admin', committee)
+    await bot.access.change(
+        GUILD_ID,
+        lambda now: now.with_staff_role('moderator', MISSING_ROLE_ID).with_staff_role(
+            'trusted', TRUSTED_ROLE_ID
+        ),
+    )
+
+    embed = await show(bot, admin)
+
+    assert fields(embed)['Staff roles'] == (
+        f'**Admin**: {committee.mention}, chosen here\n'
+        '**Moderator**: none, as the role chosen here no longer exists\n'
+        f'**Trusted**: <@&{TRUSTED_ROLE_ID}>, chosen here'
+    )
+    assert warnings_of(embed) == [
+        STAFF_ROLE_GONE_WARNING.format(label='moderators'),
+    ]
+
+
+async def test_show_warns_of_a_staff_role_that_could_not_be_read(
+    bot: AccessBot, admin: MagicMock
+) -> None:
+    await configure(bot)
+    await bot.access.change(
+        GUILD_ID, lambda now: replace(now, staff_roles={'trusted': None})
+    )
+
+    embed = await show(bot, admin)
+
+    assert fields(embed)['Staff roles'].split('\n')[-2:] == [
+        '**Trusted**: none, as the role chosen here could not be read',
+        STAFF_ROLES_BY_NAME_NOTE,
+    ]
+    assert warnings_of(embed) == [
+        STAFF_ROLE_UNREADABLE_WARNING.format(label='trusted members'),
+    ]
+
+
+async def test_show_does_not_warn_of_names_in_env_once_roles_are_chosen(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(constants, 'TLE_ADMIN', 'Nobody has this name')
+    await configure(bot)
+    committee = add_role(guild, 'Committee')
+    await call(bot, admin, 'access staff-role', 'admin', committee)
+
+    embed = await show(bot, admin)
+
+    assert warnings_of(embed) == []
+
+
+async def test_a_role_chosen_meanwhile_for_another_level_is_refused(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock
+) -> None:
+    # Another admin chooses it for moderators between the check and the change.
+    await configure(bot)
+    committee = add_role(guild, 'Committee')
+    change = bot.access.change
+
+    async def after_another(guild_id: int, edit: Any) -> GuildAccess:
+        await change(
+            guild_id, lambda now: now.with_staff_role('moderator', committee.id)
+        )
+        return await change(guild_id, edit)
+
+    bot.access.change = after_another  # type: ignore[method-assign]
+
+    with pytest.raises(AccessCogError) as refused:
+        await call(bot, admin, 'access staff-role', 'admin', committee)
+
+    assert str(refused.value) == (
+        f'{committee.mention} makes members moderators here already: choose another.'
+    )
+    assert bot.access.guild_access(GUILD_ID).staff_roles == {'moderator': committee.id}

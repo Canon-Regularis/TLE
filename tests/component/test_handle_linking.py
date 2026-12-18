@@ -23,7 +23,7 @@ from aiohttp.test_utils import TestServer, make_mocked_request
 from discord.ext import commands
 
 from tle import constants
-from tle.util import codeforces_api as cf, handle_linking, oauth
+from tle.util import codeforces_api as cf, discord_common, handle_linking, oauth
 from tle.util.db.user_db_conn import UserDbConn
 from tle.util.handle_linking import HandleLinkError, HandleTakenError
 
@@ -513,6 +513,57 @@ class TestMaybeAddTrustedRole:
         linked_member.add_roles.assert_awaited_once_with(
             veterans, reason=TRUSTED_REASON
         )
+
+    async def test_the_trusted_role_chosen_in_the_server_is_given(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        linked_member: MagicMock,
+        rating_history: AsyncMock,
+    ) -> None:
+        # Chosen with /access staff-role: it, and not the role named Trusted.
+        veterans = make_role(guild, 'Veterans', role_id=TRUSTED_ROLE_ID)
+        guild.roles = [*guild.roles, veterans]
+        discord_common.use_chosen_staff_roles(
+            lambda guild_id: {'trusted': TRUSTED_ROLE_ID}
+            if guild_id == GUILD_ID
+            else {}
+        )
+        rating_history.return_value = [
+            rating_change(1900, TRUSTED_CUTOFF - dt.timedelta(days=1))
+        ]
+
+        await handle_linking.maybe_add_trusted_role(linked_member, user_db=user_db)
+
+        linked_member.add_roles.assert_awaited_once_with(
+            veterans, reason=TRUSTED_REASON
+        )
+
+    async def test_a_trusted_role_name_that_two_roles_share_gives_neither(
+        self,
+        user_db: UserDbConn,
+        guild: MagicMock,
+        linked_member: MagicMock,
+        rating_history: AsyncMock,
+        log: logging.Logger,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        guild.roles = [*guild.roles, make_role(guild, 'Trusted')]
+
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            await handle_linking.maybe_add_trusted_role(
+                linked_member, user_db=user_db, log=log
+            )
+
+        assert logged(caplog) == [
+            (
+                logging.WARNING,
+                f"WARN: 'Trusted' role not found in guild Test Server ({GUILD_ID})"
+                ': several roles share its name',
+            )
+        ]
+        linked_member.add_roles.assert_not_awaited()
+        rating_history.assert_not_awaited()
 
     async def test_a_trusted_member_is_not_checked_again(
         self,

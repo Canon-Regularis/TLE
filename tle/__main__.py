@@ -252,13 +252,14 @@ class TLEBot(commands.Bot):
 
     async def on_ready(self) -> None:
         """Once connected for the first time: name the servers that
-        ALLOWED_GUILD_IDS doesn't list, and start showing a status. Later
-        reconnects change nothing.
+        ALLOWED_GUILD_IDS doesn't list, warn about staff roles given by name,
+        and start showing a status. Later reconnects change nothing.
         """
         if self._started:
             return
         self._started = True
         self._report_unlisted_guilds()
+        self.access.report_staff_roles(self.guilds)
         self._presence_task = asyncio.create_task(discord_common.presence(self))
 
     def _report_unlisted_guilds(self) -> None:

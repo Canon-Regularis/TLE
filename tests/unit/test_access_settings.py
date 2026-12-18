@@ -59,7 +59,7 @@ def test_the_defaults() -> None:
     assert access.staff_channel is None
     assert access.limits == {}
     assert not access.broken
-    assert VERSION == 1
+    assert VERSION == 2
     assert MAX_BOT_CHANNELS == 25
 
 
@@ -176,12 +176,149 @@ def test_without_limits_keeps_the_channels() -> None:
     assert access.without_limits() == GuildAccess(frozenset({1, 2}), 3)
 
 
+def test_without_limits_keeps_the_staff_roles() -> None:
+    access = GuildAccess(
+        limits={'duel': Limit(off=True)}, staff_roles={'admin': 1, 'trusted': None}
+    )
+
+    assert access.without_limits() == GuildAccess(
+        staff_roles={'admin': 1, 'trusted': None}
+    )
+
+
 def test_without_limits_repairs_broken_settings() -> None:
     repaired = GuildAccess(broken=True).without_limits()
 
     assert repaired == GuildAccess()
     assert not repaired.broken
     assert decode(encode(repaired)) == (GuildAccess(), ())
+
+
+# --- staff roles ---
+
+
+def test_no_staff_role_is_chosen_at_first() -> None:
+    assert GuildAccess().staff_roles == {}
+
+
+def test_staff_roles_are_read_only_and_copied() -> None:
+    chosen = {'admin': 1}
+    access = GuildAccess(staff_roles=chosen)
+    chosen['moderator'] = 2
+
+    assert access.staff_roles == {'admin': 1}
+    with pytest.raises(TypeError):
+        access.staff_roles['trusted'] = 3  # type: ignore[index]
+
+
+def test_with_staff_role_chooses_replaces_and_clears() -> None:
+    access = GuildAccess(staff_channel=CHANNEL)
+
+    chosen = access.with_staff_role('admin', 1).with_staff_role('trusted', 3)
+    replaced = chosen.with_staff_role('admin', 2)
+    cleared = replaced.with_staff_role('admin', None)
+
+    assert chosen.staff_roles == {'admin': 1, 'trusted': 3}
+    assert replaced.staff_roles == {'admin': 2, 'trusted': 3}
+    assert cleared.staff_roles == {'trusted': 3}
+    assert cleared.staff_channel == CHANNEL
+    assert access.staff_roles == {}  # unchanged
+    # Clearing one that couldn't be read gives the level back to .env.
+    unreadable = GuildAccess(staff_roles={'moderator': None})
+    assert unreadable.with_staff_role('moderator', None).staff_roles == {}
+
+
+@pytest.mark.parametrize('level', ['developer', 'purgatory', 'Admin', ''])
+def test_only_the_staff_levels_take_a_role(level: str) -> None:
+    with pytest.raises(ValueError, match='staff level'):
+        GuildAccess(staff_roles={level: 1})
+    with pytest.raises(ValueError, match='staff level'):
+        GuildAccess().with_staff_role(level, 1)
+    with pytest.raises(ValueError, match='staff level'):
+        GuildAccess().with_staff_role(level, None)
+
+
+@pytest.mark.parametrize('role_id', [0, -1, 2**64, True])
+def test_a_staff_role_must_be_a_role_id(role_id: int) -> None:
+    with pytest.raises(ValueError, match='role ID'):
+        GuildAccess(staff_roles={'admin': role_id})
+
+
+def test_staff_roles_count_when_settings_compare() -> None:
+    assert GuildAccess(staff_roles={'admin': 1}) != GuildAccess()
+    assert GuildAccess(staff_roles={'admin': 1}) != GuildAccess(
+        staff_roles={'admin': None}
+    )
+
+
+def test_a_row_without_staff_roles_leaves_them_to_env() -> None:
+    # As every row stored before servers could choose them.
+    assert decode(row()) == (GuildAccess(), ())
+
+
+def test_staff_roles_are_read() -> None:
+    text = row(staff_roles={'admin': CHANNEL, 'trusted': BIGGEST_ID})
+
+    assert decode(text) == (
+        GuildAccess(staff_roles={'admin': CHANNEL, 'trusted': BIGGEST_ID}),
+        (),
+    )
+
+
+def test_a_staff_level_stored_as_no_role_stays_so() -> None:
+    assert decode(row(staff_roles={'moderator': None})) == (
+        GuildAccess(staff_roles={'moderator': None}),
+        (),
+    )
+
+
+@pytest.mark.parametrize('stored', ['1', 0, -5, 2**64, 1.5, True, [1], {}])
+def test_a_bad_staff_role_gives_its_level_to_no_role(stored: Any) -> None:
+    access, warnings = decode(row(staff_roles={'admin': stored, 'trusted': 7}))
+
+    assert access == GuildAccess(staff_roles={'admin': None, 'trusted': 7})
+    assert len(warnings) == 1
+    assert 'admin' in warnings[0] and 'no role gives the admin level' in warnings[0]
+
+
+@pytest.mark.parametrize('stored', [None, [], [1], 'admin', 3, True])
+def test_staff_roles_that_are_not_an_object_give_no_level_to_any_role(
+    stored: Any,
+) -> None:
+    access, warnings = decode(row(staff_roles=stored))
+
+    assert access == GuildAccess(
+        staff_roles={'admin': None, 'moderator': None, 'trusted': None}
+    )
+    assert len(warnings) == 1
+    assert 'no role gives any staff level' in warnings[0]
+
+
+def test_unknown_staff_levels_are_ignored_with_a_warning() -> None:
+    access, warnings = decode(row(staff_roles={'admin': 1, 'owner': 2, 'x': 3}))
+
+    assert access == GuildAccess(staff_roles={'admin': 1})
+    assert warnings == ("staff_roles: ignored the unknown levels ['owner', 'x']",)
+
+
+def test_a_row_with_staff_roles_is_of_version_2() -> None:
+    # A bot from before staff roles reads version 1 alone, so it finds such a
+    # row broken rather than ignoring the roles and trusting .env's names.
+    chosen = GuildAccess(staff_roles={'admin': 1})
+
+    assert json.loads(encode(chosen))['version'] == 2
+    assert json.loads(encode(chosen.with_staff_role('admin', None)))['version'] == 1
+    assert (
+        json.loads(encode(GuildAccess(staff_roles={'trusted': None})))['version'] == 2
+    )
+
+
+def test_rows_of_both_versions_are_read() -> None:
+    assert decode(row(version=2)) == (GuildAccess(), ())
+    assert decode(row(version=1, staff_roles={'admin': 1})) == (
+        GuildAccess(staff_roles={'admin': 1}),
+        (),
+    )
 
 
 # --- encode ---
@@ -195,14 +332,16 @@ def test_encode_writes_versioned_json() -> None:
             'gitgud': Limit(off=True),
             'duel *': Limit(who=Who.TRUSTED, where=Where.BOT_ONLY, private=True),
         },
+        staff_roles={'trusted': 50, 'admin': 60},
     )
 
     data = json.loads(encode(access))
 
     assert data == {
-        'version': 1,
+        'version': 2,
         'bot_channels': [10, 20, 30],
         'staff_channel': 40,
+        'staff_roles': {'admin': 60, 'trusted': 50},
         'limits': {
             'duel *': {
                 'who': 'trusted',
@@ -214,6 +353,7 @@ def test_encode_writes_versioned_json() -> None:
         },
     }
     assert list(data['limits']) == ['duel *', 'gitgud']
+    assert list(data['staff_roles']) == ['admin', 'trusted']
 
 
 def test_encode_writes_the_defaults() -> None:
@@ -269,6 +409,9 @@ EVERY_LIMIT = {
             },
         ),
         GuildAccess(limits=EVERY_LIMIT),
+        GuildAccess(staff_roles={'admin': CHANNEL, 'moderator': BIGGEST_ID}),
+        GuildAccess(staff_roles={'trusted': None}),
+        GuildAccess(staff_roles={'admin': 1, 'moderator': 2, 'trusted': 3}),
     ],
 )
 def test_round_trip(access: GuildAccess) -> None:
@@ -310,7 +453,7 @@ LIMIT_TEXT = '{"who": null, "where": null, "private": false, "off": true}'
         ('{}', 'no version'),
         (without('version'), 'no version'),
         (row(version=0), 'version 0,'),
-        (row(version=2), 'version 2,'),
+        (row(version=3), 'version 3, but this bot reads versions 1 to 2'),
         (row(version='1'), "version '1',"),
         (row(version=True), 'version True,'),
         (row(version=1.0), 'version 1.0,'),
@@ -581,7 +724,20 @@ ODD_VALUES: list[Any] = [
     [1, 2],
     {'who': 'admin'},
 ]
-ODD_KEYS = ['version', 'limits', 'who', 'where', 'private', 'off', 'x', '*', 'a  b']
+ODD_KEYS = [
+    'version',
+    'limits',
+    'staff_roles',
+    'admin',
+    'trusted',
+    'who',
+    'where',
+    'private',
+    'off',
+    'x',
+    '*',
+    'a  b',
+]
 
 
 def odd_value(rng: random.Random, depth: int = 0) -> Any:
@@ -605,14 +761,20 @@ def mangled_row(rng: random.Random) -> str:
         )
         for key in rng.sample(['duel', 'duel *', 'gitgud', 'kcpc weekly *'], 2)
     }
+    staff_roles = {
+        level: rng.choice([None, rng.randrange(1, 2**63)])
+        for level in rng.sample(['admin', 'moderator', 'trusted'], rng.randrange(4))
+    }
     data: dict[str, Any] = json.loads(
         row(
             bot_channels=[rng.randrange(1, 2**63) for _ in range(rng.randrange(4))],
             staff_channel=rng.choice([None, rng.randrange(1, 2**63)]),
+            staff_roles=staff_roles,
             limits=limits,
         )
     )
-    entries = list(data['limits'].values())  # each limit stored in the row
+    # Each limit stored in the row, and the staff roles.
+    entries = [*data['limits'].values(), data['staff_roles']]
     for _ in range(rng.randrange(4)):
         target = data if rng.random() < 0.5 else rng.choice(entries)
         key = rng.choice([*target, *ODD_KEYS])

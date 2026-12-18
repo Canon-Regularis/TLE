@@ -1219,3 +1219,169 @@ def test_the_bot_s_own_highest_role_is_not_given(guild: MagicMock) -> None:
     assert problem == discord_common.RoleProblem(
         'above', 'it is not below my highest role'
     )
+
+
+# The staff roles: chosen in a server, or else named in .env
+
+ADMIN_ROLE_ID = ROLE_ID + 10
+CHOSEN_ROLE_ID = ROLE_ID + 20
+
+
+def staff_server(guild: MagicMock, *roles: discord.Role) -> None:
+    """Gives ``guild`` ``roles`` besides @everyone, found by ID as Discord does."""
+    guild.roles = [guild.default_role, *roles]
+    guild.get_role.side_effect = lambda role_id: next(
+        (role for role in guild.roles if role.id == role_id), None
+    )
+
+
+def staff_member(guild: MagicMock, *roles: discord.Role) -> MagicMock:
+    member = MagicMock(spec=discord.Member, id=MEMBER_ID, guild=guild)
+    member.roles = [guild.default_role, *roles]
+    return member
+
+
+def choose(chosen: dict[int, dict[str, int | None]]) -> None:
+    """Has each server choose its staff roles as ``chosen`` says, by server ID."""
+    discord_common.use_chosen_staff_roles(lambda guild_id: chosen.get(guild_id, {}))
+
+
+def test_the_staff_levels_are_those_a_server_can_store() -> None:
+    from tle.access.settings import STAFF_ROLE_LEVELS
+
+    assert discord_common.STAFF_LEVELS == STAFF_ROLE_LEVELS
+    assert set(discord_common.STAFF_SETTINGS) == set(STAFF_ROLE_LEVELS)
+
+
+def test_without_a_choice_the_setting_in_env_gives_the_level(guild: MagicMock) -> None:
+    admin = make_role(guild, ADMIN_ROLE_ID, 'Admin')
+    staff_server(guild, admin)
+
+    assert discord_common.staff_role_setting(GUILD_ID, 'admin') == 'Admin'
+    assert discord_common.staff_role(guild, 'admin') is admin
+    assert discord_common.has_staff_role(staff_member(guild, admin), 'admin')
+    assert not discord_common.has_staff_role(staff_member(guild), 'admin')
+
+
+def test_a_chosen_role_gives_the_level_in_place_of_env(guild: MagicMock) -> None:
+    admin = make_role(guild, ADMIN_ROLE_ID, 'Admin')
+    chosen = make_role(guild, CHOSEN_ROLE_ID, 'Committee')
+    staff_server(guild, admin, chosen)
+    choose({GUILD_ID: {'admin': CHOSEN_ROLE_ID}})
+
+    assert discord_common.staff_role_setting(GUILD_ID, 'admin') == CHOSEN_ROLE_ID
+    assert discord_common.staff_role(guild, 'admin') is chosen
+    assert discord_common.has_staff_role(staff_member(guild, chosen), 'admin')
+    # The role .env names no longer counts here,
+    assert not discord_common.has_staff_role(staff_member(guild, admin), 'admin')
+    # nor does a role chosen for another level, or another server's choice.
+    assert not discord_common.has_staff_role(staff_member(guild, chosen), 'moderator')
+    assert discord_common.staff_role_setting(OTHER_GUILD_ID, 'admin') == 'Admin'
+
+
+def test_a_chosen_role_counts_however_it_is_renamed(guild: MagicMock) -> None:
+    renamed = make_role(guild, CHOSEN_ROLE_ID, 'Admin')
+    copy = make_role(guild, CHOSEN_ROLE_ID + 1, 'Admin')
+    staff_server(guild, renamed, copy)
+    choose({GUILD_ID: {'admin': CHOSEN_ROLE_ID}})
+
+    # A role chosen by ID still counts when another has its name; the other
+    # never does.
+    assert discord_common.has_staff_role(staff_member(guild, renamed), 'admin')
+    assert not discord_common.has_staff_role(staff_member(guild, copy), 'admin')
+
+
+def test_a_choice_that_could_not_be_read_gives_the_level_to_no_role(
+    guild: MagicMock,
+) -> None:
+    admin = make_role(guild, ADMIN_ROLE_ID, 'Admin')
+    staff_server(guild, admin)
+    choose({GUILD_ID: {'admin': None}})
+
+    assert discord_common.staff_role_setting(GUILD_ID, 'admin') is None
+    assert discord_common.staff_role(guild, 'admin') is None
+    assert not discord_common.staff_role_shared(guild, 'admin')
+    assert not discord_common.has_staff_role(staff_member(guild, admin), 'admin')
+    assert discord_common.chosen_staff_roles(GUILD_ID) == {}
+
+
+def test_a_name_that_several_roles_share_gives_the_level_to_none_of_them(
+    guild: MagicMock,
+) -> None:
+    first = make_role(guild, ADMIN_ROLE_ID, 'Admin')
+    second = make_role(guild, ADMIN_ROLE_ID + 1, 'Admin')
+    staff_server(guild, first, second)
+
+    assert discord_common.staff_role(guild, 'admin') is None
+    assert discord_common.staff_role_shared(guild, 'admin')
+    assert not discord_common.has_staff_role(staff_member(guild, first), 'admin')
+    assert not discord_common.has_staff_role(staff_member(guild, second), 'admin')
+    assert not discord_common.has_staff_role(
+        staff_member(guild, first, second), 'admin'
+    )
+
+
+def test_a_member_with_two_roles_of_the_name_gets_nothing_by_it(
+    guild: MagicMock,
+) -> None:
+    # However the server lists its roles, the member's own are among them.
+    first = make_role(guild, ADMIN_ROLE_ID, 'Admin')
+    second = make_role(guild, ADMIN_ROLE_ID + 1, 'Admin')
+    staff_server(guild)
+
+    assert not discord_common.has_staff_role(
+        staff_member(guild, first, second), 'admin'
+    )
+    assert discord_common.has_staff_role(staff_member(guild, first), 'admin')
+
+
+@pytest.mark.parametrize('setting', [GUILD_ID, '@everyone'], ids=['id', 'name'])
+def test_everyone_never_gives_a_staff_level(
+    guild: MagicMock, monkeypatch: pytest.MonkeyPatch, setting: str | int
+) -> None:
+    staff_server(guild)
+    monkeypatch.setattr(constants, 'TLE_MODERATOR', setting)
+
+    assert not discord_common.has_staff_role(staff_member(guild), 'moderator')
+
+
+def test_a_role_id_in_env_gives_the_level(
+    guild: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = make_role(guild, ADMIN_ROLE_ID, 'Committee')
+    staff_server(guild, admin, make_role(guild, ADMIN_ROLE_ID + 1, 'Committee'))
+    monkeypatch.setattr(constants, 'TLE_ADMIN', ADMIN_ROLE_ID)
+
+    assert discord_common.has_staff_role(staff_member(guild, admin), 'admin')
+    assert discord_common.staff_role(guild, 'admin') is admin
+
+
+def test_chosen_staff_roles_are_tles_roles(guild: MagicMock) -> None:
+    me = bot_member(guild)
+    chosen = {
+        level: make_role(guild, CHOSEN_ROLE_ID + index, f'Chosen {level}', position=3)
+        for index, level in enumerate(discord_common.STAFF_LEVELS)
+    }
+    choose({GUILD_ID: {level: role.id for level, role in chosen.items()}})
+
+    # The admin and moderator roles decide what members may do, so the bot
+    # gives neither; the trusted role it gives through its own commands alone.
+    for level in ('admin', 'moderator'):
+        problem = discord_common.grantable_problem(chosen[level], me)
+        assert problem is not None and problem.kind == 'staff'
+    assert discord_common.grantable_problem(chosen['trusted'], me) is None
+    for role in chosen.values():
+        assert discord_common.manageable_problem(role, me) == TLE_ROLE
+        assert discord_common.chosen_role_problem(role, me) is not None
+    assert discord_common.chosen_staff_roles(GUILD_ID) == {
+        level: role.id for level, role in chosen.items()
+    }
+
+
+def test_a_server_forgets_no_choice_until_the_lookup_is_replaced() -> None:
+    choose({GUILD_ID: {'trusted': CHOSEN_ROLE_ID}})
+    assert discord_common.staff_role_setting(GUILD_ID, 'trusted') == CHOSEN_ROLE_ID
+
+    discord_common.use_chosen_staff_roles(None)
+
+    assert discord_common.staff_role_setting(GUILD_ID, 'trusted') == 'Trusted'

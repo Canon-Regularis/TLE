@@ -75,8 +75,8 @@ _PING_ROLES = {'duel': bot_roles.DUEL, 'vc': bot_roles.VC}
 # The trusted role, as replies name it: by what it is, never by its name or id.
 _NO_TRUSTED_ROLE = 'This server has no trusted role, so nobody can be made trusted.'
 _SHARED_TRUSTED_ROLE = (
-    "Several roles here have the trusted role's name, so I give none. Ask the "
-    "bot's owner to set TLE_TRUSTED to the role's ID."
+    "Several roles here have the trusted role's name, so I give none. Ask a "
+    'member with Manage Server to choose it with `/access staff-role`.'
 )
 # Why the trusted role can't be given, when Discord refuses it.
 _TRUSTED_ROLE_REFUSED = (
@@ -1984,7 +1984,6 @@ class Handles(commands.Cog):
             ;handle grandfather
         """
         guild = ctx.guild
-        trusted_role_name = constants.TLE_TRUSTED
         purgatory_role_name = constants.TLE_PURGATORY
 
         trusted_role = self._trusted_role(guild)
@@ -2070,7 +2069,7 @@ class Handles(commands.Cog):
                 return  # Stop processing if the role can't be given
             except discord.HTTPException as e:
                 self.logger.warning(
-                    f'Failed to assign {trusted_role_name} role to'
+                    f'Failed to assign the trusted role {trusted_role.id} to'
                     f' {member.display_name} ({member.id}): {e}'
                 )
                 http_failure_count += 1
@@ -2089,13 +2088,14 @@ class Handles(commands.Cog):
 
     @staticmethod
     def _trusted_role(guild: discord.Guild) -> discord.Role:
-        """The trusted role, which TLE_TRUSTED names; if there is none, or
-        several share its name, HandleCogError says so.
+        """The trusted role: the one the server chose, or else the one
+        TLE_TRUSTED names (``discord_common.staff_role``). If there is none,
+        or several share its name, HandleCogError says so.
         """
-        role = discord_common.only_role(guild, constants.TLE_TRUSTED)
+        role = discord_common.staff_role(guild, 'trusted')
         if role is not None:
             return role
-        if discord_common.shares_its_name(guild, constants.TLE_TRUSTED):
+        if discord_common.staff_role_shared(guild, 'trusted'):
             raise HandleCogError(_SHARED_TRUSTED_ROLE)
         raise HandleCogError(_NO_TRUSTED_ROLE)
 

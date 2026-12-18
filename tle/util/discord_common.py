@@ -5,7 +5,7 @@ import logging
 import math
 import random
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 import discord
@@ -264,8 +264,10 @@ def _is_role(role: discord.Role, role_identifier: str | int) -> bool:
     return role.name == role_identifier
 
 
-def _tle_roles() -> list[str | int]:
-    """TLE's own roles, by name or id, as configured right now."""
+def _tle_roles(guild_id: int) -> list[str | int]:
+    """TLE's own roles in server ``guild_id``, by name or id, as configured
+    right now: in .env, and those the server chose (``staff_role_setting``).
+    """
     roles: list[str | int | None] = [
         constants.TLE_ADMIN,
         constants.TLE_MODERATOR,
@@ -273,6 +275,7 @@ def _tle_roles() -> list[str | int]:
         constants.TLE_PURGATORY,
         # An id, or None when no developer role is configured.
         constants.TLE_DEVELOPER,
+        *_chosen_staff_role_ids(guild_id),
     ]
     return [role for role in roles if role is not None]
 
@@ -298,6 +301,111 @@ def shares_its_name(guild: discord.Guild, role_identifier: str | int) -> bool:
         isinstance(role_identifier, str)
         and sum(role.name == role_identifier for role in guild.roles) > 1
     )
+
+
+# The levels of TLE's staff roles that a server can choose a role for, and the
+# setting in .env that gives each one until it does.
+StaffLevel = Literal['admin', 'moderator', 'trusted']
+STAFF_LEVELS: tuple[StaffLevel, ...] = ('admin', 'moderator', 'trusted')
+STAFF_SETTINGS: dict[StaffLevel, str] = {
+    'admin': 'TLE_ADMIN',
+    'moderator': 'TLE_MODERATOR',
+    'trusted': 'TLE_TRUSTED',
+}
+
+
+def _none_chosen(guild_id: int) -> Mapping[str, int | None]:
+    return {}
+
+
+# Each server's chosen staff roles by level, as ``GuildAccess.staff_roles``
+# holds them. The access service, which stores them, puts its own lookup here.
+_chosen_staff_roles: Callable[[int], Mapping[str, int | None]] = _none_chosen
+
+
+def use_chosen_staff_roles(
+    lookup: Callable[[int], Mapping[str, int | None]] | None,
+) -> None:
+    """Read each server's chosen staff roles with ``lookup``, which takes a
+    server's ID; None, as at first, means no server chose any.
+    """
+    global _chosen_staff_roles
+    _chosen_staff_roles = _none_chosen if lookup is None else lookup
+
+
+def chosen_staff_roles(guild_id: int) -> dict[StaffLevel, int]:
+    """The ID of the role server ``guild_id`` chose for each level it chose
+    one for, and could read.
+    """
+    chosen = _chosen_staff_roles(guild_id)
+    return {
+        level: role_id
+        for level in STAFF_LEVELS
+        if (role_id := chosen.get(level)) is not None
+    }
+
+
+def _chosen_staff_role_ids(guild_id: int) -> list[int]:
+    return list(chosen_staff_roles(guild_id).values())
+
+
+def staff_role_setting(guild_id: int, level: StaffLevel) -> str | int | None:
+    """What gives ``level`` in server ``guild_id``: the ID of the role the
+    server chose, or else the setting in .env (``constants``, read now), a
+    role's ID or name. None if the server's choice couldn't be read, so that
+    no role gives the level.
+    """
+    chosen = _chosen_staff_roles(guild_id)
+    if level in chosen:
+        return chosen[level]
+    value: str | int = getattr(constants, STAFF_SETTINGS[level])
+    return value
+
+
+def staff_role(guild: discord.Guild, level: StaffLevel) -> discord.Role | None:
+    """The role that gives ``level`` in ``guild``: the one it chose, or else
+    the one that the setting in .env names (``only_role``). None if there is
+    none, if several roles share the name, or if the choice couldn't be read.
+    """
+    setting = staff_role_setting(guild.id, level)
+    if setting is None:
+        return None
+    return only_role(guild, setting)
+
+
+def staff_role_shared(guild: discord.Guild, level: StaffLevel) -> bool:
+    """Whether ``level`` in ``guild`` is left to a name in .env that several
+    roles have, so that none of them gives it.
+    """
+    setting = staff_role_setting(guild.id, level)
+    return setting is not None and shares_its_name(guild, setting)
+
+
+def has_staff_role(member: discord.Member, level: StaffLevel) -> bool:
+    """Whether ``member`` has the role that gives ``level`` in their server
+    (``staff_role``).
+
+    By name, it fails closed: if several roles have the name, none of them
+    counts, as anyone who can create a role could add one. @everyone never
+    counts.
+    """
+    setting = staff_role_setting(member.guild.id, level)
+    if setting is None:
+        return False
+    if isinstance(setting, int):
+        return has_role(member, setting)
+    everyone = member.guild.id
+    mine = {
+        role.id for role in member.roles if role.name == setting and role.id != everyone
+    }
+    # A member's roles are among the server's; both count, so that a role
+    # shared with another, wherever it is listed, gives nothing.
+    named = mine | {
+        role.id
+        for role in member.guild.roles
+        if role.name == setting and role.id != everyone
+    }
+    return len(mine) == 1 and len(named) == 1
 
 
 # The permissions that moderate the server or act for it: a role the bot gives
@@ -356,15 +464,18 @@ class RoleRefused(Exception):
         self.problem = problem
 
 
-def _staff_roles() -> list[str | int]:
-    """TLE's roles that decide what members may do, but the trusted role,
-    which the bot gives.
+def _staff_roles(guild_id: int) -> list[str | int]:
+    """TLE's roles in server ``guild_id`` that decide what members may do, but
+    the trusted role, which the bot gives: in .env, and those the server chose.
     """
+    chosen = chosen_staff_roles(guild_id)
     roles: list[str | int | None] = [
         constants.TLE_ADMIN,
         constants.TLE_MODERATOR,
         constants.TLE_PURGATORY,
         constants.TLE_DEVELOPER,
+        chosen.get('admin'),
+        chosen.get('moderator'),
     ]
     return [role for role in roles if role is not None]
 
@@ -383,7 +494,7 @@ def grantable_problem(role: discord.Role, me: discord.Member) -> RoleProblem | N
         return RoleProblem('managed', 'it is managed by Discord or an integration')
     if role >= me.top_role:
         return RoleProblem('above', 'it is not below my highest role')
-    if any(_is_role(role, staff) for staff in _staff_roles()):
+    if any(_is_role(role, staff) for staff in _staff_roles(role.guild.id)):
         return RoleProblem('staff', 'the bot uses it to decide what members may do')
     granted = [
         name for name, value in role.permissions if value and getattr(MODERATION, name)
@@ -488,7 +599,7 @@ def manageable_problem(role: discord.Role, me: discord.Member) -> str | None:
         return 'it is managed by Discord or an integration'
     if role >= me.top_role:
         return 'it is not below my highest role'
-    if any(_is_role(role, tle_role) for tle_role in _tle_roles()):
+    if any(_is_role(role, tle_role) for tle_role in _tle_roles(role.guild.id)):
         return 'the bot uses it to decide what members may do'
     return None
 

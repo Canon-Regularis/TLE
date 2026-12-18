@@ -14,6 +14,7 @@ import discord
 from discord.ext import commands
 
 from tle import constants
+from tle.util import discord_common
 
 T = TypeVar('T')
 
@@ -43,12 +44,17 @@ class NotKcpcDeveloper(commands.CheckFailure):
 def is_kcpc_admin(user: discord.abc.User) -> bool:
     """Whether ``user`` is a server member with Manage Server or TLE's admin role.
 
-    The admin role (``constants.TLE_ADMIN``, a name or an id) is read at call
-    time. Users outside a server, e.g. in DMs, are never admins.
+    The admin role is the one TLE's access rules count, read at call time: the
+    role the server chose with /access staff-role, or else
+    ``constants.TLE_ADMIN``, an id, or a name that only one role there has
+    (``discord_common.has_staff_role``). Users outside a server, e.g. in DMs,
+    are never admins.
     """
     if not isinstance(user, discord.Member):
         return False
-    return user.guild_permissions.manage_guild or _has_role(user, constants.TLE_ADMIN)
+    return user.guild_permissions.manage_guild or discord_common.has_staff_role(
+        user, 'admin'
+    )
 
 
 def is_kcpc_developer(user: discord.abc.User) -> bool:
@@ -63,26 +69,7 @@ def is_kcpc_developer(user: discord.abc.User) -> bool:
     return (
         developer is not None
         and isinstance(user, discord.Member)
-        and _has_role(user, developer)
-    )
-
-
-def _has_role(member: discord.Member, role: str | int) -> bool:
-    """Whether ``member`` has a role, given by id or by name.
-
-    The same rule as TLE's ``discord_common.has_role``, copied for the reason
-    given in ``tle.kcpc.bot.embeds``: the server's default role, whose id is
-    the server's, never counts, as every member has it.
-    """
-    everyone = member.guild.id
-    if isinstance(role, int):
-        return any(
-            member_role.id != everyone and member_role.id == role
-            for member_role in member.roles
-        )
-    return any(
-        member_role.id != everyone and member_role.name == role
-        for member_role in member.roles
+        and discord_common.has_role(user, developer)
     )
 
 

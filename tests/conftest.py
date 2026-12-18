@@ -19,6 +19,19 @@ def fresh_refusal_throttle():
     discord_common.refusal_throttle.clear()
 
 
+@pytest.fixture(autouse=True)
+def no_chosen_staff_roles():
+    """Forgets, after each test, the staff roles that an access service chose.
+
+    Each ``AccessService`` puts its own lookup in ``discord_common``, so one
+    made in a test would otherwise give its servers' roles in the next.
+    """
+    from tle.util import discord_common
+
+    yield
+    discord_common.use_chosen_staff_roles(None)
+
+
 @pytest.fixture
 async def user_db():
     from tle.util.db.user_db_conn import UserDbConn

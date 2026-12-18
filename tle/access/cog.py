@@ -1,9 +1,12 @@
-"""/access: a server's bot channels, staff channel and command limits.
+"""/access: a server's bot channels, staff channel, staff roles and command
+limits.
 
 Member commands answer publicly in a server's bot channels, and staff
 commands work in its staff channel (``tle.access.rules`` has the details).
 The server's admins choose both here, and can tighten any command's rule in
-the server with a limit, which never loosens it. Discord shows /access only to
+the server with a limit, which never loosens it. Members with Manage Server
+choose the roles that make members admins, moderators or trusted; until they
+do, the roles in .env do. Discord shows /access only to
 members with Manage Server, the access rules let in the server's admins alone,
 and every slash answer is private. Until the server has a staff channel, or
 once it is gone, /access works in any channel, so that an admin can set one.
@@ -65,6 +68,14 @@ _OPTIONAL_CHANNEL = commands.parameter(converter=CommandChannel, default=None)
 # A role left out clears the choice; one that can't be found is an error, not
 # no role.
 _OPTIONAL_ROLE = commands.parameter(converter=discord.Role, default=None)
+# What /access staff-role chooses a role for.
+StaffLevelChoice = Literal['admin', 'moderator', 'trusted']
+# What each staff level makes members, as replies say it.
+_STAFF_LABELS: dict[str, str] = {
+    'admin': 'admins',
+    'moderator': 'moderators',
+    'trusted': 'trusted members',
+}
 # What /access role chooses a role for: each rank, and the ping roles.
 RoleChoice = Literal[
     'newbie',
@@ -114,7 +125,8 @@ _ROLE_SETTINGS = (
 _EVERYONE_NAME = '@everyone'
 
 # The replies. They never name a role or an id: only the settings in .env,
-# and the roles the bot gives, which an admin chooses and /access show lists.
+# and the roles the bot gives and the staff roles, which an admin chooses and
+# /access show lists.
 NO_BOT_CHANNEL_WARNING = (
     '**Warning:** there is no bot channel yet, so {where}member commands '
     "don't work with `;`, and slash commands answer only the person who uses "
@@ -143,12 +155,26 @@ BOT_CHANNELS_GONE_WARNING = (
 )
 ROLE_NAME_MISSING_WARNING = (
     '**Warning:** no role here has the name that `{setting}` gives, so nobody '
-    'here has the {role} role. In `.env`, set it to the ID of the role you want.'
+    'here has the {role} role. Choose the role with `/access staff-role`.'
 )
 ROLE_NAME_SHARED_WARNING = (
-    '**Warning:** {count} roles here have the name that `{setting}` gives, and '
-    'each of them counts as the {role} role. In `.env`, set it to the ID of the '
-    'one you want.'
+    '**Warning:** {count} roles here have the name that `{setting}` gives, so '
+    'none of them counts as the {role} role. Choose the role with '
+    '`/access staff-role`.'
+)
+# Under /access show's staff roles, when .env gives any of them by name: a
+# name is weaker than a role chosen here.
+STAFF_ROLES_BY_NAME_NOTE = (
+    'A role counts by its name only while no other role has it, and anyone who '
+    'can create roles could add one. Choose them with `/access staff-role`.'
+)
+STAFF_ROLE_GONE_WARNING = (
+    '**Warning:** the role chosen for {label} no longer exists, so no role makes '
+    'members {label}. Choose another with `/access staff-role`.'
+)
+STAFF_ROLE_UNREADABLE_WARNING = (
+    '**Warning:** the role chosen for {label} could not be read, so no role '
+    'makes members {label}. Choose it again with `/access staff-role`.'
 )
 ROLE_ID_MISSING_WARNING = (
     '**Warning:** no role here has the ID that `{setting}` gives, so nobody '
@@ -196,6 +222,34 @@ ROLE_NAME_UNCHANGED_TEXT = 'The role for {label} is the one named {name} already
 ROLE_CLEARED_TEXT = 'The role for {label} is the one named {name} again: {found}.'
 ROLE_TAKEN_TEXT = '{role} is the role for {other} already: choose another.'
 ROLE_REFUSED_TEXT = "I can't give {role}: {problem}. {fix}"
+# /access staff-role.
+STAFF_ROLE_MANAGE_SERVER_TEXT = (
+    'Only members with the Manage Server permission can choose staff roles.'
+)
+STAFF_ROLE_SET_TEXT = (
+    '{role} now makes members {label} here, in place of `{setting}` in `.env`.'
+)
+STAFF_ROLE_UNCHANGED_TEXT = '{role} makes members {label} here already.'
+STAFF_ROLE_ENV_UNCHANGED_TEXT = (
+    'No role is chosen for {label} here: `{setting}` in `.env` gives it already.'
+)
+STAFF_ROLE_CLEARED_TEXT = (
+    '`{setting}` in `.env` makes members {label} here again: {found}.'
+)
+STAFF_ROLE_EVERYONE_TEXT = (
+    'Every member has @everyone, so it would make everyone {label}. Choose '
+    'another role.'
+)
+STAFF_ROLE_MANAGED_TEXT = (
+    '{role} is managed by Discord or an integration, which decides who has it. '
+    'Choose another role.'
+)
+STAFF_ROLE_TAKEN_TEXT = '{role} makes members {other} here already: choose another.'
+STAFF_ROLE_NOT_GIVEN_WARNING = "**Warning:** I can't give {role}: {problem}. {fix}"
+STAFF_ROLE_ALSO_GIVEN_WARNING = (
+    '**Warning:** {role} is also the role I give for {label}, which I can no '
+    'longer give. Choose another with `/access role {which}`.'
+)
 NOT_STORED_WARNING = (
     '**Warning:** the bot is running without its database, so changes to these '
     'settings are lost when it stops.'
@@ -206,15 +260,17 @@ NOT_STORED_NOTE = (
 )
 BROKEN_WARNING = (
     "**Warning:** this server's access settings could not be read, so every "
-    "command but /access, /help and the bot owner's is refused. Repair them "
-    'with `/access reset all`, then set the bot channels and the staff channel '
-    'again.'
+    "command but /access, /help and the bot owner's is refused, and no role "
+    'makes members staff: only members with Manage Server are admins. Repair '
+    'them with `/access reset all`, then set the bot channels, the staff '
+    'channel and the staff roles again.'
 )
 # When the bot couldn't read any server's settings: a reset would replace
 # stored settings that were never read, so the bot owner must fix the database.
 UNREADABLE_WARNING = (
     "**Warning:** the bot couldn't read its access settings, so every command "
-    "but /access, /help and the bot owner's is refused, and these settings "
+    "but /access, /help and the bot owner's is refused, no role makes members "
+    'staff (only members with Manage Server are admins), and these settings '
     "can't be changed. Ask the bot owner to check the log."
 )
 ANY_SERVER_NOTE = (
@@ -320,9 +376,10 @@ NO_LIMITS_TEXT = 'This server has no limits.'
 CLEARED_ONE_TEXT = 'Cleared the only limit.'
 CLEARED_ALL_TEXT = 'Cleared all {count} limits.'
 REPAIRED_TEXT = (
-    "This server's access settings are repaired. Its bot channels and staff "
-    'channel could not be read: set them again with `/access bot-channels add` '
-    'and `/access staff-channel`.'
+    "This server's access settings are repaired. Its bot channels, staff "
+    'channel and staff roles could not be read: set them again with '
+    '`/access bot-channels add`, `/access staff-channel` and '
+    '`/access staff-role`. Until then, the staff roles are those in `.env`.'
 )
 
 
@@ -756,6 +813,130 @@ class Access(commands.Cog):
         await _send(ctx, self._changed('Staff channel set', lines))
 
     @access.command(  # type: ignore[arg-type]
+        name='staff-role',
+        brief='Choose the role that makes members admins, moderators or trusted',
+    )
+    @app_commands.describe(
+        level='admin, moderator or trusted',
+        role='The role that gives it; the one .env names again if left out',
+    )
+    async def staff_role(
+        self,
+        ctx: commands.Context[Any],
+        level: StaffLevelChoice,
+        role: discord.Role | None = _OPTIONAL_ROLE,
+    ) -> None:
+        """Choose the role that makes members admins, moderators or trusted
+        here, or leave the role out to go back to the one .env names.
+
+        Only members with Manage Server can choose: an admin by role alone
+        can't. A role chosen here counts by its ID, so a role given the same
+        name doesn't count, and it stays chosen if renamed. The bot gives the
+        trusted role, so it must be one the bot can give.
+
+        Examples:
+            /access staff-role level:admin role:@Committee
+            ;access staff-role moderator @Mods
+            /access staff-role level:trusted
+        """
+        guild = _guild(ctx)
+        author = ctx.author
+        if not (
+            isinstance(author, discord.Member) and author.guild_permissions.manage_guild
+        ):
+            raise AccessCogError(STAFF_ROLE_MANAGE_SERVER_TEXT)
+        service = self._service()
+        before = await _changeable(service, guild)
+        label = _STAFF_LABELS[level]
+        setting = discord_common.STAFF_SETTINGS[level]
+        if role is None:
+            if level not in before.staff_roles:
+                text = STAFF_ROLE_ENV_UNCHANGED_TEXT.format(
+                    label=label, setting=setting
+                )
+                await _send(ctx, _unchanged([text]))
+                return
+            old = discord_common.staff_role(guild, level)
+            await service.change(
+                guild.id, lambda current: current.with_staff_role(level, None)
+            )
+            _log_change(ctx, guild, f'cleared the role for the {level} level')
+            found = _env_role_found(guild, level)
+            lines = [
+                STAFF_ROLE_CLEARED_TEXT.format(
+                    setting=setting, label=label, found=found
+                )
+            ]
+            if level == 'trusted' and old is not None:
+                lines += _left_on_members(
+                    guild, old.id, discord_common.staff_role(guild, level)
+                )
+            await _send(ctx, self._changed('Staff role cleared', lines))
+            return
+        if before.staff_roles.get(level) == role.id:
+            text = STAFF_ROLE_UNCHANGED_TEXT.format(role=role.mention, label=label)
+            await _send(ctx, _unchanged([text]))
+            return
+        if role.id == guild.id:
+            raise AccessCogError(STAFF_ROLE_EVERYONE_TEXT.format(label=label))
+        if role.managed:
+            raise AccessCogError(STAFF_ROLE_MANAGED_TEXT.format(role=role.mention))
+        _refuse_if_taken(before, level, role)
+        old = discord_common.staff_role(guild, level)
+
+        def choose(current: GuildAccess) -> GuildAccess:
+            # Again, as another admin may have chosen it meanwhile.
+            _refuse_if_taken(current, level, role)
+            return current.with_staff_role(level, role.id)
+
+        await service.change(guild.id, choose)
+        _log_change(ctx, guild, f'set the role for the {level} level to {role.id}')
+        lines = [
+            STAFF_ROLE_SET_TEXT.format(role=role.mention, label=label, setting=setting)
+        ]
+        if level == 'trusted':
+            if old is not None:
+                lines += _left_on_members(guild, old.id, role)
+            problem = discord_common.grantable_problem(role, guild.me)
+            if problem is not None:
+                fix = (
+                    'Move my role above it in Server Settings → Roles.'
+                    if problem.kind == 'above'
+                    else 'Fix it, or choose another role.'
+                )
+                lines.append(
+                    STAFF_ROLE_NOT_GIVEN_WARNING.format(
+                        role=role.mention, problem=problem.text, fix=fix
+                    )
+                )
+        lines += await self._also_given(guild, role)
+        await _send(ctx, self._changed('Staff role chosen', lines))
+
+    async def _also_given(self, guild: discord.Guild, role: discord.Role) -> list[str]:
+        """A warning for each purpose that ``role`` is the role the bot gives
+        for, chosen with /access role, which it can't give as a staff role.
+        """
+        user_db: Any = getattr(self.bot, 'user_db', None)
+        if user_db is None:
+            return []
+        try:
+            stored = await bot_roles.stored_roles(guild, user_db)
+        except Exception as error:
+            logger.warning(
+                'Could not read the roles the bot gives in guild %d: %s',
+                guild.id,
+                error,
+            )
+            return []
+        return [
+            STAFF_ROLE_ALSO_GIVEN_WARNING.format(
+                role=role.mention, label=spec.label, which=spec.which
+            )
+            for spec in bot_roles.SPECS
+            if stored.get(spec.key) == role.id
+        ]
+
+    @access.command(  # type: ignore[arg-type]
         name='limit',
         brief='Limit who may use a command, where, and who sees its answers',
     )
@@ -1148,18 +1329,17 @@ async def _role_lines(guild: discord.Guild, user_db: Any) -> tuple[list[str], in
 
 
 def _trusted_role_line(guild: discord.Guild) -> tuple[str, int]:
-    """/access show's line for the trusted role, which `.env` names, and
-    whether it can't be given now.
+    """/access show's line for the trusted role, chosen here or named in
+    `.env`, and whether it can't be given now.
     """
-    label = '**Trusted** (`TLE_TRUSTED`)'
-    setting = constants.TLE_TRUSTED
-    role = discord_common.only_role(guild, setting)
+    label = '**Trusted**'
+    role = discord_common.staff_role(guild, 'trusted')
     if role is None:
-        if discord_common.shares_its_name(guild, setting):
+        if discord_common.staff_role_shared(guild, 'trusted'):
             # Not counted: the warnings about TLE's roles say so already.
             return (
-                f'{label}: none, as several roles have its name. Set '
-                "`TLE_TRUSTED` in `.env` to the role's ID.",
+                f'{label}: none, as several roles have its name. Choose it '
+                'with `/access staff-role`.',
                 0,
             )
         return f'{label}: none in this server.', 0
@@ -1169,7 +1349,7 @@ def _trusted_role_line(guild: discord.Guild) -> tuple[str, int]:
     fix = (
         'Move my role above it in Server Settings → Roles.'
         if problem.kind == 'above'
-        else 'Fix it, or set `TLE_TRUSTED` in `.env` to another role.'
+        else 'Fix it, or choose another with `/access staff-role`.'
     )
     return f"{label}: {role.mention}, which I can't give: {problem.text}. {fix}", 1
 
@@ -1528,6 +1708,9 @@ def _settings_pages(
         value='none yet' if staff is None else f'<#{staff}>',
         inline=False,
     )
+    embed.add_field(
+        name='Staff roles', value=_staff_roles_text(guild, settings), inline=False
+    )
     embed.add_field(name='Developer role', value=_developer_role(guild), inline=False)
     if roles_text:
         embed.add_field(name=ROLES_PAGE_TITLE, value=roles_text, inline=False)
@@ -1569,6 +1752,50 @@ def _limit_line(bot: commands.Bot, key: str, limit: Limit) -> str:
     return line
 
 
+def _staff_roles_text(guild: discord.Guild, settings: GuildAccess) -> str:
+    """Which role makes members admins, moderators and trusted here, and why."""
+    lines: list[str] = []
+    by_name = False
+    for level in discord_common.STAFF_LEVELS:
+        label = f'**{level.capitalize()}**'
+        if level in settings.staff_roles:
+            role_id = settings.staff_roles[level]
+            role = None if role_id is None else guild.get_role(role_id)
+            if role_id is None:
+                text = 'none, as the role chosen here could not be read'
+            elif role is None:
+                text = 'none, as the role chosen here no longer exists'
+            else:
+                text = f'{role.mention}, chosen here'
+        else:
+            setting = discord_common.STAFF_SETTINGS[level]
+            text = f'{_env_role_found(guild, level)}, from `{setting}` in `.env`'
+            by_name = by_name or isinstance(getattr(constants, setting), str)
+        lines.append(f'{label}: {text}')
+    if by_name:
+        lines.append(STAFF_ROLES_BY_NAME_NOTE)
+    return '\n'.join(lines)
+
+
+def _env_role_found(guild: discord.Guild, level: discord_common.StaffLevel) -> str:
+    """What the setting in .env for ``level`` makes the role in ``guild``,
+    whatever the server chose.
+    """
+    value: str | int = getattr(constants, discord_common.STAFF_SETTINGS[level])
+    if value == guild.id or value == _EVERYONE_NAME:
+        return 'none, as it names @everyone'
+    if isinstance(value, int):
+        role = guild.get_role(value)
+        return 'no role here has its ID' if role is None else role.mention
+    role = discord_common.only_role(guild, value)
+    if role is not None:
+        return f'{role.mention}, by its name'
+    count = sum(1 for each in guild.roles if each.name == value)
+    if count:
+        return f'none, as {count} roles have its name'
+    return 'no role here has its name'
+
+
 def _developer_role(guild: discord.Guild) -> str:
     """TLE's developer role, which only .env can change."""
     role_id = constants.TLE_DEVELOPER
@@ -1598,7 +1825,7 @@ def _warnings(
         warnings.append(_broken_warning(service, guild.id))
     else:
         warnings += _channel_warnings(guild, settings, rated_vc)
-    warnings += _role_warnings(guild)
+    warnings += _role_warnings(guild, settings)
     if not service.allowed_guilds:
         warnings.append(ANY_SERVER_NOTE)
     return warnings
@@ -1645,12 +1872,36 @@ def _place_of(guild: discord.Guild, channel_id: int) -> int:
     return channel_id
 
 
-def _role_warnings(guild: discord.Guild) -> list[str]:
-    """A warning for each of TLE's roles that names no role here, several, or
-    @everyone, which doesn't count.
+def _refuse_if_taken(access: GuildAccess, level: str, role: discord.Role) -> None:
+    """``AccessCogError`` if ``role`` gives another staff level than ``level``
+    in ``access``: one role for two levels would blur who is what.
+    """
+    for other, other_id in access.staff_roles.items():
+        if other != level and other_id == role.id:
+            raise AccessCogError(
+                STAFF_ROLE_TAKEN_TEXT.format(
+                    role=role.mention, other=_STAFF_LABELS[other]
+                )
+            )
+
+
+def _role_warnings(guild: discord.Guild, settings: GuildAccess) -> list[str]:
+    """A warning for each of TLE's roles that gives nobody its level here: a
+    role chosen here that is gone or couldn't be read, or a setting in .env
+    that names no role here, @everyone, or a name that several roles share.
     """
     warnings: list[str] = []
     for setting, role in _ROLE_SETTINGS:
+        if settings.broken and role in _STAFF_LABELS:
+            continue  # no role gives it, as the warning of broken settings says
+        if role in settings.staff_roles:
+            role_id = settings.staff_roles[role]
+            label = _STAFF_LABELS[role]
+            if role_id is None:
+                warnings.append(STAFF_ROLE_UNREADABLE_WARNING.format(label=label))
+            elif guild.get_role(role_id) is None:
+                warnings.append(STAFF_ROLE_GONE_WARNING.format(label=label))
+            continue
         value: str | int | None = getattr(constants, setting)
         if value is None:
             continue

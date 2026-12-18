@@ -1,11 +1,12 @@
 """A server's access settings, and how they are stored.
 
-A server's bot channels, staff channel and limits are stored together as one
-JSON row. Reading a row fails closed. A row that can't be read at all makes
-the server's settings ``broken``: its commands are then refused until an admin
-resets them. A readable row with a bad part is read in the way that tightens:
-a bad bot channel is dropped, a bad staff channel is cleared, and a bad limit
-switches its command off.
+A server's bot channels, staff channel, staff roles and limits are stored
+together as one JSON row. Reading a row fails closed. A row that can't be read
+at all makes the server's settings ``broken``: its commands are then refused
+until an admin resets them. A readable row with a bad part is read in the way
+that tightens: a bad bot channel is dropped, a bad staff channel is cleared, a
+bad staff role gives its level to no role, and a bad limit switches its
+command off.
 """
 
 import json
@@ -17,9 +18,18 @@ from typing import Any, TypeGuard, TypeVar
 
 from tle.access.rules import LIMIT_WHERE, LIMIT_WHO, Limit, Where, Who
 
-VERSION = 1
+# A row with staff roles is of version 2, so that a bot from before them,
+# which reads version 1 alone, finds it broken rather than ignoring them and
+# going back to the roles in .env. A row without any stays of version 1, which
+# both read alike.
+VERSION = 2
+_VERSIONS = (1, VERSION)
 # The most bot channels an admin can choose for a server.
 MAX_BOT_CHANNELS = 25
+
+# The levels that a role chosen in a server can give, as stored. Each level
+# that a server chose no role for is given by the role in .env.
+STAFF_ROLE_LEVELS = ('admin', 'moderator', 'trusted')
 
 # A limit's key: a command's name, such as 'duel register', which limits that
 # command alone, or the name and ' *', such as 'duel *', which limits the
@@ -31,30 +41,46 @@ def _no_limits() -> Mapping[str, Limit]:
     return MappingProxyType({})
 
 
+def _no_staff_roles() -> Mapping[str, int | None]:
+    return MappingProxyType({})
+
+
 @dataclass(frozen=True)
 class GuildAccess:
     """One server's access settings.
 
     ``limits`` is read-only and holds no empty limit. Its keys are canonical
     command names, alone or followed by ' *'; any other key is a ``ValueError``.
-    ``broken`` means that the stored row could not be read, so the rest is
-    empty; a broken row is replaced, never stored again.
+    ``staff_roles`` is read-only too: for each level in ``STAFF_ROLE_LEVELS``
+    that the server chose a role for, the role's ID, or None if the stored
+    choice could not be read, so that no role gives the level. A level not in
+    it is given by the role in .env. ``broken`` means that the stored row could
+    not be read, so the rest is empty; a broken row is replaced, never stored
+    again.
     """
 
     bot_channels: frozenset[int] = frozenset()
     staff_channel: int | None = None
     limits: Mapping[str, Limit] = field(default_factory=_no_limits, hash=False)
     broken: bool = False
+    staff_roles: Mapping[str, int | None] = field(
+        default_factory=_no_staff_roles, hash=False
+    )
 
     def __post_init__(self) -> None:
         for key in self.limits:
             _check_key(key)
-        # A copy, so that the caller's dict can't change these settings later.
+        for level, role_id in self.staff_roles.items():
+            _check_staff_role(level, role_id)
+        # Copies, so that the caller's dicts can't change these settings later.
         limits = {
             key: limit for key, limit in self.limits.items() if not limit.is_empty
         }
         object.__setattr__(self, 'bot_channels', frozenset(self.bot_channels))
         object.__setattr__(self, 'limits', MappingProxyType(limits))
+        object.__setattr__(
+            self, 'staff_roles', MappingProxyType(dict(self.staff_roles))
+        )
 
     def with_limit(self, key: str, limit: Limit | None) -> 'GuildAccess':
         """These settings with ``limit`` under ``key``.
@@ -70,13 +96,40 @@ class GuildAccess:
             limits[key] = limit
         return replace(self, limits=limits)
 
-    def without_limits(self) -> 'GuildAccess':
-        """These settings with no limits.
+    def with_staff_role(self, level: str, role_id: int | None) -> 'GuildAccess':
+        """These settings with ``role_id`` giving ``level``.
 
-        This also repairs broken settings: with no channels and no limits,
-        nothing in them is unknown any more.
+        None removes the server's choice, so that the role in .env gives the
+        level again. ``ValueError`` if ``level`` is not in ``STAFF_ROLE_LEVELS``
+        or ``role_id`` is not a role's ID.
         """
-        return GuildAccess(self.bot_channels, self.staff_channel)
+        if role_id is None:
+            _check_staff_role(level, None)
+            staff_roles = {
+                key: value for key, value in self.staff_roles.items() if key != level
+            }
+        else:
+            staff_roles = {**self.staff_roles, level: role_id}
+        return replace(self, staff_roles=staff_roles)
+
+    def without_limits(self) -> 'GuildAccess':
+        """These settings with no limits, and the same staff roles.
+
+        This also repairs broken settings: with no channels, staff roles or
+        limits, nothing in them is unknown any more.
+        """
+        return GuildAccess(
+            self.bot_channels, self.staff_channel, staff_roles=self.staff_roles
+        )
+
+
+def _check_staff_role(level: str, role_id: int | None) -> None:
+    if level not in STAFF_ROLE_LEVELS:
+        raise ValueError(
+            f'Invalid staff level {level!r}: use one of {", ".join(STAFF_ROLE_LEVELS)}'
+        )
+    if role_id is not None and not _is_snowflake(role_id):
+        raise ValueError(f'Invalid role ID {role_id!r}')
 
 
 def _check_key(key: str) -> None:
@@ -95,13 +148,17 @@ def encode(access: GuildAccess) -> str:
     """
     if access.broken:
         raise ValueError('Broken access settings are replaced, never stored')
-    data = {
-        'version': VERSION,
+    data: dict[str, Any] = {
+        'version': VERSION if access.staff_roles else 1,
         'bot_channels': sorted(access.bot_channels),
         'staff_channel': access.staff_channel,
-        'limits': {
-            key: _encode_limit(access.limits[key]) for key in sorted(access.limits)
-        },
+    }
+    if access.staff_roles:
+        data['staff_roles'] = {
+            level: access.staff_roles[level] for level in sorted(access.staff_roles)
+        }
+    data['limits'] = {
+        key: _encode_limit(access.limits[key]) for key in sorted(access.limits)
     }
     return json.dumps(data)
 
@@ -115,7 +172,7 @@ def _encode_limit(limit: Limit) -> dict[str, Any]:
     }
 
 
-_FIELDS = ('version', 'bot_channels', 'staff_channel', 'limits')
+_FIELDS = ('version', 'bot_channels', 'staff_channel', 'staff_roles', 'limits')
 _LIMIT_FIELDS = ('who', 'where', 'private', 'off')
 _WHO = {who.value: who for who in LIMIT_WHO}
 _WHERE = {where.value: where for where in LIMIT_WHERE}
@@ -145,8 +202,10 @@ def decode(text: str | None) -> tuple[GuildAccess, tuple[str, ...]]:
     version = data.get('version', _MISSING)
     if version is _MISSING:
         return _broken('no version')
-    if not _is_int(version) or version != VERSION:
-        return _broken(f'version {_shown(version)}, but this bot reads {VERSION}')
+    if not _is_int(version) or version not in _VERSIONS:
+        return _broken(
+            f'version {_shown(version)}, but this bot reads versions 1 to {VERSION}'
+        )
     limits = data.get('limits', _MISSING)
     if limits is _MISSING:
         return _broken('no limits')
@@ -158,7 +217,13 @@ def decode(text: str | None) -> tuple[GuildAccess, tuple[str, ...]]:
         warnings.append(f'ignored the unknown fields {", ".join(unknown)}')
     bot_channels = _decode_bot_channels(data.get('bot_channels', _MISSING), warnings)
     staff_channel = _decode_staff_channel(data.get('staff_channel', _MISSING), warnings)
-    access = GuildAccess(bot_channels, staff_channel, _decode_limits(limits, warnings))
+    staff_roles = _decode_staff_roles(data.get('staff_roles', _MISSING), warnings)
+    access = GuildAccess(
+        bot_channels,
+        staff_channel,
+        _decode_limits(limits, warnings),
+        staff_roles=staff_roles,
+    )
     return access, tuple(warnings)
 
 
@@ -199,6 +264,39 @@ def _decode_staff_channel(value: object, warnings: list[str]) -> int | None:
     shown = 'missing' if value is _MISSING else f'{_shown(value)}, not a channel id'
     warnings.append(f'staff_channel is {shown}: no staff channel')
     return None
+
+
+def _decode_staff_roles(value: object, warnings: list[str]) -> dict[str, int | None]:
+    """The stored staff roles. A row from before there were any has none, and
+    so gives every level by the role in .env. Anything else that is wrong
+    gives its levels to no role, as the role in .env could be looser than the
+    one chosen. Null, as such a level is stored again, reads as no role too.
+    """
+    if value is _MISSING:
+        return {}
+    if not isinstance(value, dict):
+        warnings.append(
+            f'staff_roles is {_shown(value)}, not an object: no role gives any '
+            'staff level'
+        )
+        return {level: None for level in STAFF_ROLE_LEVELS}
+    staff_roles: dict[str, int | None] = {}
+    unknown = sorted(set(value) - set(STAFF_ROLE_LEVELS))
+    if unknown:
+        warnings.append(f'staff_roles: ignored the unknown levels {_shown(unknown)}')
+    for level in STAFF_ROLE_LEVELS:
+        if level not in value:
+            continue
+        role_id = value[level]
+        if role_id is None or _is_snowflake(role_id):
+            staff_roles[level] = role_id
+        else:
+            warnings.append(
+                f'staff_roles: {level} is {_shown(role_id)}, not a role id: no '
+                f'role gives the {level} level'
+            )
+            staff_roles[level] = None
+    return staff_roles
 
 
 def _decode_limits(data: dict[str, Any], warnings: list[str]) -> dict[str, Limit]:
@@ -272,6 +370,11 @@ def _is_int(value: object) -> TypeGuard[int]:
 
 
 def _is_channel_id(value: object) -> TypeGuard[int]:
+    return _is_snowflake(value)
+
+
+def _is_snowflake(value: object) -> TypeGuard[int]:
+    """Whether ``value`` could be a Discord ID: a channel's or a role's."""
     return _is_int(value) and 0 < value < 2**64
 
 

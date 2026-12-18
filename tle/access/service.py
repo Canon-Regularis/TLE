@@ -18,8 +18,9 @@ the command.
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any
 
 import discord
@@ -30,7 +31,7 @@ from tle import constants
 from tle.access import rules
 from tle.access.policy import effective_for
 from tle.access.rules import STAFF_LEVELS, Asker, Decision, Outcome, Spot, Where, Who
-from tle.access.settings import GuildAccess, decode, encode
+from tle.access.settings import STAFF_ROLE_LEVELS, GuildAccess, decode, encode
 from tle.access.table import canonical, rule_for
 from tle.util import discord_common
 from tle.util.discord_common import (
@@ -111,6 +112,9 @@ _DECISIONS = '_access_decisions'
 # could be read.
 _DEFAULT_ACCESS = GuildAccess()
 _BROKEN_ACCESS = GuildAccess(broken=True)
+_NO_STAFF_ROLES: Mapping[str, int | None] = MappingProxyType(
+    dict.fromkeys(STAFF_ROLE_LEVELS)
+)
 # The /access commands that the admins' hints name.
 _SET_STAFF_CHANNEL = 'access staff-channel'
 _ADD_BOT_CHANNEL = 'access bot-channels add'
@@ -169,6 +173,21 @@ class AccessService:
         self._owners_retry_at: float | None = None
         # The commands without a rule whose buttons have been warned about.
         self._unruled_buttons: set[str] = set()
+        # The staff roles that servers chose are read wherever TLE's roles
+        # are, KCPC's checks included, which can't reach this service.
+        discord_common.use_chosen_staff_roles(self._chosen_staff_roles)
+
+    def _chosen_staff_roles(self, guild_id: int) -> Mapping[str, int | None]:
+        """The staff roles server ``guild_id`` chose, for ``discord_common``.
+
+        While its settings are broken, what it chose is unknown, so no role
+        gives a staff level: Manage Server alone makes an admin, who can
+        repair them. A repair keeps no choice, and so goes back to .env.
+        """
+        access = self.guild_access(guild_id)
+        if access.broken:
+            return _NO_STAFF_ROLES
+        return access.staff_roles
 
     # Settings
 
@@ -368,9 +387,12 @@ class AccessService:
     def asker(self, member: discord.Member | discord.User) -> Asker:
         """What counts about ``member`` for access, read now.
 
-        TLE's admin, moderator and trusted roles are named in ``constants`` by
-        id or name, and its developer role by id alone. A user who isn't a
-        member of the server has no roles and no permissions there.
+        TLE's admin, moderator and trusted roles are the ones the server chose
+        with /access staff-role, or else the ones named in ``constants`` by id
+        or name, where a name that several roles share gives nothing
+        (``discord_common.has_staff_role``). Its developer role is named by id
+        alone. A user who isn't a member of the server has no roles and no
+        permissions there.
         """
         owner = self.is_owner(member)
         if not isinstance(member, discord.Member):
@@ -378,9 +400,9 @@ class AccessService:
         developer = constants.TLE_DEVELOPER
         return Asker(
             manage_guild=member.guild_permissions.manage_guild,
-            admin_role=discord_common.has_role(member, constants.TLE_ADMIN),
-            moderator_role=discord_common.has_role(member, constants.TLE_MODERATOR),
-            trusted_role=discord_common.has_role(member, constants.TLE_TRUSTED),
+            admin_role=discord_common.has_staff_role(member, 'admin'),
+            moderator_role=discord_common.has_staff_role(member, 'moderator'),
+            trusted_role=discord_common.has_staff_role(member, 'trusted'),
             developer_role=(
                 developer is not None and discord_common.has_role(member, developer)
             ),
@@ -682,6 +704,43 @@ class AccessService:
                     name,
                 )
         return unruled
+
+    def report_staff_roles(self, guilds: Iterable[discord.Guild]) -> list[str]:
+        """Warn about each of TLE's staff roles that .env gives by name, and
+        each server where that name is shared; the warnings, as logged.
+
+        Anyone who can create roles can give one a name, so a name is weaker
+        than a role chosen with /access staff-role. A name that several roles
+        share gives the level to none of them.
+        """
+        warnings: list[str] = []
+        names = {
+            level: value
+            for level, setting in discord_common.STAFF_SETTINGS.items()
+            if isinstance(value := getattr(constants, setting), str)
+        }
+        for level, name in names.items():
+            setting = discord_common.STAFF_SETTINGS[level]
+            warnings.append(
+                f'{setting} is the role name {name!r}, which anyone who can '
+                'create roles can give to a role. Choose the role in each '
+                'server with /access staff-role, or set it to a role ID'
+            )
+        for guild in guilds:
+            if not self.guild_allowed(guild.id):
+                continue
+            for level in names:
+                if discord_common.staff_role_shared(guild, level):
+                    setting = discord_common.STAFF_SETTINGS[level]
+                    warnings.append(
+                        f'Several roles in guild {guild.id} are named '
+                        f'{names[level]!r}, so none of them gives the {level} '
+                        f'level there. Choose one with /access staff-role, or '
+                        f'set {setting} to a role ID'
+                    )
+        for warning in warnings:
+            log.warning('%s', warning)
+        return warnings
 
 
 # The texts of a button's refusals; broken settings have the service's own.

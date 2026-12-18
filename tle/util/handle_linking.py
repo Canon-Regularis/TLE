@@ -222,7 +222,8 @@ async def maybe_add_trusted_role(
     """Add trusted role for eligible users.
 
     Condition: `member` has been 1900+ for any amount of time before o1 release.
-    The trusted role is ``constants.TLE_TRUSTED``, a role's id or its name.
+    The trusted role is the one the server chose, or else the one
+    ``constants.TLE_TRUSTED`` names (``discord_common.staff_role``).
     """
     handle = await user_db.get_handle(member.id, member.guild.id)
     if not handle:
@@ -230,9 +231,9 @@ async def maybe_add_trusted_role(
             f'WARN: handle not found in guild {member.guild.name} ({member.guild.id})'
         )
         return
-    trusted_role = discord_common.only_role(member.guild, constants.TLE_TRUSTED)
+    trusted_role = discord_common.staff_role(member.guild, 'trusted')
     if not trusted_role:
-        shared = discord_common.shares_its_name(member.guild, constants.TLE_TRUSTED)
+        shared = discord_common.staff_role_shared(member.guild, 'trusted')
         log.warning(
             "WARN: 'Trusted' role not found in guild"
             f' {member.guild.name} ({member.guild.id})'

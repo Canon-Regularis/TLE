@@ -321,7 +321,30 @@ def test_the_role_rule_matches_tles(
     )
     monkeypatch.setattr(constants, 'TLE_ADMIN', admin_role)
 
-    assert is_kcpc_admin(member) == discord_common.has_role(member, admin_role)
+    assert is_kcpc_admin(member) == discord_common.has_staff_role(member, 'admin')
+
+
+def test_a_staff_role_chosen_in_the_server_makes_kcpc_admins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The role /access staff-role chose, and not one named after .env's.
+    monkeypatch.setattr(constants, 'TLE_ADMIN', 'Admin')
+    discord_common.use_chosen_staff_roles(
+        lambda guild_id: {'admin': 7} if guild_id == GUILD_ID else {}
+    )
+
+    assert is_kcpc_admin(in_server(make_member(make_role(7, 'Committee'))))
+    assert not is_kcpc_admin(in_server(make_member(make_role(ADMIN_ROLE_ID, 'Admin'))))
+
+
+def test_an_admin_role_name_that_two_roles_share_makes_no_kcpc_admin(
+    admin_role_name: str,
+) -> None:
+    member = in_server(make_member(make_role(ADMIN_ROLE_ID, 'Admin')))
+    member.guild.roles = [*member.roles, make_role(8, 'Admin')]
+
+    assert not is_kcpc_admin(member)
+    assert is_kcpc_admin(make_member(make_role(8, 'Admin'), manage_guild=True))
 
 
 @pytest.mark.parametrize('value', [GUILD_ID, '@everyone'], ids=['its id', 'its name'])

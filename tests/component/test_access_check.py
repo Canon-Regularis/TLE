@@ -797,6 +797,104 @@ async def test_tle_roles_are_read_when_a_command_is_used(
     assert (before, after) == (Outcome.NOT_ALLOWED, Outcome.PUBLIC)
 
 
+def named_role(role_id: int, name: str) -> MagicMock:
+    role = MagicMock(spec=discord.Role)
+    role.id, role.name = role_id, name
+    return role
+
+
+def with_roles(member: MagicMock, *roles: MagicMock) -> MagicMock:
+    member.roles = list(roles)
+    return member
+
+
+@both_paths
+async def test_a_chosen_admin_role_counts_and_a_role_named_after_env_does_not(
+    bot: AccessBot, guild: MagicMock, slash: bool
+) -> None:
+    # Anyone who can create roles can name one Admin: once the server chooses
+    # its admin role, only that role counts.
+    await configure(bot)
+    await bot.access.change(GUILD_ID, lambda now: now.with_staff_role('admin', 77))
+    staff = channel(guild, STAFF_CHANNEL_ID)
+    impostor = make_member(guild, 'Admin')
+    chosen = with_roles(make_member(guild), named_role(77, 'Committee'))
+
+    assert await outcome(bot, 'grandfather', impostor, staff, slash=slash) is (
+        Outcome.NOT_ALLOWED
+    )
+    assert await outcome(bot, 'grandfather', chosen, staff, slash=slash) is (
+        Outcome.PUBLIC
+    )
+    # Manage Server makes an admin whatever the roles.
+    admin = make_admin(guild)
+    assert await outcome(bot, 'grandfather', admin, staff, slash=slash) is (
+        Outcome.PUBLIC
+    )
+
+
+async def test_each_server_chooses_its_own_staff_roles(bot: AccessBot) -> None:
+    first, second = make_guild(GUILD_ID), make_guild(OTHER_GUILD_ID)
+    for guild_id in (GUILD_ID, OTHER_GUILD_ID):
+        await configure(bot, guild_id=guild_id)
+    await bot.access.change(GUILD_ID, lambda now: now.with_staff_role('moderator', 7))
+
+    by_name = [make_member(guild, 'Moderator') for guild in (first, second)]
+    by_choice = [
+        with_roles(make_member(guild), named_role(7, 'Mods'))
+        for guild in (first, second)
+    ]
+
+    outcomes = [
+        await outcome(bot, 'clist purge', member, channel(member.guild, BOT_CHANNEL_ID))
+        for member in (*by_name, *by_choice)
+    ]
+    assert outcomes == [
+        Outcome.NOT_ALLOWED,  # the name, where a role was chosen
+        Outcome.PUBLIC,  # the name, where none was
+        Outcome.PUBLIC,
+        Outcome.NOT_ALLOWED,  # another server's choice
+    ]
+
+
+async def test_a_staff_role_name_that_several_roles_share_gives_nothing(
+    bot: AccessBot, guild: MagicMock
+) -> None:
+    await configure(bot)
+    first, second = named_role(41, 'Trusted'), named_role(42, 'Trusted')
+    guild.roles = [first, second]
+    place = channel(guild, BOT_CHANNEL_ID)
+
+    for role in (first, second):
+        member = with_roles(make_member(guild), role)
+        assert await outcome(bot, 'refer', member, place) is Outcome.NOT_ALLOWED
+    # Once the server chooses one, it counts.
+    await bot.access.change(GUILD_ID, lambda now: now.with_staff_role('trusted', 42))
+    member = with_roles(make_member(guild), second)
+    assert await outcome(bot, 'refer', member, place) is Outcome.PUBLIC
+
+
+async def test_a_staff_role_that_could_not_be_read_gives_nothing(
+    bot: AccessBot, guild: MagicMock
+) -> None:
+    await bot.access.change(
+        GUILD_ID,
+        lambda _: GuildAccess(
+            frozenset({BOT_CHANNEL_ID}),
+            STAFF_CHANNEL_ID,
+            staff_roles={'admin': None},
+        ),
+    )
+    staff = channel(guild, STAFF_CHANNEL_ID)
+
+    assert await outcome(bot, 'grandfather', make_member(guild, 'Admin'), staff) is (
+        Outcome.NOT_ALLOWED
+    )
+    assert await outcome(bot, 'grandfather', make_admin(guild), staff) is (
+        Outcome.PUBLIC
+    )
+
+
 @both_paths
 async def test_trusted_members_and_moderators(
     bot: AccessBot, guild: MagicMock, slash: bool
@@ -2370,6 +2468,25 @@ async def test_with_unreadable_settings_admins_can_still_repair_them(
     )
 
 
+async def test_with_unreadable_settings_no_role_makes_staff(
+    bot: AccessBot, guild: MagicMock, broken: Any
+) -> None:
+    # The roles the server chose are unknown, and a role named Admin may not be
+    # one of them: Manage Server alone repairs the settings.
+    general = channel(guild, GENERAL_ID)
+    by_role = make_member(guild, 'Admin')
+
+    assert await outcome(bot, 'access staff-channel', by_role, general) is (
+        Outcome.NOT_ALLOWED
+    )
+    await bot.access.change(GUILD_ID, GuildAccess.without_limits)
+
+    # Repaired, the server has no role chosen, so the name in .env counts.
+    assert await outcome(bot, 'access staff-channel', by_role, general) is (
+        Outcome.PUBLIC
+    )
+
+
 async def test_unreadable_settings_take_no_change_but_a_reset(
     bot: AccessBot, guild: MagicMock, broken: Any
 ) -> None:
@@ -2543,3 +2660,57 @@ async def test_a_successful_load_after_a_failed_one_repairs_every_server(
     await bot.access.load()
 
     assert bot.access.guild_access(GUILD_ID) == GuildAccess()
+
+
+# The warnings at startup about staff roles that .env gives by name
+
+THIRD_GUILD_ID = 1_100_000_000_000_000_003
+
+
+def named_twice(guild_id: int, name: str) -> MagicMock:
+    """A server in which two roles have the name ``name``."""
+    guild = make_guild(guild_id)
+    guild.roles = [named_role(guild_id + 10, name), named_role(guild_id + 11, name)]
+    return guild
+
+
+async def test_startup_warns_of_each_staff_role_named_in_env(
+    bot: AccessBot, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(constants, 'TLE_MODERATOR', 42)  # an ID is not warned of
+    allowed = frozenset({GUILD_ID, THIRD_GUILD_ID})
+    install_service(bot, AccessService(bot, allowed_guilds=allowed))
+    await bot.access.change(
+        THIRD_GUILD_ID, lambda now: now.with_staff_role('admin', 77)
+    )
+    shared = named_twice(GUILD_ID, 'Admin')
+    outside = named_twice(OTHER_GUILD_ID, 'Admin')  # not on the allow-list
+    chosen = named_twice(THIRD_GUILD_ID, 'Admin')  # its admin role is chosen
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        warnings = bot.access.report_staff_roles([shared, outside, chosen])
+
+    assert warnings == [
+        "TLE_ADMIN is the role name 'Admin', which anyone who can create roles "
+        'can give to a role. Choose the role in each server with /access '
+        'staff-role, or set it to a role ID',
+        "TLE_TRUSTED is the role name 'Trusted', which anyone who can create "
+        'roles can give to a role. Choose the role in each server with /access '
+        'staff-role, or set it to a role ID',
+        f"Several roles in guild {GUILD_ID} are named 'Admin', so none of them "
+        'gives the admin level there. Choose one with /access staff-role, or set '
+        'TLE_ADMIN to a role ID',
+    ]
+    assert logged(caplog) == warnings
+
+
+async def test_startup_says_nothing_of_staff_roles_given_by_id(
+    bot: AccessBot, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for setting in ('TLE_ADMIN', 'TLE_MODERATOR', 'TLE_TRUSTED'):
+        monkeypatch.setattr(constants, setting, 42)
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert bot.access.report_staff_roles([named_twice(GUILD_ID, 'Admin')]) == []
+
+    assert logged(caplog) == []

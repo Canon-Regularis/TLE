@@ -1832,10 +1832,31 @@ async def test_handle_refer_refuses_a_trusted_name_several_roles_have(
         await type(cog).refer.callback(cog, ctx, target)
 
     assert str(raised.value) == (
-        "Several roles here have the trusted role's name, so I give none. Ask the "
-        "bot's owner to set TLE_TRUSTED to the role's ID."
+        "Several roles here have the trusted role's name, so I give none. Ask a "
+        'member with Manage Server to choose it with `/access staff-role`.'
     )
     target.add_roles.assert_not_awaited()
+
+
+async def test_handle_refer_gives_the_trusted_role_the_server_chose(
+    cog: Any, ctx: MagicMock, guild: MagicMock
+) -> None:
+    # Chosen with /access staff-role, it wins over the roles named Trusted.
+    chosen = make_role(guild, TRUSTED_ROLE_ID, 'Veterans', position=2)
+    guild.roles = [
+        *guild.roles,
+        chosen,
+        make_role(guild, TRUSTED_ROLE_ID + 50, 'Trusted', position=2),
+        make_role(guild, TRUSTED_ROLE_ID + 51, 'Trusted', position=2),
+    ]
+    discord_common.use_chosen_staff_roles(
+        lambda guild_id: {'trusted': TRUSTED_ROLE_ID} if guild_id == GUILD_ID else {}
+    )
+    target = make_member(guild, OTHER_MEMBER_ID)
+
+    await type(cog).refer.callback(cog, ctx, target)
+
+    assert target.roles == [chosen]
 
 
 # Which members are active: the status task and /_updatestatus
