@@ -1008,10 +1008,13 @@ If the bot is added to a server that isn't listed, it leaves at once, with a
 warning in the log. When it starts, it only logs the servers it is already in
 that aren't listed, and stays in them, so a mistyped ID can't make it leave
 yours.
-In those servers, what was set up before, such as reminders, keeps working,
-but no one there can change it: remove the bot from them yourself. Also turn
-off Public Bot in the Discord Developer Portal (under Bot), so that only you
-can add the bot to a server.
+In those servers it does no background work either: no reminders, rank
+updates or rank roles, starboard reposts or KCPC posts. Their settings are
+kept, so it all starts again if you list the server and restart the bot. A
+rated virtual contest already running there finishes, and the bot still notes
+members joining and leaving, and removes the starboard repost of a deleted
+message. Also turn off Public Bot in the Discord Developer Portal (under Bot),
+so that only you can add the bot to a server.
 
 Feel free to add any extra variables your cogs consume; Compose passes
 every key in `.env` to the container. Run without Docker, the bot reads
