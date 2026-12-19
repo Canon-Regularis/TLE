@@ -1915,7 +1915,8 @@ class TestRunSlot:
         assert await repo.history(OTHER_GUILD, at_or_before=friday(2)) == []
         assert (
             f'Skipping the weekly problem of guild {OTHER_GUILD} for its '
-            '2026-10-02 11:00:00+00:00 slot: the bot is not in it'
+            '2026-10-02 11:00:00+00:00 slot: the bot is not in it, or '
+            'ALLOWED_GUILD_IDS leaves it out'
         ) in logged(caplog)
 
     async def test_the_previous_slot_is_right_across_the_clock_change(

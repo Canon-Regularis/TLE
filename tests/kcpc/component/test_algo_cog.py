@@ -1164,6 +1164,28 @@ async def test_the_job_skips_a_server_the_bot_has_left(
     assert await repo.history(left) == []
 
 
+async def test_the_job_skips_a_server_the_allow_list_leaves_out(
+    bot: KcpcBot,
+    services: KcpcServices,
+    clock: FakeClock,
+    guild_settings: GuildSettingsRepo,
+    publisher: FakePublisher,
+    repo: AlgoRepo,
+) -> None:
+    # The bot is in OTHER_GUILD, but ALLOWED_GUILD_IDS lists only GUILD.
+    bot.access = SimpleNamespace(  # type: ignore[attr-defined]
+        guild_allowed=lambda guild_id: guild_id == GUILD
+    )
+    await set_up(guild_settings)
+    await set_up(guild_settings, guild_id=OTHER_GUILD)
+    await clock.advance_to(first(11))
+
+    await services.scheduler.run_slot(ALGO_JOB)  # nothing to retry
+
+    assert keys(publisher) == [key('2026-11')]
+    assert await repo.history(OTHER_GUILD) == []
+
+
 async def test_the_job_retries_a_post_it_couldnt_deliver_with_the_same_topic(
     bot: KcpcBot,
     services: KcpcServices,

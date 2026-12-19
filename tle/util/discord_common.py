@@ -231,6 +231,22 @@ def attach_image(embed: discord.Embed, img_file: discord.File) -> None:
     embed.set_image(url=f'attachment://{img_file.filename}')
 
 
+def bot_works_in(bot: object, guild_id: int | None) -> bool:
+    """Whether the bot does anything in server ``guild_id``: its commands, and
+    its work in the background there, such as reminders, rank updates, the
+    starboard and KCPC's posts. So whether ALLOWED_GUILD_IDS lists the server,
+    or lists none (``AccessService.guild_allowed``); outside a server
+    (``guild_id`` None), no.
+
+    TLE and KCPC both ask this, KCPC because it may not import the access
+    service. A bot without the service, as in some tests, works anywhere.
+    """
+    access = getattr(bot, 'access', None)
+    if access is None:
+        return True
+    return bool(access.guild_allowed(guild_id))
+
+
 def set_author_footer(
     embed: discord.Embed, user: discord.Member | discord.User
 ) -> None:

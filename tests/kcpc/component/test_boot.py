@@ -1018,7 +1018,10 @@ async def test_once_ready_the_bot_names_the_servers_that_are_not_allowed(
     presence.assert_awaited_once_with(bot)
     named_them = (
         'ALLOWED_GUILD_IDS does not list these servers, so the bot ignores '
-        f'commands there: Elsewhere ({OTHER_GUILD_ID})'
+        'commands there and does no background work there: no reminders, rank '
+        'updates, starboard reposts or KCPC posts. Their settings are kept, and '
+        'a rated virtual contest already running there finishes: Elsewhere '
+        f'({OTHER_GUILD_ID})'
     )
     assert bot_messages(caplog, logging.WARNING) == ([named_them] if named else [])
 

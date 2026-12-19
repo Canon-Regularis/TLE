@@ -645,7 +645,10 @@ class Contests(commands.Cog):
         # so two callers at once (the bot ready, and a refresh) can't both add
         # a set of reminders.
         settings = None
-        if self.start_time_map:
+        # A server ALLOWED_GUILD_IDS leaves out gets no reminders, as if it had
+        # none set; they are kept for if it is listed again.
+        works_there = discord_common.bot_works_in(self.bot, guild_id)
+        if self.start_time_map and works_there:
             with contextlib.suppress(db.DatabaseDisabledError):
                 settings = await self.bot.user_db.get_reminder_settings(guild_id)
         wanted: dict[_ReminderKey, list[Any]] = {}
@@ -670,8 +673,8 @@ class Contests(commands.Cog):
                     for before_mins in before:
                         key = (channel_id, role_id, start_time, 60 * before_mins, ids)
                         wanted[key] = contests
-        elif self.start_time_map:
-            # None set: nothing is wrong with them any more.
+        elif self.start_time_map or not works_there:
+            # None set, or none sent there: nothing is wrong with them any more.
             self._reminder_problems.pop(guild_id, None)
         # Those still wanted are kept, so that a refresh doesn't stop one that
         # is due; one being sent finishes. One whose time has come, replaced

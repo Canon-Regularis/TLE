@@ -47,6 +47,7 @@ from tle.kcpc.core.publishing import (
     key_prefix,
 )
 from tle.kcpc.core.settings import FeatureSettings, GuildSettingsRepo
+from tle.util import discord_common
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +96,9 @@ class ReconcileReport:
     - confirmed: the post was found in its channel, so it is marked sent.
     - resent: it was not found and still worth sending, so it was sent again.
     - lost: given up without being found: it expired before it could be found
-      or sent again, has no stored message, its feature was turned off, or its
-      feature no longer wants it.
+      or sent again, has no stored message, its feature was turned off or
+      ALLOWED_GUILD_IDS leaves its guild out, or its feature no longer wants
+      it.
     - skipped: its channel is gone, the channel's history is too long to
       search in full, or Discord refused the resend.
     - pending: left for the next run, because the bot can't read the channel's
@@ -197,10 +199,14 @@ class DiscordPublisher:
         feature is off.
 
         A post with a delivery whose ``expires_at`` has passed is never sent:
-        its deliveries are recorded as skipped ('expired').
+        its deliveries are recorded as skipped ('expired'). Nor is one in a
+        guild that ALLOWED_GUILD_IDS leaves out: as for a feature turned off,
+        nothing is recorded ('unlisted').
         """
         self._ledger.require_outside_transaction()
         guild_id, feature = _scope(deliveries)
+        if not discord_common.bot_works_in(self._bot, guild_id):
+            return PublishResult(PublishOutcome.NOT_CONFIGURED, reason='unlisted')
         config = await self._settings.get(guild_id, feature)
         if not config.enabled:
             return PublishResult(PublishOutcome.NOT_CONFIGURED, reason='disabled')
@@ -278,6 +284,15 @@ class DiscordPublisher:
         if isinstance(channel, PostChannel) and channel.guild.id == guild_id:
             return channel
         return None
+
+    def _off_reason(self, guild_id: int, config: FeatureSettings) -> str | None:
+        """Why the feature can't post in the guild now, as in ``_OFF_TEXT``:
+        'unlisted' if ALLOWED_GUILD_IDS leaves the guild out, else as
+        ``_off_reason`` says; None if it can.
+        """
+        if not discord_common.bot_works_in(self._bot, guild_id):
+            return 'unlisted'
+        return _off_reason(config)
 
     def _guild_unavailable(self, guild_id: int) -> bool:
         """Whether the bot is in the guild, but Discord hasn't sent its channels.
@@ -613,12 +628,12 @@ class DiscordPublisher:
         missing: Sequence[str],
     ) -> _Settled:
         """A post whose channel can't be searched: never sent again unchecked.
-        It waits until the bot can search, unless it has expired or its
-        feature was turned off.
+        It waits until the bot can search, unless it has expired, its feature
+        was turned off, or ALLOWED_GUILD_IDS leaves its guild out.
         """
         if expired:
             return await self._expire(first, "its channel's history couldn't be read")
-        off = _off_reason(config)
+        off = self._off_reason(first.guild_id, config)
         if off is not None:
             return await self._give_up(first, off, _OFF_TEXT[off], alert=False)
         self._alert(
@@ -698,7 +713,8 @@ class DiscordPublisher:
     ) -> _Settled:
         """Send a post that never arrived again, unless it is no longer possible
         or worth it: its message was not stored, a delivery has expired, its
-        feature was turned off, or its feature's resend check doesn't want it.
+        feature was turned off or ALLOWED_GUILD_IDS leaves its guild out, or
+        its feature's resend check doesn't want it.
         It waits while the bot can't send there or the feature can't tell.
 
         Expiry is read from the clock here, and again after the check: the
@@ -707,7 +723,7 @@ class DiscordPublisher:
         first = records[0]
         if first.payload is None or self._any_expired(records):
             return await self._lose(channel, first)
-        off = _off_reason(config)
+        off = self._off_reason(first.guild_id, config)
         if off is not None:
             return await self._give_up(first, off, _OFF_TEXT[off], alert=False)
         missing = missing_post_permissions(channel)
@@ -853,6 +869,7 @@ class DiscordPublisher:
 _OFF_TEXT = {
     'disabled': 'its feature was turned off',
     'no-channel': 'its feature has no channel any more',
+    'unlisted': 'ALLOWED_GUILD_IDS leaves its guild out',
 }
 
 

@@ -15,7 +15,7 @@
   the third in a row at WARNING, but only a bug fails the job. The job
   weekly.post runs each Friday at noon, club time, posting last week's
   solution, then the new problem, in every server with the weekly problem on
-  that the bot is in (see ``weekly``). A fresh install posts from the next
+  that the bot works in (see ``weekly``). A fresh install posts from the next
   Friday on, and a Friday the bot missed is posted if it is back within 6
   hours.
 """
@@ -115,7 +115,7 @@ from tle.kcpc.features.problems.weekly import (
 )
 from tle.kcpc.platforms.atcoder.editorials import AtCoderEditorialsClient
 from tle.kcpc.platforms.atcoder.problems import AtCoderProblemsClient
-from tle.util import markdown
+from tle.util import discord_common, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -895,9 +895,12 @@ class KcpcProblems(KcpcCog):
 
     def _in_guild(self, guild_id: int) -> bool:
         """Whether the bot is in the server, even if Discord hasn't sent it
-        yet, as just after the bot reconnects.
+        yet, as just after the bot reconnects, and works there: a server that
+        ALLOWED_GUILD_IDS leaves out gets nothing, its settings kept.
         """
-        return self.bot.get_guild(guild_id) is not None
+        return self.bot.get_guild(guild_id) is not None and (
+            discord_common.bot_works_in(self.bot, guild_id)
+        )
 
     async def _refused_earlier(self, report: WeeklyReport) -> str | None:
         """Why Discord refused the post of this week's problem, if it did so

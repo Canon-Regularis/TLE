@@ -646,8 +646,9 @@ class TickReport:
     - sent: posted.
     - skipped: recorded as skipped without posting (see ``plan``).
     - already_handled: already in the ledger, so nothing was done.
-    - not_configured: the feature has no channel, or was just disabled;
-      nothing was recorded, so later ticks try again.
+    - not_configured: the feature has no channel, or was just disabled, or
+      ALLOWED_GUILD_IDS leaves the guild out; nothing was recorded, so later
+      ticks try again.
     - undeliverable: the channel is missing, the bot can't post there or the
       guild is unavailable; nothing was recorded, so later ticks try again.
     - rejected: Discord refused the post, or it expired before it could be

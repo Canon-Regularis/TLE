@@ -5,7 +5,8 @@
 - Admins: ``/kcpc workshops calendar`` and ``/kcpc workshops sync``, attached
   under /kcpc (see ``tle.kcpc.bot.admin``).
 - The ``workshops.sync`` job syncs every 10 minutes each calendar that a
-  server with workshops on follows. The reminder engine's own job posts the
+  server with workshops on follows, unless only servers ALLOWED_GUILD_IDS
+  leaves out follow it. The reminder engine's own job posts the
   reminders, which ``reminders`` describes, for each calendar once it has
   been synced since the bot started.
 """
@@ -44,7 +45,7 @@ from tle.kcpc.platforms.luma import (
     LumaCalendarClient,
     calendar_id_from,
 )
-from tle.util import markdown
+from tle.util import discord_common, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +242,8 @@ class KcpcWorkshops(KcpcCog):
         await _reply(ctx, success_embed(_describe_sync(report)))
 
     async def _sync_all(self, slot: datetime) -> None:
-        """Sync every calendar that a server with workshops on follows.
+        """Sync every calendar that a server with workshops on follows, but
+        not one that only servers ALLOWED_GUILD_IDS leaves out follow.
 
         A sync that fails doesn't stop the others. ``EventSync`` logs and
         records a feed it can't fetch or read, and a calendar that doesn't
@@ -287,9 +289,17 @@ class KcpcWorkshops(KcpcCog):
             self._source.mark_synced(calendar_id)
 
     async def _followed_calendars(self) -> list[str]:
-        """The calendars that servers with workshops on follow, once each, sorted."""
+        """The calendars that servers with workshops on follow, once each, sorted.
+
+        Not those that only a server ALLOWED_GUILD_IDS leaves out follows: its
+        reminders aren't sent, so Luma isn't asked for them.
+        """
         guilds = await self.services.guild_settings.enabled_guilds(WORKSHOPS)
-        calendars = {self._source.calendar_for(settings) for _, settings in guilds}
+        calendars = {
+            self._source.calendar_for(settings)
+            for guild_id, settings in guilds
+            if discord_common.bot_works_in(self.bot, guild_id)
+        }
         return sorted(calendar for calendar in calendars if calendar is not None)
 
     async def _calendar(self, guild_id: int) -> str:

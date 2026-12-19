@@ -307,6 +307,8 @@ class Starboard(commands.Cog):
         guild_id = payload.guild_id
         if guild_id is None:
             return
+        if not discord_common.bot_works_in(self.bot, guild_id):
+            return  # ALLOWED_GUILD_IDS leaves the server out: nothing is reposted
         emoji = str(payload.emoji)
         entry = await self.bot.user_db.get_starboard_entry(guild_id, emoji)
         if entry is None:

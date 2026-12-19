@@ -3304,6 +3304,29 @@ async def test_the_weekly_job_skips_a_server_the_bot_has_left(
     assert await repo.latest(left, at_or_before=friday(2)) is None
 
 
+async def test_the_weekly_job_skips_a_server_the_allow_list_leaves_out(
+    bot: KcpcBot,
+    services: KcpcServices,
+    clock: FakeClock,
+    guild_settings: GuildSettingsRepo,
+    publisher: FakePublisher,
+    repo: WeeklyRepo,
+) -> None:
+    # The bot is in OTHER_GUILD, but ALLOWED_GUILD_IDS lists only GUILD.
+    bot.access = SimpleNamespace(  # type: ignore[attr-defined]
+        guild_allowed=lambda guild_id: guild_id == GUILD
+    )
+    await set_up(guild_settings, 'codeforces:expert:any')
+    await set_up(guild_settings, 'codeforces:expert:any', guild_id=OTHER_GUILD)
+    await load_lists(services)
+    await clock.advance_to(friday(2))
+
+    await services.scheduler.run_slot(WEEKLY_JOB)  # nothing to retry
+
+    assert keys(publisher) == [problem_key(GUILD, '2026-10-02')]
+    assert await repo.latest(OTHER_GUILD, at_or_before=friday(2)) is None
+
+
 ADMIN_CALLS = [
     ('kcpc weekly queue', ('abc300_d',), {}),
     ('kcpc weekly unqueue', ('1520/D',), {}),

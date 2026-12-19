@@ -8,7 +8,8 @@ for each of them, with their handle and rating change, the biggest gains
 first. It mentions no role, and a contest in which no member was rated gets
 no post. A member counts with the handle they linked: Codeforces handles are
 TLE's, AtCoder handles the accounts feature's. The cog says which members a
-server has, and whether the bot is in it.
+server has, and whether the bot works in it: whether it is in it, and
+ALLOWED_GUILD_IDS doesn't leave it out.
 
 Contest results start on an install at the bot's first run with them, and
 kcpc.db keeps when (``ResultRepo.start``): the results of a contest that
@@ -151,7 +152,8 @@ _POSTED = frozenset({DeliveryStatus.SENT, DeliveryStatus.CLAIMED})
 # (user_id, handle) of each member of the server with the given ID who linked
 # a handle on the given platform.
 LinkedMembers = Callable[[int, str], Awaitable[list[tuple[int, str]]]]
-# Whether the bot is in the server with this ID.
+# Whether the bot works in the server with this ID: it is in it, and
+# ALLOWED_GUILD_IDS doesn't leave it out.
 InGuild = Callable[[int], bool]
 # The contests in TLE's Codeforces cache.
 CachedContests = Callable[[], Iterable[cf.Contest]]
@@ -411,8 +413,9 @@ class ContestResults:
     async def _interested_guilds(self, platform: str) -> list[int]:
         """The servers that want the results of the platform's contests.
 
-        That is those that the bot is in, with the contests feature on, a
-        channel, results posts on and the platform among their platforms.
+        That is those that the bot is in and ALLOWED_GUILD_IDS doesn't leave
+        out, with the contests feature on, a channel, results posts on and the
+        platform among their platforms.
         """
         guilds: list[int] = []
         for guild_id, stored in await self._guild_settings.enabled_guilds(CONTESTS):
@@ -426,7 +429,7 @@ class ContestResults:
             if not self._in_guild(guild_id):
                 logger.debug(
                     'Leaving out guild %d from the contest results: the bot is '
-                    'not in it',
+                    'not in it, or ALLOWED_GUILD_IDS leaves it out',
                     guild_id,
                 )
                 continue

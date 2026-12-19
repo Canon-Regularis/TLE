@@ -89,7 +89,7 @@ from tle.kcpc.platforms.atcoder.contests import AtCoderContestsClient
 from tle.kcpc.platforms.atcoder.profile import AtCoderProfileClient
 from tle.kcpc.platforms.clist import ClistClient
 from tle.kcpc.platforms.icpc import IcpcClient
-from tle.util import codeforces_api as cf, events, markdown
+from tle.util import codeforces_api as cf, discord_common, events, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -733,9 +733,12 @@ class KcpcContests(KcpcCog):
 
     def _in_guild(self, guild_id: int) -> bool:
         """Whether the bot is in the server, even if Discord hasn't sent it
-        yet, as just after the bot reconnects.
+        yet, as just after the bot reconnects, and works there: a server that
+        ALLOWED_GUILD_IDS leaves out gets nothing, its settings kept.
         """
-        return self.bot.get_guild(guild_id) is not None
+        return self.bot.get_guild(guild_id) is not None and (
+            discord_common.bot_works_in(self.bot, guild_id)
+        )
 
     async def _sync_sources(self, *sources: ContestSource) -> list[SyncReport]:
         """Sync each source in turn, then remind at once if that changed anything.

@@ -2,9 +2,10 @@
 
 Every server with the feature on gets a topic on the 1st of each month at
 noon, club time (a slot). The job runs ``run_slot`` at each slot, for every
-server the bot is in, and an admin's /kcpc algo post-now runs ``run_guild``
-for the latest slot. Runs for one server take turns, with each other and
-with its admins' rerolls.
+server the bot works in (it is in it, and ALLOWED_GUILD_IDS doesn't leave it
+out), and an admin's /kcpc algo post-now runs ``run_guild`` for the latest
+slot. Runs for one server take turns, with each other and with its admins'
+rerolls.
 
 The first try of the month picks the topic, at random, and stores it before
 posting it, so that a retry posts the same topic. A server gets no topic
@@ -96,7 +97,8 @@ _MONTH_NAMES = (
     'December',
 )
 
-# Whether the bot is in the server with this ID.
+# Whether the bot works in the server with this ID: it is in it, and
+# ALLOWED_GUILD_IDS doesn't leave it out.
 InGuild = Callable[[int], bool]
 
 
@@ -229,8 +231,9 @@ class AlgoService:
     ) -> None:
         """Run ``slot`` for every server with the feature on: the job's handler.
 
-        A server the bot isn't in (``in_guild``) is skipped: nothing can be
-        posted there, and no admin there can turn the feature off. Each
+        A server the bot isn't in, or that ALLOWED_GUILD_IDS leaves out
+        (``in_guild``), is skipped: nothing should be posted there, and no
+        admin there can turn the feature off. Each
         server's run is apart from the others', and one that fails is logged
         at INFO. Then, if any failed or has a post to deliver later, raises
         ``RuntimeError`` (from the first failure), so that the job retries the
@@ -242,7 +245,8 @@ class AlgoService:
             if not in_guild(guild_id):
                 logger.info(
                     'Skipping the algorithm of the month of guild %d for its %s '
-                    'slot: the bot is not in it',
+                    'slot: the bot is not in it, or ALLOWED_GUILD_IDS leaves it '
+                    'out',
                     guild_id,
                     slot,
                 )

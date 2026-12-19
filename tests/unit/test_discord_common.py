@@ -19,6 +19,7 @@ from discord.ext import commands
 from discord.ext.commands.view import StringView
 
 from tle import constants
+from tle.access.service import AccessService
 from tle.util import discord_common
 from tle.util.discord_common import (
     REFUSAL_THROTTLE_SECONDS,
@@ -1385,3 +1386,29 @@ def test_a_server_forgets_no_choice_until_the_lookup_is_replaced() -> None:
     discord_common.use_chosen_staff_roles(None)
 
     assert discord_common.staff_role_setting(GUILD_ID, 'trusted') == 'Trusted'
+
+
+class TestBotWorksIn:
+    def test_a_bot_without_access_rules_works_anywhere(self) -> None:
+        bot = SimpleNamespace()
+
+        assert discord_common.bot_works_in(bot, 1) is True
+
+    @pytest.mark.parametrize(
+        ('allowed', 'guild_id', 'works'),
+        [
+            (frozenset(), 1, True),
+            (frozenset({1}), 1, True),
+            (frozenset({1}), 2, False),
+            (frozenset({1}), None, False),
+            (frozenset(), None, False),
+        ],
+        ids=['no list', 'listed', 'unlisted', 'no server', 'no server, no list'],
+    )
+    def test_it_asks_the_allow_list(
+        self, allowed: frozenset[int], guild_id: int | None, works: bool
+    ) -> None:
+        bot: Any = SimpleNamespace()
+        bot.access = AccessService(bot, allowed_guilds=allowed)
+
+        assert discord_common.bot_works_in(bot, guild_id) is works

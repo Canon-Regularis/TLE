@@ -266,7 +266,8 @@ class TLEBot(commands.Bot):
         """Log the servers the bot is in that ALLOWED_GUILD_IDS doesn't list.
 
         The bot stays in them, so that a mistake in the setting can't make it
-        leave the club's server; the access rules ignore them anyway.
+        leave the club's server, but does nothing there: it ignores commands,
+        and its background work skips them (``discord_common.bot_works_in``).
         """
         unlisted = [
             guild for guild in self.guilds if not self.access.guild_allowed(guild.id)
@@ -275,7 +276,10 @@ class TLEBot(commands.Bot):
             names = ', '.join(f'{guild.name} ({guild.id})' for guild in unlisted)
             logging.warning(
                 'ALLOWED_GUILD_IDS does not list these servers, so the bot '
-                f'ignores commands there: {names}'
+                'ignores commands there and does no background work there: no '
+                'reminders, rank updates, starboard reposts or KCPC posts. Their '
+                'settings are kept, and a rated virtual contest already running '
+                f'there finishes: {names}'
             )
 
     async def on_guild_join(self, guild: discord.Guild) -> None:

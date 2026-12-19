@@ -5,7 +5,7 @@
 - Admins: ``/kcpc algo`` to reroll this month's topic, post it now and preview
   the next post, attached under /kcpc (see ``tle.kcpc.bot.admin``).
 - The job algo.post runs on the 1st of each month at noon, club time, posting
-  a topic in every server with the feature on that the bot is in (see
+  a topic in every server with the feature on that the bot works in (see
   ``service``). A fresh install posts from the next 1st on, and a 1st the bot
   missed is posted if it is back within 24 hours.
 """
@@ -48,7 +48,7 @@ from tle.kcpc.features.algo.service import (
     post_key,
     read_links,
 )
-from tle.util import markdown
+from tle.util import discord_common, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -330,9 +330,12 @@ class KcpcAlgo(KcpcCog):
 
     def _in_guild(self, guild_id: int) -> bool:
         """Whether the bot is in the server, even if Discord hasn't sent it
-        yet, as just after the bot reconnects.
+        yet, as just after the bot reconnects, and works there: a server that
+        ALLOWED_GUILD_IDS leaves out gets nothing, its settings kept.
         """
-        return self.bot.get_guild(guild_id) is not None
+        return self.bot.get_guild(guild_id) is not None and (
+            discord_common.bot_works_in(self.bot, guild_id)
+        )
 
     async def _post_reply(self, result: PostResult) -> discord.Embed:
         """What a post-now or a reroll did: green if its post is out."""

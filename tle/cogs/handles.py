@@ -575,6 +575,10 @@ class Handles(commands.Cog):
         rc = await self.bot.user_db.update_status(member.guild.id, [member.id])
         if rc != 1:
             return  # no handle linked here
+        # The status above is kept up to date anyway; the rank role is not
+        # given where ALLOWED_GUILD_IDS leaves the server out.
+        if not discord_common.bot_works_in(self.bot, member.guild.id):
+            return
         # A server that turned automatic updates off manages rank roles itself.
         if not await self.bot.user_db.has_auto_role_update_enabled(member.guild.id):
             return
@@ -644,6 +648,17 @@ class Handles(commands.Cog):
             return
         await self._handle_contest(event.contest, event.rating_changes, time.time())
 
+    def _served_guilds(self) -> builtins.list[discord.Guild]:
+        """The servers the bot is in that have rank updates: those that
+        ALLOWED_GUILD_IDS lists, or all if it lists none. The others are never
+        claimed, so are left out of the catch-up's count too.
+        """
+        return [
+            guild
+            for guild in self.bot.guilds
+            if discord_common.bot_works_in(self.bot, guild.id)
+        ]
+
     async def _handle_contest(
         self,
         contest: cf.Contest,
@@ -651,13 +666,14 @@ class Handles(commands.Cog):
         now: float,
     ) -> None:
         """The rank update after ``contest``, rated with ``changes``, in each
-        server that has not had it, at ``now``; see _handle_server.
+        server that has not had it, at ``now``, but not those ALLOWED_GUILD_IDS
+        leaves out (``_served_guilds``); see _handle_server.
         """
         change_by_handle = {change.handle: change for change in changes}
         rated_at = max(
             (change.ratingUpdateTimeSeconds for change in changes), default=None
         )
-        guilds = builtins.list(self.bot.guilds)
+        guilds = self._served_guilds()
         # Each server logs its own failures, which stop nothing else.
         handled = await asyncio.gather(
             *(
@@ -770,9 +786,10 @@ class Handles(commands.Cog):
             if contest.end_time is None or contest.end_time < since - _CATCH_UP_WINDOW:
                 continue
             try:
-                # Done in every server: its changes needn't be read again.
+                # Done in every server it is done in: its changes needn't be
+                # read again.
                 claimed = await self.bot.user_db.rank_update_claims(contest.id)
-                if all(guild.id in claimed for guild in self.bot.guilds):
+                if all(guild.id in claimed for guild in self._served_guilds()):
                     continue
                 changes = (
                     await cf_cache.rating_changes_cache.get_rating_changes_for_contest(

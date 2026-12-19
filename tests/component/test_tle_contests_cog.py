@@ -4754,3 +4754,76 @@ async def test_the_lists_the_cog_sorts_are_copies_of_the_cache_s(
     assert cog.active_contests == [testing, coding]
     assert cache.get_contests_in_phase('FINISHED') == (long_ago, lately)
     assert cache.contests == (long_ago, lately, testing, coding)
+
+
+# ALLOWED_GUILD_IDS: one that leaves the server out, one that lists it, and
+# none, which lets the bot work everywhere.
+ALLOW_LISTS = {
+    'unlisted': frozenset({OTHER_GUILD_ID}),
+    'listed': frozenset({GUILD_ID, OTHER_GUILD_ID}),
+    'no list': frozenset(),
+}
+
+
+@pytest.mark.parametrize('allow_list', list(ALLOW_LISTS))
+async def test_a_server_the_allow_list_leaves_out_gets_no_reminders(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+    allow_list: str,
+) -> None:
+    # Planned while the server was listed; then the bot starts with the list
+    # changed.
+    await user_db.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
+    )
+    guild.get_channel.side_effect = {BOT_CHANNEL_ID: make_channel(BOT_CHANNEL_ID)}.get
+    bot.get_guild.side_effect = {GUILD_ID: guild}.get
+    bot.guilds = [guild]
+    contest = coming_contest()
+    cog.start_time_map[contest.startTimeSeconds].append(contest)
+    await cog._reschedule_all_tasks()
+    [planned] = cog.task_map[GUILD_ID].values()
+    bot.access = AccessService(bot, allowed_guilds=ALLOW_LISTS[allow_list])
+
+    await cog._reschedule_all_tasks()
+    await asyncio.sleep(0)
+
+    if allow_list == 'unlisted':
+        assert cog.task_map[GUILD_ID] == {}
+        assert planned.cancelled()
+    else:
+        assert list(cog.task_map[GUILD_ID].values()) == [planned]
+        assert not planned.cancelled()
+    # Kept, for if the server is listed again.
+    assert await user_db.get_reminder_settings(GUILD_ID) is not None
+
+
+async def test_the_reminder_problems_of_a_server_left_out_are_forgotten(
+    cog: Contests,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+) -> None:
+    # Its channel is gone, which is reported; then the bot ignores the server,
+    # with no contest coming.
+    await user_db.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
+    )
+    guild.get_channel.side_effect = lambda channel_id: None
+    bot.get_guild.side_effect = {GUILD_ID: guild}.get
+    bot.guilds = [guild]
+    contest = coming_contest()
+    cog.start_time_map[contest.startTimeSeconds].append(contest)
+    await cog._reschedule_all_tasks()
+    reported = GUILD_ID in cog._reminder_problems
+    cog.start_time_map.clear()
+    bot.access = AccessService(bot, allowed_guilds=ALLOW_LISTS['unlisted'])
+
+    await cog._reschedule_all_tasks()
+
+    assert reported
+    assert GUILD_ID not in cog._reminder_problems

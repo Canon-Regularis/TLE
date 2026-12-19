@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -204,6 +205,34 @@ async def test_nothing_is_posted_for_an_unconfigured_feature(
     assert result == PublishResult(PublishOutcome.NOT_CONFIGURED, reason=reason)
     fake.channel.send.assert_not_awaited()
     assert await ledger_is_empty(ledger)
+
+
+def allow_list(fake: FakeDiscord, *listed: int) -> None:
+    """ALLOWED_GUILD_IDS lists only the guilds ``listed``, as the bot's access
+    service, which KCPC reaches as ``bot.access``, says.
+    """
+    fake.bot.access = SimpleNamespace(guild_allowed=lambda guild_id: guild_id in listed)
+
+
+@pytest.mark.parametrize('listed', [False, True], ids=['unlisted', 'listed'])
+async def test_nothing_is_posted_in_a_guild_the_allow_list_leaves_out(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    listed: bool,
+) -> None:
+    allow_list(fake, *([GUILD_ID] if listed else [OTHER_GUILD_ID]))
+
+    result = await publisher.publish([delivery()], MESSAGE)
+
+    if listed:
+        assert result.outcome is PublishOutcome.SENT
+        fake.channel.send.assert_awaited_once()
+    else:
+        # As for a feature turned off: nothing recorded, its settings kept.
+        assert result == PublishResult(PublishOutcome.NOT_CONFIGURED, reason='unlisted')
+        fake.channel.send.assert_not_awaited()
+        assert await ledger_is_empty(ledger)
 
 
 @pytest.mark.parametrize('enabled', [True, False], ids=['configured', 'disabled'])
@@ -1425,6 +1454,30 @@ async def test_reconcile_gives_up_a_post_whose_feature_was_turned_off(
     assert fake.posts == []
     row = await record(ledger)
     assert (row.status, row.reason) == (SKIPPED, reason)
+    assert check.calls == []
+
+
+@pytest.mark.parametrize('searchable', [True, False], ids=['searched', 'unsearchable'])
+async def test_reconcile_gives_up_a_post_in_a_guild_the_allow_list_leaves_out(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    ledger: DeliveryLedger,
+    clock: FakeClock,
+    check: ScriptedCheck,
+    searchable: bool,
+) -> None:
+    # Claimed while the guild was listed; the bot restarts without it.
+    await publish_pending(publisher, fake, delivery(), created=False)
+    if not searchable:
+        revoke(fake, 'read_message_history')
+    allow_list(fake, OTHER_GUILD_ID)
+    await clock.advance(STALE)
+
+    assert await publisher.reconcile() == ReconcileReport(lost=1)
+
+    assert fake.posts == []
+    row = await record(ledger)
+    assert (row.status, row.reason) == (SKIPPED, 'unlisted')
     assert check.calls == []
 
 

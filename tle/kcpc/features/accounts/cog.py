@@ -81,7 +81,7 @@ from tle.kcpc.features.accounts.views import (
     verify_view,
 )
 from tle.kcpc.platforms.atcoder.profile import AtCoderProfileClient
-from tle.util import markdown
+from tle.util import discord_common, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -578,13 +578,17 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         )
 
     async def _refresh_all(self, slot: datetime) -> None:
-        """Refresh every account linked by a member of a guild the bot is in."""
+        """Refresh every account linked by a member of a guild the bot is in
+        and works in: not those of a guild ALLOWED_GUILD_IDS leaves out.
+        """
         # Each run refreshes the accounts linked now, whichever slot it is for.
         # Only members' accounts, as /rank lists them: nothing shows the ratings
         # of members who left, and AtCoder profiles are fetched one at a time.
         codeforces_handles: list[str] = []
         atcoder_handles: list[str] = []
         for guild in self.bot.guilds:
+            if not discord_common.bot_works_in(self.bot, guild.id):
+                continue
             linked = await self._linked_members(guild, CODEFORCES)
             codeforces_handles += [handle for _, handle in linked]
             linked = await self._linked_members(guild, ATCODER)

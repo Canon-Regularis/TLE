@@ -1956,6 +1956,19 @@ def results_bot(admin_bot: KcpcBot, installed: None) -> KcpcBot:
     return admin_bot
 
 
+@pytest.mark.parametrize('listed', [True, False], ids=['listed', 'unlisted'])
+async def test_results_go_only_to_a_server_the_allow_list_keeps(
+    admin_bot: KcpcBot, cog: KcpcContests, listed: bool
+) -> None:
+    admin_bot.servers[GUILD] = server(GUILD, ADMIN, MEMBER)
+    admin_bot.access = SimpleNamespace(  # type: ignore[attr-defined]
+        guild_allowed=lambda guild_id: listed
+    )
+
+    assert cog._in_guild(GUILD) is listed
+    assert cog._in_guild(OTHER_GUILD) is False  # the bot isn't in it
+
+
 def listeners(bot: KcpcBot) -> list[events.Listener]:
     event_sys: events.EventSystem = bot.event_sys  # type: ignore[attr-defined]
     return list(event_sys.listeners_by_event.get(events.RatingChangesUpdate, ()))

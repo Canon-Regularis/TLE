@@ -2,10 +2,11 @@
 
 Every server with the weekly feature on gets a problem each Friday at noon,
 club time (a slot), and a week later a post with its solution. The job runs
-``run_slot`` at each slot, for every server the bot is in, and an admin's
-/kcpc weekly post-now runs ``run_guild`` for the latest slot. Runs for one
-server take turns, with each other and with its admins' changes to its queue
-and solution links.
+``run_slot`` at each slot, for every server the bot works in (it is in it,
+and ALLOWED_GUILD_IDS doesn't leave it out), and an admin's /kcpc weekly
+post-now runs ``run_guild`` for the latest slot. Runs for one server take
+turns, with each other and with its admins' changes to its queue and solution
+links.
 
 A run posts the solutions that are due first, so that they come before the new
 problem: those of the server's earlier problems whose own post went out,
@@ -145,7 +146,8 @@ _QUEUE_FULL = (
     'with `/kcpc weekly unqueue` first.'
 )
 
-# Whether the bot is in the server with this ID.
+# Whether the bot works in the server with this ID: it is in it, and
+# ALLOWED_GUILD_IDS doesn't leave it out.
 InGuild = Callable[[int], bool]
 
 
@@ -252,8 +254,9 @@ class WeeklyService:
     async def run_slot(self, slot: datetime) -> None:
         """Run ``slot`` for every server with the feature on: the job's handler.
 
-        A server the bot is no longer in is skipped: nothing can be posted
-        there, and no admin there can turn the feature off. Each server's run
+        A server the bot is no longer in, or that ALLOWED_GUILD_IDS leaves out,
+        is skipped: nothing should be posted there, and no admin there can
+        turn the feature off. Each server's run
         is apart from the others', and one that fails is logged at INFO. Then,
         if any failed or has a post to deliver later, raises ``RuntimeError``
         (from the first failure), so that the job retries the slot; a retry
@@ -265,7 +268,7 @@ class WeeklyService:
             if not self._in_guild(guild_id):
                 logger.info(
                     'Skipping the weekly problem of guild %d for its %s slot: '
-                    'the bot is not in it',
+                    'the bot is not in it, or ALLOWED_GUILD_IDS leaves it out',
                     guild_id,
                     slot,
                 )

@@ -13,6 +13,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
@@ -1203,6 +1204,37 @@ async def test_the_sync_job_syncs_each_followed_calendar_once(
     await services.scheduler.run_slot(SYNC_JOB)
 
     assert feed.fetched == [CALENDAR]
+
+
+@pytest.mark.parametrize(
+    ('listed', 'fetched'),
+    [
+        ((OTHER_GUILD,), [OTHER_CALENDAR]),
+        ((GUILD, OTHER_GUILD), [CALENDAR, OTHER_CALENDAR]),
+        ((), [CALENDAR, OTHER_CALENDAR]),
+    ],
+    ids=['unlisted', 'listed', 'no list'],
+)
+async def test_the_sync_job_skips_a_calendar_only_a_server_left_out_follows(
+    bot: KcpcBot,
+    services: KcpcServices,
+    feed: FakeFeed,
+    guild_settings: GuildSettingsRepo,
+    listed: tuple[int, ...],
+    fetched: list[str],
+) -> None:
+    allowed = frozenset(listed)
+    bot.access = SimpleNamespace(  # type: ignore[attr-defined]
+        guild_allowed=lambda guild_id: not allowed or guild_id in allowed
+    )
+    await follow(guild_settings, GUILD, CALENDAR)
+    await follow(guild_settings, OTHER_GUILD, OTHER_CALENDAR)
+    feed.serve(CALENDAR, [])
+    feed.serve(OTHER_CALENDAR, [])
+
+    await services.scheduler.run_slot(SYNC_JOB)
+
+    assert sorted(feed.fetched) == fetched
 
 
 async def test_the_sync_job_follows_the_bots_default_calendar_too(

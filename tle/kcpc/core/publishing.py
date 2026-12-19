@@ -24,7 +24,9 @@ class PublishOutcome(str, Enum):
 
     - SENT: posted now.
     - ALREADY_HANDLED: every key was already in the ledger; nothing was sent.
-    - NOT_CONFIGURED: the feature is disabled or has no channel; nothing recorded.
+    - NOT_CONFIGURED: the feature is disabled or has no channel, or
+      ALLOWED_GUILD_IDS leaves the guild out (reason 'unlisted'); nothing
+      recorded.
     - UNDELIVERABLE: the channel is missing or the bot lacks permission there;
       nothing recorded, and admins are alerted. Also returned, without an
       alert, while Discord hasn't sent the guild's channels (reason

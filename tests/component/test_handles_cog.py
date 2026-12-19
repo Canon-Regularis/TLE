@@ -30,6 +30,7 @@ from discord.ext.commands.view import StringView
 
 from tests.dbfaults import fails_cleanly_at_every_statement
 from tle import constants
+from tle.access.service import AccessService
 from tle.util import (
     codeforces_api as cf,
     codeforces_common as cf_common,
@@ -2558,6 +2559,36 @@ RATED_AT = 1_700_010_000
 NOW = RATED_AT + 60 * 60
 
 
+@pytest.mark.parametrize('allow_list', ['unlisted', 'listed', 'no list'])
+async def test_a_member_who_joins_a_server_left_out_gets_no_rank_role(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_list: str,
+) -> None:
+    expert = make_role(guild, EXPERT_ROLE_ID, 'Expert', position=2)
+    guild.roles = [*guild.roles, expert]
+    await link(user_db)
+    await user_db.set_inactive([(GUILD_ID, MEMBER_ID)])  # they had left
+    await user_db.enable_auto_role_update(GUILD_ID)
+    info = AsyncMock(return_value=[codeforces_user(rating=1700)])
+    monkeypatch.setattr(cf.user, 'info', info)
+    bot.access = AccessService(bot, allowed_guilds=ALLOW_LISTS[allow_list])
+
+    await cog.on_member_join(member)
+
+    # Back either way: their handle counts again if the server is listed.
+    assert await user_db.get_handles_for_guild(GUILD_ID) == [(MEMBER_ID, HANDLE)]
+    if allow_list == 'unlisted':
+        info.assert_not_awaited()
+        assert member.roles == []
+    else:
+        assert member.roles == [expert]
+
+
 async def records_from(user_db: UserDbConn, started_at: float) -> None:
     """Rank updates recorded from ``started_at``, as if this version was
     installed then.
@@ -2641,6 +2672,66 @@ async def test_a_contest_is_handled_once_in_each_server(
     # Nobody there was rated: handled, with nothing to post.
     other_channel.send.assert_not_awaited()
     assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID, OTHER_GUILD_ID}
+
+
+# ALLOWED_GUILD_IDS: one that leaves the server out, one that lists it, and
+# none, which lets the bot work everywhere.
+ALLOW_LISTS = {
+    'unlisted': frozenset({OTHER_GUILD_ID}),
+    'listed': frozenset({GUILD_ID, OTHER_GUILD_ID}),
+    'no list': frozenset(),
+}
+
+
+@pytest.mark.parametrize('allow_list', list(ALLOW_LISTS))
+async def test_a_server_left_out_gets_no_rank_update(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+    allow_list: str,
+) -> None:
+    bobby, channel = missed
+    other = other_guild()
+    await rankup_channel(user_db, other)
+    bot.guilds = [guild, other]
+    bot.access = AccessService(bot, allowed_guilds=ALLOW_LISTS[allow_list])
+
+    await type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)]))
+
+    claimed = await user_db.rank_update_claims(CONTEST_ID)
+    if allow_list == 'unlisted':
+        # No post, no role, and unclaimed, for if it is listed again.
+        channel.send.assert_not_awaited()
+        assert bobby.roles == []
+        assert claimed == {OTHER_GUILD_ID}
+    else:
+        assert f'{bobby.mention} [Bobby]' in posted_text(channel)
+        assert claimed == {GUILD_ID, OTHER_GUILD_ID}
+
+
+async def test_a_server_left_out_never_makes_the_catch_up_read_changes_again(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    missed: tuple[MagicMock, MagicMock],
+) -> None:
+    # It is never claimed, but the contest is done everywhere else.
+    _, channel = missed
+    other = other_guild()
+    await rankup_channel(user_db, other)
+    bot.guilds = [guild, other]
+    bot.access = AccessService(bot, allowed_guilds=ALLOW_LISTS['unlisted'])
+    read = bot.cf_cache.rating_changes_cache.get_rating_changes_for_contest
+
+    await cog._catch_up(NOW)
+    await cog._catch_up(NOW)  # its next run
+
+    read.assert_awaited_once_with(CONTEST_ID)
+    channel.send.assert_not_awaited()
+    assert await user_db.rank_update_claims(CONTEST_ID) == {OTHER_GUILD_ID}
 
 
 async def test_the_listener_and_the_catch_up_together_handle_it_once(

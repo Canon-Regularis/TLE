@@ -43,6 +43,7 @@ from tle.util.discord_common import NOT_ALLOWED_MESSAGE, NOT_IN_A_THREAD_MESSAGE
 
 # Real snowflakes are 64-bit, so use big ones.
 GUILD_ID = 1_100_000_000_000_000_001
+OTHER_GUILD_ID = 1_100_000_000_000_000_002
 STAFF_CHANNEL_ID = 1_200_000_000_000_000_010
 GENERAL_ID = 1_200_000_000_000_000_020  # neither the staff channel nor a starboard
 STARBOARD_ID = 1_200_000_000_000_000_030
@@ -1043,6 +1044,59 @@ async def test_a_repost_records_its_channel(
     await react(cog, GENERAL_ID)
 
     assert await reposts_of(user_db, MESSAGE_ID) == [(STAR, REPOST_ID, STARBOARD_ID)]
+
+
+# ALLOWED_GUILD_IDS: one that leaves the server out, one that lists it, and
+# none, which lets the bot work everywhere.
+ALLOW_LISTS = {
+    'unlisted': frozenset({OTHER_GUILD_ID}),
+    'listed': frozenset({GUILD_ID, OTHER_GUILD_ID}),
+    'no list': frozenset(),
+}
+
+
+@pytest.mark.usefixtures('star')
+@pytest.mark.parametrize('allow_list', list(ALLOW_LISTS))
+async def test_a_server_the_allow_list_leaves_out_gets_no_reposts(
+    cog: Starboard,
+    channels: dict[int, MagicMock],
+    user_db: UserDbConn,
+    staff_channel: AccessService,
+    allow_list: str,
+) -> None:
+    staff_channel.allowed_guilds = ALLOW_LISTS[allow_list]
+    starred(channels[GENERAL_ID], reactions=3)
+
+    await react(cog, GENERAL_ID)
+
+    reposted = await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    if allow_list == 'unlisted':
+        assert not reposted
+        channels[STARBOARD_ID].send.assert_not_awaited()
+        # Nor was the message even looked at.
+        channels[GENERAL_ID].fetch_message.assert_not_awaited()
+    else:
+        assert reposted
+        channels[STARBOARD_ID].send.assert_awaited_once()
+
+
+@pytest.mark.usefixtures('star')
+async def test_a_server_the_allow_list_leaves_out_still_loses_deleted_reposts(
+    cog: Starboard,
+    user_db: UserDbConn,
+    reposts: dict[int, AsyncMock],
+    staff_channel: AccessService,
+) -> None:
+    # Upkeep: a deleted message doesn't stay reposted.
+    staff_channel.allowed_guilds = ALLOW_LISTS['unlisted']
+    await user_db.add_starboard_message(
+        MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
+    )
+
+    await deleted(cog, MESSAGE_ID)
+
+    reposts[REPOST_ID].assert_awaited_once_with()
+    assert await reposts_of(user_db, MESSAGE_ID) == []
 
 
 @pytest.mark.usefixtures('star')

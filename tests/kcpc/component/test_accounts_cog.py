@@ -17,6 +17,7 @@ import itertools
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 
@@ -2199,6 +2200,44 @@ async def test_the_refresh_job_refreshes_the_accounts_of_the_bots_guilds_members
         'OtherCoder',
     }
     assert await repo.snapshot('atcoder', 'FakeAtCoder') is not None
+
+
+async def test_the_refresh_job_leaves_out_a_guild_the_allow_list_leaves_out(
+    bot: KcpcBot,
+    services: KcpcServices,
+    user_db: UserDbConn,
+    repo: AccountRepo,
+    atcoder: FakeAtCoder,
+    codeforces: FakeCodeforces,
+) -> None:
+    # The bot is in both, but ALLOWED_GUILD_IDS lists only GUILD.
+    first, second = Server(GUILD), Server(OTHER_GUILD)
+    first.add_member(MEMBER)
+    second.add_member(OTHER_MEMBER)
+    bot.test_guilds = [first.guild, second.guild]
+    bot.access = SimpleNamespace(  # type: ignore[attr-defined]
+        guild_allowed=lambda guild_id: guild_id == GUILD
+    )
+    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.set_handle(OTHER_MEMBER, OTHER_GUILD, 'OtherCoder')
+    await repo.link(
+        LinkedAccount(
+            OTHER_GUILD,
+            OTHER_MEMBER,
+            'atcoder',
+            'OtherAtCoder',
+            'affiliation-token',
+            NOW,
+        )
+    )
+    codeforces.add('FakeCoder')
+    codeforces.add('OtherCoder', 1300)
+    atcoder.add('OtherAtCoder')
+
+    await services.scheduler.run_slot(REFRESH_JOB)
+
+    assert codeforces.asked == [['FakeCoder']]
+    assert atcoder.fetched == []
 
 
 async def test_the_purge_job_deletes_expired_tokens(
