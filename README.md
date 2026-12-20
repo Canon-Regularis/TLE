@@ -123,13 +123,17 @@ everything.
   asks Codeforces whether the member has submitted to the contest. After 5
   minutes the contest starts for those who joined, and pings only them. A
   member leaves with the Leave button under the sign-up or under the start,
-  or with `;ratedvc leave`, until the contest ends; when the last one leaves,
-  the contest ends. The buttons follow who may use `ratedvc` (Join) and
+  or with `;ratedvc leave`, until the contest ends. Leaving costs nothing
+  until the contest's first standings, posted within 5 minutes of its start;
+  when the last one leaves then, the contest ends. After, the contest still
+  rates a member who leaves, on what they had sent when they left; they
+  can't join another until it ends, and when everyone has left, it ends
+  within 5 minutes and rates them. The buttons follow who may use `ratedvc` (Join) and
   `ratedvc leave` (Leave), and whether this server switched them off. A
   restart drops an open sign-up, so post it again; contests that have
   started go on, but the Leave button under their start stops working, so
   leave with `;ratedvc leave`. Moderators take a member out with
-  `;_unregistervc`.
+  `;_unregistervc`, at any time, so that the contest doesn't rate them.
   The bot scores each member from their own virtual submissions, by
   Codeforces' rules, so it takes only contests in Codeforces or ICPC format.
   Members start the contest on Codeforces as a virtual contest, on their
