@@ -407,17 +407,30 @@ class TestCfUserCache:
 class TestChallenge:
     async def test_new_challenge(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        rc = await user_db.new_challenge('user1', 1000.0, prob, 100)
+        rc = await user_db.new_challenge(
+            'user1', 1000.0, prob, 100, guild_id=None, handle=None
+        )
         assert rc == 1
 
     async def test_check_challenge(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge('user1', 1000.0, prob, 100)
+        await user_db.new_challenge(
+            'user1', 1000.0, prob, 100, guild_id=None, handle=None
+        )
         result = await user_db.check_challenge('user1')
         assert result is not None
-        c_id, issue_time, name, contest_id, p_index, delta = result
-        assert name == 'Test Problem'
-        assert delta == 100
+        assert result.problem_name == 'Test Problem'
+        assert result.rating_delta == 100
+        assert (result.contest_id, result.p_index) == (1, 'A')
+        assert (result.guild_id, result.handle) == (None, None)
+
+    async def test_a_challenge_keeps_its_server_and_handle(self, user_db, make_problem):
+        prob = make_problem(name='Test Problem', contestId=1, index='A')
+        await user_db.new_challenge(
+            'user1', 1000.0, prob, 100, guild_id=7, handle='Given'
+        )
+        result = await user_db.check_challenge('user1')
+        assert (result.guild_id, result.handle) == (7, 'Given')
 
     async def test_check_challenge_none(self, user_db):
         result = await user_db.check_challenge('nonexistent')
@@ -425,15 +438,21 @@ class TestChallenge:
 
     async def test_double_challenge_fails(self, user_db, make_problem):
         prob = make_problem(name='Problem 1', contestId=1, index='A')
-        rc1 = await user_db.new_challenge('user1', 1000.0, prob, 100)
+        rc1 = await user_db.new_challenge(
+            'user1', 1000.0, prob, 100, guild_id=None, handle=None
+        )
         assert rc1 == 1
         prob2 = make_problem(name='Problem 2', contestId=2, index='B')
-        rc2 = await user_db.new_challenge('user1', 2000.0, prob2, 200)
+        rc2 = await user_db.new_challenge(
+            'user1', 2000.0, prob2, 200, guild_id=None, handle=None
+        )
         assert rc2 == 0
 
     async def test_complete_challenge(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge('user1', 1000.0, prob, 100)
+        await user_db.new_challenge(
+            'user1', 1000.0, prob, 100, guild_id=None, handle=None
+        )
         result = await user_db.check_challenge('user1')
         c_id = result[0]
         rc = await user_db.complete_challenge('user1', c_id, 2000.0, 100)
@@ -444,7 +463,9 @@ class TestChallenge:
 
     async def test_skip_challenge(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge('user1', 1000.0, prob, 100)
+        await user_db.new_challenge(
+            'user1', 1000.0, prob, 100, guild_id=None, handle=None
+        )
         result = await user_db.check_challenge('user1')
         c_id = result[0]
         rc = await user_db.skip_challenge('user1', c_id, Gitgud.NOGUD)
@@ -452,13 +473,17 @@ class TestChallenge:
 
     async def test_get_gudgitters(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge('user1', 1000.0, prob, 100)
+        await user_db.new_challenge(
+            'user1', 1000.0, prob, 100, guild_id=None, handle=None
+        )
         gudgitters = await user_db.get_gudgitters()
         assert len(gudgitters) >= 1
 
     async def test_gitlog(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge('user1', 1000.0, prob, 100)
+        await user_db.new_challenge(
+            'user1', 1000.0, prob, 100, guild_id=None, handle=None
+        )
         result = await user_db.check_challenge('user1')
         c_id = result[0]
         await user_db.complete_challenge('user1', c_id, 2000.0, 100)
@@ -478,8 +503,26 @@ class TestDuel:
 
     async def test_a_challenge_expires_after_its_time(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
-        other = await user_db.create_duel(3, 4, 2000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
+        other = await user_db.create_duel(
+            3,
+            4,
+            2000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         await user_db.start_duel(other, 2100.0)
 
         assert [tuple(row) for row in await user_db.get_pending_duels()] == [
@@ -490,7 +533,16 @@ class TestDuel:
         self, user_db, make_problem
     ):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         assert await user_db.offer_draw(duel_id, 1) == 0  # still pending
         await user_db.start_duel(duel_id, 1100.0)
 
@@ -500,43 +552,128 @@ class TestDuel:
 
     async def test_create_duel(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         assert duel_id is not None
         assert duel_id > 0
 
+    async def test_a_duel_keeps_its_server_and_handles(self, user_db, make_problem):
+        prob = make_problem(name='Duel Problem', contestId=1, index='A')
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=7,
+            challenger_handle='One',
+            challengee_handle='Two',
+        )
+        assert (await user_db.check_duel_accept(2)).guild_id == 7
+        await user_db.start_duel(duel_id, 1100.0)
+        ongoing = await user_db.check_duel_complete(1)
+        assert (
+            ongoing.guild_id,
+            ongoing.challenger_handle,
+            ongoing.challengee_handle,
+        ) == (7, 'One', 'Two')
+        assert (await user_db.check_duel_draw(2)).guild_id == 7
+
     async def test_check_duel_challenge(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         result = await user_db.check_duel_challenge(1)
         assert result is not None
 
     async def test_check_duel_accept(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         result = await user_db.check_duel_accept(2)
         assert result is not None
 
     async def test_check_duel_decline(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         result = await user_db.check_duel_decline(2)
         assert result is not None
 
     async def test_check_duel_withdraw(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         result = await user_db.check_duel_withdraw(1)
         assert result is not None
 
     async def test_start_duel(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         rc = await user_db.start_duel(duel_id, 2000.0)
         assert rc == 1
 
     async def test_cancel_duel(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         rc = await user_db.cancel_duel(duel_id, Duel.DECLINED)
         assert rc == 1
 
@@ -544,7 +681,16 @@ class TestDuel:
         await user_db.register_duelist(1)
         await user_db.register_duelist(2)
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         await user_db.start_duel(duel_id, 2000.0)
         rc = await user_db.complete_duel(
             duel_id,
@@ -561,7 +707,16 @@ class TestDuel:
         await user_db.register_duelist(1)
         await user_db.register_duelist(2)
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         await user_db.start_duel(duel_id, 2000.0)
         rc = await user_db.complete_duel(
             duel_id,
@@ -573,7 +728,16 @@ class TestDuel:
 
     async def test_invalidate_duel(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         await user_db.start_duel(duel_id, 2000.0)
         rc = await user_db.invalidate_duel(duel_id)
         assert rc == 1
@@ -594,7 +758,16 @@ class TestDuel:
         await user_db.register_duelist(1)
         await user_db.register_duelist(2)
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         await user_db.start_duel(duel_id, 2000.0)
         await user_db.complete_duel(
             duel_id,
@@ -612,7 +785,16 @@ class TestDuel:
         await user_db.register_duelist(1)
         await user_db.register_duelist(2)
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         await user_db.start_duel(duel_id, 2000.0)
         await user_db.complete_duel(
             duel_id,
@@ -630,7 +812,16 @@ class TestDuel:
         await user_db.register_duelist(1)
         await user_db.register_duelist(2)
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         await user_db.start_duel(duel_id, 2000.0)
         await user_db.complete_duel(
             duel_id,
@@ -648,7 +839,16 @@ class TestDuel:
         await user_db.register_duelist(1)
         await user_db.register_duelist(2)
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
-        duel_id = await user_db.create_duel(1, 2, 1000.0, prob, DuelType.OFFICIAL)
+        duel_id = await user_db.create_duel(
+            1,
+            2,
+            1000.0,
+            prob,
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
         await user_db.start_duel(duel_id, 2000.0)
         await user_db.complete_duel(
             duel_id,
@@ -1031,21 +1231,32 @@ async def rows(user_db, query, params=()):
 
 async def open_duel(user_db, make_problem, challenger, challengee):
     return await user_db.create_duel(
-        challenger, challengee, 1000.0, make_problem(), DuelType.OFFICIAL
+        challenger,
+        challengee,
+        1000.0,
+        make_problem(),
+        DuelType.OFFICIAL,
+        guild_id=None,
+        challenger_handle=None,
+        challengee_handle=None,
     )
 
 
 class TestFailureLeavesNoTrace:
     async def test_new_challenge(self, user_db, make_problem):
         async def change():
-            await user_db.new_challenge('user1', 1000.0, make_problem(), 100)
+            await user_db.new_challenge(
+                'user1', 1000.0, make_problem(), 100, guild_id=None, handle=None
+            )
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 4
         assert (await user_db.check_challenge('user1'))[2] == make_problem().name
 
     @pytest.mark.parametrize('end', ['complete', 'skip'])
     async def test_ending_a_challenge(self, user_db, make_problem, end):
-        await user_db.new_challenge('user1', 1000.0, make_problem(), 100)
+        await user_db.new_challenge(
+            'user1', 1000.0, make_problem(), 100, guild_id=None, handle=None
+        )
         (challenge_id, *_) = await user_db.check_challenge('user1')
 
         async def change():

@@ -406,8 +406,6 @@ class StoppedError(Exception):
         (Codeforces, 'stalk'),
         (Codeforces, 'mashup'),
         (Codeforces, 'gitgud'),
-        (Codeforces, 'gotgud'),
-        (Codeforces, 'nogud'),
         (Codeforces, 'vc'),
         (Codeforces, 'fullsolve'),
         (Codeforces, 'teamrate'),

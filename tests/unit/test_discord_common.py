@@ -1412,3 +1412,152 @@ class TestBotWorksIn:
         bot.access = AccessService(bot, allowed_guilds=allowed)
 
         assert discord_common.bot_works_in(bot, guild_id) is works
+
+
+def _not_found() -> discord.NotFound:
+    return discord.NotFound(SimpleNamespace(status=404, reason='Not Found'), 'gone')
+
+
+class TestElsewhereRefusal:
+    """Where something given in a server, such as a gitgud challenge or a
+    duel, may be acted on.
+    """
+
+    HERE, THERE = 1, 2
+
+    MEMBER, LEFT = 10, 11
+
+    def bot(
+        self,
+        *,
+        in_there: bool = True,
+        allowed: frozenset[int] = frozenset(),
+        loaded: frozenset[int] = frozenset({10}),
+        fetched: BaseException | None = None,
+    ):
+        """The bot is in HERE and, unless not ``in_there``, in THERE, whose
+        members are MEMBER. It has loaded the members ``loaded``; Discord,
+        asked about another, says it isn't one, or fails with ``fetched``.
+        """
+        members = {self.MEMBER: object()}
+
+        async def fetch_member(user_id: int) -> object:
+            if fetched is not None:
+                raise fetched
+            if user_id not in members:
+                raise _not_found()
+            return members[user_id]
+
+        def guild(name: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                name=name,
+                get_member=lambda user_id: (
+                    members.get(user_id) if user_id in loaded else None
+                ),
+                fetch_member=AsyncMock(side_effect=fetch_member),
+            )
+
+        guilds = {self.HERE: guild('Here')}
+        if in_there:
+            guilds[self.THERE] = guild('The *Far* Club')
+        bot: Any = SimpleNamespace(get_guild=guilds.get)
+        bot.access = AccessService(bot, allowed_guilds=allowed)
+        return bot
+
+    async def test_in_its_own_server(self) -> None:
+        assert (
+            await discord_common.elsewhere_refusal(
+                self.bot(), self.THERE, self.THERE, 'It', user_id=self.MEMBER
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize(
+        'allowed', [frozenset(), frozenset({1, 2})], ids=['no list', 'listed']
+    )
+    async def test_not_in_another_while_the_bot_works_there(
+        self, allowed: frozenset[int]
+    ) -> None:
+        bot = self.bot(allowed=allowed)
+
+        refusal = await discord_common.elsewhere_refusal(
+            bot, self.THERE, self.HERE, 'Your duel', user_id=self.MEMBER
+        )
+
+        assert refusal == (
+            r'Your duel was given in **The \*Far\* Club**. Use the command there.'
+        )
+        bot.get_guild(self.THERE).fetch_member.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        'bot_kwargs',
+        [{'in_there': False}, {'allowed': frozenset({1})}],
+        ids=['left', 'unlisted'],
+    )
+    async def test_anywhere_once_the_bot_no_longer_works_there(
+        self, bot_kwargs: dict[str, Any]
+    ) -> None:
+        bot = self.bot(**bot_kwargs)
+
+        assert (
+            await discord_common.elsewhere_refusal(
+                bot, self.THERE, self.HERE, 'It', user_id=self.MEMBER
+            )
+            is None
+        )
+        assert await discord_common.origin_works(bot, self.THERE, self.MEMBER) is False
+
+    async def test_anywhere_if_given_before_servers_were_kept(self) -> None:
+        bot = self.bot()
+
+        assert (
+            await discord_common.elsewhere_refusal(
+                bot, None, self.HERE, 'It', user_id=self.MEMBER
+            )
+            is None
+        )
+        assert await discord_common.origin_works(bot, None, self.MEMBER) is False
+        assert await discord_common.origin_works(bot, self.THERE, self.MEMBER) is True
+
+    async def test_anywhere_for_a_member_who_left_it(self) -> None:
+        bot = self.bot()
+
+        assert (
+            await discord_common.elsewhere_refusal(
+                bot, self.THERE, self.HERE, 'It', user_id=self.LEFT
+            )
+            is None
+        )
+        assert await discord_common.origin_works(bot, self.THERE, self.LEFT) is False
+        bot.get_guild(self.THERE).fetch_member.assert_awaited_with(self.LEFT)
+
+    async def test_not_in_another_for_a_member_not_loaded_yet(self) -> None:
+        """Just after a restart, the bot may not have loaded a server's
+        members, so it asks Discord about one it hasn't.
+        """
+        bot = self.bot(loaded=frozenset())
+
+        assert await discord_common.elsewhere_refusal(
+            bot, self.THERE, self.HERE, 'It', user_id=self.MEMBER
+        ) == (r'It was given in **The \*Far\* Club**. Use the command there.')
+        assert await discord_common.origin_works(bot, self.THERE, self.MEMBER) is True
+
+    @pytest.mark.parametrize(
+        'fetched',
+        [
+            discord.HTTPException(
+                SimpleNamespace(status=503, reason='Unavailable'), 'down'
+            ),
+            discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'no'),
+        ],
+        ids=['Discord down', 'refused'],
+    )
+    async def test_not_in_another_when_discord_cannot_say(
+        self, fetched: BaseException
+    ) -> None:
+        bot = self.bot(fetched=fetched)
+
+        assert await discord_common.elsewhere_refusal(
+            bot, self.THERE, self.HERE, 'It', user_id=self.LEFT
+        ) == (r'It was given in **The \*Far\* Club**. Use the command there.')
+        assert await discord_common.origin_works(bot, self.THERE, self.LEFT) is True

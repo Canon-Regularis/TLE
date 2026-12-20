@@ -390,7 +390,16 @@ def cases(sizes: Sizes) -> list[Case]:
     async def challenge_after(c: Connections) -> None:
         await rolled_back(
             c.user.database,
-            lambda: c.user.create_duel(member, member + 1, 0.0, _PROBLEM, 1),
+            lambda: c.user.create_duel(
+                member,
+                member + 1,
+                0.0,
+                _PROBLEM,
+                1,
+                guild_id=1,
+                challenger_handle='a',
+                challengee_handle='b',
+            ),
         )
 
     async def cache_one_by_one(c: Connections) -> None:

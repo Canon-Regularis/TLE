@@ -368,6 +368,8 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         ('at version 5', user_migrations.MIGRATIONS[:6], 5),
         # The two tables of rank updates, and when they began.
         ('at version 6', user_migrations.MIGRATIONS[:7], 7),
+        # A look for each of the 5 columns of challenges and duels, each added.
+        ('at version 7', user_migrations.MIGRATIONS[:8], 14),
     ],
     ids=[
         '1 on an old file',
@@ -378,6 +380,7 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         '5',
         '6',
         '7',
+        '8',
     ],
 )
 async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
@@ -459,6 +462,37 @@ async def test_pending_challenges_get_the_expiry_they_had(tmp_path: Path) -> Non
         ).fetchall()
     # The 5 minutes a challenge had; nothing for the others.
     assert rows == [(0, 1300.0, None), (4, None, None), (5, None, None)]
+
+
+async def test_challenges_and_duels_given_before_keep_no_server_or_handle(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / 'user.db'
+    load(USER_DB_BEFORE_VERSIONS, path)
+    db = await bare(path)
+    try:
+        await migrate(db, user_migrations.MIGRATIONS[:7])
+        await db.execute(
+            'INSERT INTO challenge (user_id, issue_time, problem_name, contest_id,'
+            " p_index, rating_delta, status) VALUES ('1', 1000, 'A', 1, 'A', 0, 1)"
+        )
+        await db.execute(
+            'INSERT INTO duel (challenger, challengee, issue_time, status)'
+            ' VALUES (1, 2, 1000, 4)'
+        )
+    finally:
+        await db.close()
+
+    await open_and_close(UserDbConn(str(path)))
+
+    with closing(sqlite3.connect(path)) as conn:
+        challenge = conn.execute('SELECT guild_id, handle FROM challenge').fetchall()
+        duels = conn.execute(
+            'SELECT guild_id, challenger_handle, challengee_handle FROM duel'
+        ).fetchall()
+    # Judged as before, with the handle linked where it is claimed.
+    assert challenge == [(None, None)]
+    assert duels == [(None, None, None)]
 
 
 async def test_rated_vcs_finished_before_are_never_posted(tmp_path: Path) -> None:

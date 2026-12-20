@@ -6,6 +6,7 @@ We skip anything that depends on discord globals, bot state, or discord.ext.comm
 import json
 import logging
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +25,7 @@ from tle.util.codeforces_common import (
     parse_rating,
     parse_tags,
     pretty_time_format,
+    submissions_following_renames,
     time_format,
 )
 
@@ -388,3 +390,56 @@ class TestLoadContestWriters:
             _load_contest_writers()
 
         assert caplog.messages == []
+
+
+class TestSubmissionsFollowingRenames:
+    """A handle kept since a challenge or duel was given is asked under the
+    account's new handle once Codeforces no longer knows it.
+    """
+
+    @pytest.fixture
+    def asked(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        asked: list[str] = []
+        current = {'NewName': ['a submission'], 'Same': ['hers']}
+
+        async def status(*, handle: str) -> list[str]:
+            asked.append(handle)
+            if handle not in current:
+                raise cf.HandleNotFoundError('handle: not found', handle)
+            return current[handle]
+
+        async def resolve_redirects(
+            handles: list[str], skip_filter: bool = False
+        ) -> dict[str, object]:
+            assert skip_filter
+            renames = {'OldName': 'NewName', 'Stuck': 'Stuck'}
+            return {
+                handle: SimpleNamespace(handle=renames[handle])
+                for handle in handles
+                if handle in renames
+            }
+
+        monkeypatch.setattr(cf.user, 'status', status)
+        monkeypatch.setattr(cf, 'resolve_redirects', resolve_redirects)
+        return asked
+
+    async def test_a_handle_still_known_is_asked_once(self, asked: list[str]) -> None:
+        assert await submissions_following_renames('Same') == ('Same', ['hers'])
+        assert asked == ['Same']
+
+    async def test_a_renamed_account_is_asked_under_its_new_handle(
+        self, asked: list[str]
+    ) -> None:
+        assert await submissions_following_renames('OldName') == (
+            'NewName',
+            ['a submission'],
+        )
+        assert asked == ['OldName', 'NewName']
+
+    @pytest.mark.parametrize('handle', ['Gone', 'Stuck'])
+    async def test_a_handle_with_no_account_or_no_new_name_is_still_not_found(
+        self, asked: list[str], handle: str
+    ) -> None:
+        with pytest.raises(cf.HandleNotFoundError):
+            await submissions_following_renames(handle)
+        assert asked == [handle]

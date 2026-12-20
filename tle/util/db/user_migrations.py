@@ -52,7 +52,7 @@ async def _adopt_the_schema(db: Database) -> None:
             title_photo         TEXT
         )
     """)
-    # TODO: Make duel tables guild-aware.
+    # The server of each duel, and its handles: migration 8.
     await db.execute("""
         CREATE TABLE IF NOT EXISTS duelist(
             "user_id"  INTEGER PRIMARY KEY NOT NULL,
@@ -489,6 +489,26 @@ async def _record_the_rank_updates_of_each_server(db: Database) -> None:
     )
 
 
+async def _keep_the_server_and_handles_of_challenges_and_duels(
+    db: Database,
+) -> None:
+    """The server each gitgud challenge and duel was given in, and the handles
+    it is judged with, so that a member's handle in another server never
+    decides it. Those given before keep NULL.
+    """
+    columns = (
+        ('challenge', 'guild_id', 'INTEGER'),
+        ('challenge', 'handle', 'TEXT'),
+        ('duel', 'guild_id', 'INTEGER'),
+        ('duel', 'challenger_handle', 'TEXT'),
+        ('duel', 'challengee_handle', 'TEXT'),
+    )
+    for table, column, kind in columns:
+        # Unless it is there already: a file's migrations can run again.
+        if not await _has_column(db, table, column):
+            await db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {kind}')
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
@@ -508,5 +528,10 @@ MIGRATIONS: tuple[Migration, ...] = (
         7,
         'record the rank updates of each server',
         _record_the_rank_updates_of_each_server,
+    ),
+    Migration(
+        8,
+        'keep the server and handles of challenges and duels',
+        _keep_the_server_and_handles_of_challenges_and_duels,
     ),
 )

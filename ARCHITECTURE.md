@@ -234,10 +234,15 @@ Traps.
 
 Each duel stores when its challenge expires and who offered a draw (migration 4), so a
 restart keeps both. When the duel cog loads, it expires the challenges whose time ran
-out and times the others; their buttons are gone, but their commands work. Duels are
-shared by every server, so a duel command looks up everything that can be missing,
-members, handles and the problem, before it writes, and shows someone who isn't a
-member by the handle they linked in the server, else by their ID.
+out and times the others; their buttons are gone, but their commands work. Duel
+ratings are shared by every server, so a duel command looks up everything that can be
+missing, members, handles and the problem, before it writes, and shows someone who
+isn't a member by the handle they linked in the server, else by their ID. Each gitgud
+challenge and duel also stores the server it was given in and the handles it is
+judged with (migration 8); `discord_common.elsewhere_refusal` says where it may be
+acted on, asking Discord about a member missing from the bot's list of that server's
+members, which may not have loaded yet, and `cf_common.submissions_following_renames`
+follows a stored handle that Codeforces renamed.
 
 A rated virtual contest's sign-up lives in the contests cog's memory, one open per
 server, so a restart drops it; a contest that has started is in `user.db`, and after a
@@ -318,6 +323,7 @@ which each of the three link paths reports.
 | The admin, moderator and trusted roles are chosen in each server, by ID; a name in `.env` counts only while exactly one role has it (#58) | Any role named after `TLE_ADMIN` made its members admins, so a member who could create roles could make themselves one, /access included | `.env` applies where no role is chosen. Choosing one needs Manage Server, not the admin role alone. A chosen role that can't be read gives the level to nobody, and while a server's settings are broken no role gives any, so only Manage Server can repair them. A row with staff roles is of version 2, so a bot from before them finds it broken rather than ignoring them. KCPC reads the choices through `discord_common`, as it may not import `tle.access` |
 | Background work asks `discord_common.bot_works_in` for each server: the starboard, TLE's reminders, rank roles on joining and rank updates, KCPC's algo, weekly and results jobs, its account refresh and workshop calendar sync, and every KCPC post, in `DiscordPublisher.publish` and before a resend (#60) | An unlisted server kept getting reminders, rank roles, reposts and KCPC posts, and used Codeforces quota, and its admins couldn't turn any of it off, as their commands were refused | One function, which KCPC can import, as it may not import the access service. A KCPC post there is refused as if its feature were off, and a stuck one is given up. Settings are kept, so it all starts again if the server is listed and the bot restarts. Upkeep that posts nothing, such as handle status and removing the repost of a deleted message, carries on, and a rated virtual contest already running finishes, as nobody there could stop it. The rank update's catch-up counts only listed servers, or it would read a contest's rating changes again on every run |
 | A Codeforces sign-in links nothing until the browser that signed in presses Link on a page naming the Discord account, by its username first, and the server, with a token in its form and in an HttpOnly, SameSite=Strict cookie (#59) | The callback linked whatever account signed in to the member who started it, so a member could forward their link and get someone else's account, and the Trusted role with it | Before the answer the member hears at most that the sign-in failed, never which account signed in, so a forwarder never learns who it was. Link also needs a box ticked that says that Discord account is theirs, and links only if the member still has no handle, checked in the same transaction as the write. The page works for 5 minutes after signing in. `;handle set` and KCPC's link forget a member's sign-ins. The cookie is Secure only when the redirect URI is https, and a proxy must pass `/confirm` on as well as `/callback` |
+| A gitgud challenge and a duel are judged with the handles and server stored when given, by solves of their exact problem sent once they began (#61) | A member with a second account linked in another server could claim points or win a duel with problems it solved long ago, and a same-named problem in another contest counted | They are acted on only in their own server while the member can act there (the bot works there and they are a member), then anywhere, so that none gets stuck; decline and withdraw work anywhere. A stored handle Codeforces no longer knows is followed to the account's new one. Those given before keep no server or handle, so are judged with the handle linked where they are claimed, but by the same time and problem rules. Ratings and points stay shared |
 | A problem is one per contest and index, but solved by its name (#30) | Problems of one name in different contests are different, and the list kept only one of each name | A member who solved one problem of a name isn't offered another of it: never a solved problem, at the cost of a few unsolved ones |
 | Marking who left skips a server that is unavailable or not chunked, and refuses to mark at least 10 handles, and more than half, inactive at once (#27) | A member list that only partly loaded makes members who are there look gone | `mark_active_members` reactivates and deactivates in one transaction; only `/_updatestatus force:true` passes the limit |
 
@@ -518,7 +524,7 @@ open.
 
 | Task | Waits for |
 | --- | --- |
-| Duels and gitgud per server | Migrations for `user.db`; a rule to split existing rows |
+| Duels and gitgud per server: their lists, ratings and points | A rule to split existing rows; each now records its server (#61), but those before don't |
 | One type for user IDs in `user.db` | Migrations for `user.db` |
 | One reminder system and one results system | A choice: TLE's `;remind` and `;roleupdate publish` overlap with KCPC |
 | Fewer ways to link Codeforces | A choice between `/link codeforces`, `/handle identify` and `;handle set` |
