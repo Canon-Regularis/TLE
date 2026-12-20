@@ -234,7 +234,14 @@ async def add_duel(
     after ``start`` and won by its challenger.
     """
     duelid = await user_db.create_duel(
-        challenger, challengee, time.time(), problem, DuelType.OFFICIAL
+        challenger,
+        challengee,
+        time.time(),
+        problem,
+        DuelType.OFFICIAL,
+        guild_id=None,
+        challenger_handle=None,
+        challengee_handle=None,
     )
     assert duelid is not None
     if status is Duel.PENDING:
@@ -1069,6 +1076,23 @@ async def test_a_challenge_falls_back_to_the_hardest_easier_problem(
     assert cache.reads == 1
 
 
+async def test_a_challenge_keeps_its_server_and_the_handles_linked_there(
+    cog: Dueling,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    status: AsyncMock,
+    offer: Callable[..., CountingProblemCache],
+) -> None:
+    offer(1600)
+
+    await challenge_bob(cog, make_ctx(members[ALICE]), '1600')
+
+    row = await user_db.database.fetchone(
+        'SELECT guild_id, challenger_handle, challengee_handle FROM duel'
+    )
+    assert row is not None and tuple(row) == (GUILD_ID, 'alice', 'bob')
+
+
 @pytest.mark.parametrize('ratings', [(), (None,), (1700, 3500), (800, 1600)], ids=str)
 async def test_a_challenge_without_a_problem_says_so(
     cog: Dueling,
@@ -1454,7 +1478,9 @@ async def test_complete_judges_each_by_their_handle(
     duelid = await add_duel(user_db, problem, ALICE, other, Duel.ONGOING)
     await make_it_so(situation, bot, user_db, guild)
     status.side_effect = lambda handle: (
-        [solved(make_submission, problem, 2_000_000)] if handle == 'alice' else []
+        [solved(make_submission, problem, int(time.time()) + 60)]
+        if handle == 'alice'
+        else []
     )
     ctx = make_context(bot, members[ALICE], [], slash=False)
 
@@ -1865,7 +1891,9 @@ async def test_no_flow_looks_anything_up_after_it_writes(
         if flow == 'accept a draw':
             await user_db.offer_draw(duelid, BOB)
     status.side_effect = lambda handle: (
-        [solved(make_submission, problem, 2_000_000)] if handle == 'alice' else []
+        [solved(make_submission, problem, int(time.time()) + 60)]
+        if handle == 'alice'
+        else []
     )
     writes = request.getfixturevalue('lookups_after_writes_fail')
     ctx = make_context(bot, members[ALICE], [], slash=False)
@@ -2139,3 +2167,571 @@ def test_a_duel_s_problem_is_the_one_of_its_contest_among_those_of_one_name() ->
     assert duel._duel_problem(bot, 'Lost', 5, 'C') == cf.Problem(
         5, None, 'C', 'Lost', 'PROGRAMMING', None, None, []
     )
+
+
+# A duel is judged as it was given: in its server, with its handles, by
+# solves sent once it began.
+
+THERE = 'Far *Club*'  # the name of OTHER_GUILD_ID, where some duels are given
+
+
+def run_in(bot: DuelBot, situation: str, left: int = ALICE) -> None:
+    """The bot is in both servers and works in both, unless ``situation``
+    says it left OTHER_GUILD_ID or ALLOWED_GUILD_IDS leaves it out; everyone
+    is a member of both, unless ``left`` left OTHER_GUILD_ID.
+    """
+    everyone = {user_id: object() for user_id in NAMES}
+
+    def member(user_id: int) -> object | None:
+        return None if situation == 'member left' and user_id == left else object()
+
+    async def fetch_member(user_id: int) -> object:
+        # Discord, asked about a member the bot hasn't loaded.
+        found = member(user_id)
+        if found is None:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason='Not Found'), 'Unknown Member'
+            )
+        return found
+
+    there = SimpleNamespace(name=THERE, get_member=member, fetch_member=fetch_member)
+    here = SimpleNamespace(name='Club', get_member=everyone.get)
+    guilds = {GUILD_ID: here, OTHER_GUILD_ID: there}
+    if situation == 'left':
+        del guilds[OTHER_GUILD_ID]
+    bot.get_guild = guilds.get  # type: ignore[method-assign]
+    if situation == 'unlisted':
+        bot.access.allowed_guilds = frozenset({GUILD_ID})
+
+
+async def given_duel(
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    challenger: int,
+    challengee: int,
+    status: Duel,
+    *,
+    guild_id: int,
+    handles: tuple[str, str] = ('alice', 'bob'),
+    start: float | None = None,
+) -> int:
+    """A duel given in ``guild_id`` with ``handles``: pending, or ongoing
+    since ``start``.
+    """
+    duelid = await user_db.create_duel(
+        challenger,
+        challengee,
+        time.time(),
+        problem,
+        DuelType.OFFICIAL,
+        guild_id=guild_id,
+        challenger_handle=handles[0],
+        challengee_handle=handles[1],
+    )
+    if status is Duel.ONGOING:
+        await user_db.start_duel(duelid, time.time() if start is None else start)
+    return duelid
+
+
+@pytest.mark.parametrize(
+    ('flow', 'what'),
+    [
+        ('complete', 'Your duel'),
+        ('draw', 'Your duel'),
+        ('invalidate', 'Your duel'),
+        ('_invalidate', f"<@{ALICE}>'s duel"),
+        ('accept', 'This challenge'),
+    ],
+)
+async def test_a_duel_is_refused_in_another_server_and_names_its_own(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    flow: str,
+    what: str,
+) -> None:
+    run_in(bot, 'works')
+    if flow == 'accept':
+        duelid = await given_duel(
+            user_db, problem, BOB, ALICE, Duel.PENDING, guild_id=OTHER_GUILD_ID
+        )
+        before = Duel.PENDING
+    else:
+        duelid = await given_duel(
+            user_db,
+            problem,
+            ALICE,
+            BOB,
+            Duel.ONGOING,
+            guild_id=OTHER_GUILD_ID,
+            start=time.time() - 3600 if flow == 'draw' else None,
+        )
+        before = Duel.ONGOING
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    with pytest.raises(DuelCogError) as refused:
+        if flow == '_invalidate':
+            await type(cog)._invalidate.callback(cog, ctx, members[ALICE])
+        else:
+            await getattr(type(cog), flow).callback(cog, ctx)
+
+    assert str(refused.value) == (
+        f'{what} was given in **Far \\*Club\\***. Use the command there.'
+    )
+    status.assert_not_awaited()
+    assert await status_of(user_db, duelid) is before
+    row = await user_db.database.fetchone(
+        'SELECT draw_offered_by FROM duel WHERE id = ?', (duelid,)
+    )
+    assert row is not None and row[0] is None
+    send = ctx.send
+    assert isinstance(send, AsyncMock)
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ('flow', 'author', 'ended'),
+    [('decline', ALICE, Duel.DECLINED), ('withdraw', BOB, Duel.WITHDRAWN)],
+)
+async def test_a_challenge_can_be_declined_or_withdrawn_anywhere(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    flow: str,
+    author: int,
+    ended: Duel,
+) -> None:
+    run_in(bot, 'works')
+    duelid = await given_duel(
+        user_db, problem, BOB, ALICE, Duel.PENDING, guild_id=OTHER_GUILD_ID
+    )
+    ctx = make_context(bot, members[author], [], slash=False)
+
+    await getattr(type(cog), flow).callback(cog, ctx)
+
+    assert await status_of(user_db, duelid) is ended
+
+
+@pytest.mark.parametrize('situation', ['left', 'unlisted', 'member left', 'here'])
+async def test_a_duel_is_judged_with_the_handles_it_was_given_with(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    make_submission: Any,
+    situation: str,
+) -> None:
+    # Ended where it was given, or anywhere once the bot no longer works
+    # there; always with the handles it was given with, not those linked now.
+    run_in(bot, 'works' if situation == 'here' else situation)
+    duelid = await given_duel(
+        user_db,
+        problem,
+        ALICE,
+        BOB,
+        Duel.ONGOING,
+        guild_id=GUILD_ID if situation == 'here' else OTHER_GUILD_ID,
+        handles=('Al', 'Bo'),
+        start=10_000,
+    )
+    status.side_effect = lambda handle: (
+        [solved(make_submission, problem, 10_100)] if handle in ('Al', 'alice') else []
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).complete.callback(cog, ctx)
+
+    assert [call.kwargs['handle'] for call in status.await_args_list] == ['Al', 'Bo']
+    assert await status_of(user_db, duelid) is Duel.COMPLETE
+    row = await user_db.database.fetchone(
+        'SELECT winner FROM duel WHERE id = ?', (duelid,)
+    )
+    assert row is not None and row[0] == Winner.CHALLENGER
+
+
+async def test_a_duel_kept_handles_needs_none_linked_where_it_ends(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    make_submission: Any,
+) -> None:
+    # Alice challenged Xavier in OTHER_GUILD_ID and left it. Here, Xavier has
+    # no handle linked, and two elsewhere.
+    await user_db.set_handle(XAVIER, OTHER_GUILD_ID + 1, 'xavier_alt')
+    run_in(bot, 'member left')
+    duelid = await given_duel(
+        user_db,
+        problem,
+        ALICE,
+        XAVIER,
+        Duel.ONGOING,
+        guild_id=OTHER_GUILD_ID,
+        handles=('Al', 'Xa'),
+        start=10_000,
+    )
+    status.side_effect = lambda handle: (
+        [solved(make_submission, problem, 10_100)] if handle == 'Al' else []
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).complete.callback(cog, ctx)
+
+    assert [call.kwargs['handle'] for call in status.await_args_list] == ['Al', 'Xa']
+    assert await status_of(user_db, duelid) is Duel.COMPLETE
+
+
+@pytest.mark.parametrize('kept', [True, False], ids=['kept', 'older'])
+async def test_only_what_was_sent_once_the_duel_began_counts(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    make_submission: Any,
+    kept: bool,
+) -> None:
+    # Alice solved it before, and has a submission from before still being
+    # judged; Bob solved it during the duel. Bob wins.
+    if kept:
+        duelid = await given_duel(
+            user_db, problem, ALICE, BOB, Duel.ONGOING, guild_id=GUILD_ID, start=10_000
+        )
+    else:
+        duelid = await add_duel(
+            user_db, problem, ALICE, BOB, Duel.ONGOING, start=10_000
+        )
+    earlier = [
+        solved(make_submission, problem, 9_000),
+        make_submission(problem=problem, verdict='TESTING', creationTimeSeconds=9_999),
+    ]
+    status.side_effect = lambda handle: (
+        earlier if handle == 'alice' else [solved(make_submission, problem, 10_000)]
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).complete.callback(cog, ctx)
+
+    row = await user_db.database.fetchone(
+        'SELECT status, winner, finish_time FROM duel WHERE id = ?', (duelid,)
+    )
+    assert row is not None
+    assert (Duel(row[0]), row[1], row[2]) == (Duel.COMPLETE, Winner.CHALLENGEE, 10_000)
+
+
+async def test_an_index_kept_as_a_number_still_matches(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    status: AsyncMock,
+    make_problem: Any,
+    make_submission: Any,
+) -> None:
+    # Its column holds numbers, so the index 1 comes back as one.
+    numbered = make_problem(contestId=1, index='1', name='Numbered')
+    duelid = await given_duel(
+        user_db, numbered, ALICE, BOB, Duel.ONGOING, guild_id=GUILD_ID, start=10_000
+    )
+    status.side_effect = lambda handle: (
+        [solved(make_submission, numbered, 10_100)] if handle == 'alice' else []
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).complete.callback(cog, ctx)
+
+    assert await status_of(user_db, duelid) is Duel.COMPLETE
+
+
+@pytest.mark.parametrize(
+    ('contest_id', 'index', 'counts'),
+    [(1, 'A', True), (2, 'A', False), (1, 'B', False)],
+    ids=['its problem', 'another contest', 'another index'],
+)
+async def test_only_its_problem_wins_not_one_of_the_same_name(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    status: AsyncMock,
+    make_problem: Any,
+    make_submission: Any,
+    contest_id: int,
+    index: str,
+    counts: bool,
+) -> None:
+    # The same problem in the other division's contest has its name.
+    given = make_problem(contestId=1, index='A', name='Twin')
+    twin = make_problem(contestId=contest_id, index=index, name='Twin')
+    duelid = await given_duel(
+        user_db, given, ALICE, BOB, Duel.ONGOING, guild_id=GUILD_ID, start=10_000
+    )
+    status.side_effect = lambda handle: (
+        [solved(make_submission, twin, 10_100)] if handle == 'alice' else []
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).complete.callback(cog, ctx)
+
+    if counts:
+        assert await status_of(user_db, duelid) is Duel.COMPLETE
+    else:
+        assert await status_of(user_db, duelid) is Duel.ONGOING
+        send = ctx.send
+        assert isinstance(send, AsyncMock)
+        send.assert_awaited_once_with('Nobody solved the problem yet.')
+
+
+async def test_a_duelist_renamed_on_codeforces_is_judged_under_the_new_handle(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    make_submission: Any,
+    make_user: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    duelid = await given_duel(
+        user_db,
+        problem,
+        ALICE,
+        BOB,
+        Duel.ONGOING,
+        guild_id=GUILD_ID,
+        handles=('Al', 'Bo'),
+        start=10_000,
+    )
+
+    async def answer(*, handle: str) -> list[cf.Submission]:
+        if handle == 'Al':
+            raise cf.HandleNotFoundError('handle: not found', handle)
+        return [solved(make_submission, problem, 10_100)] if handle == 'Al2' else []
+
+    async def resolve_redirects(
+        handles: list[str], skip_filter: bool = False
+    ) -> dict[str, Any]:
+        return {'Al': make_user(handle='Al2')}
+
+    status.side_effect = answer
+    monkeypatch.setattr(cf, 'resolve_redirects', resolve_redirects)
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).complete.callback(cog, ctx)
+
+    assert [call.kwargs['handle'] for call in status.await_args_list] == [
+        'Al',
+        'Al2',
+        'Bo',
+    ]
+    row = await user_db.database.fetchone(
+        'SELECT winner FROM duel WHERE id = ?', (duelid,)
+    )
+    assert row is not None and row[0] == Winner.CHALLENGER
+
+
+@pytest.mark.parametrize('situation', ['left', 'unlisted', 'member left'])
+@pytest.mark.parametrize('opponent', [BOB, XAVIER], ids=['linked here', 'not here'])
+async def test_elsewhere_staff_invalidate_only_duels_of_members_linked_there(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    situation: str,
+    opponent: int,
+) -> None:
+    # Alice left, not Carol, the moderator.
+    run_in(bot, situation)
+    duelid = await given_duel(
+        user_db, problem, ALICE, opponent, Duel.ONGOING, guild_id=OTHER_GUILD_ID
+    )
+    ctx = make_context(bot, members[CAROL], [], slash=False)
+
+    if opponent == BOB:
+        await type(cog)._invalidate.callback(cog, ctx, members[ALICE])
+        assert await status_of(user_db, duelid) is Duel.INVALID
+    else:
+        with pytest.raises(DuelCogError, match='no Codeforces handle linked in this'):
+            await type(cog)._invalidate.callback(cog, ctx, members[ALICE])
+        assert await status_of(user_db, duelid) is Duel.ONGOING
+
+
+async def test_a_moderator_who_left_it_does_not_make_a_duel_invalidatable_elsewhere(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+) -> None:
+    run_in(bot, 'member left', left=CAROL)
+    duelid = await given_duel(
+        user_db, problem, ALICE, BOB, Duel.ONGOING, guild_id=OTHER_GUILD_ID
+    )
+    ctx = make_context(bot, members[CAROL], [], slash=False)
+
+    with pytest.raises(DuelCogError, match='was given in'):
+        await type(cog)._invalidate.callback(cog, ctx, members[ALICE])
+
+    assert await status_of(user_db, duelid) is Duel.ONGOING
+
+
+@pytest.mark.parametrize('situation', ['left', 'unlisted', 'member left'])
+@pytest.mark.parametrize('flow', ['accept', 'draw', 'invalidate'])
+async def test_a_duelist_who_cannot_act_there_acts_anywhere(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    situation: str,
+    flow: str,
+) -> None:
+    # Alice acts here: as challengee for accept, as duelist otherwise. Only
+    # she left OTHER_GUILD_ID, where her opponent is still a member.
+    run_in(bot, situation)
+    monkeypatch.setattr(duel, '_DUEL_START_DELAY', 0)
+    if flow == 'accept':
+        duelid = await given_duel(
+            user_db, problem, BOB, ALICE, Duel.PENDING, guild_id=OTHER_GUILD_ID
+        )
+    else:
+        duelid = await given_duel(
+            user_db,
+            problem,
+            ALICE,
+            BOB,
+            Duel.ONGOING,
+            guild_id=OTHER_GUILD_ID,
+            start=time.time() - 3600 if flow == 'draw' else None,
+        )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await getattr(type(cog), flow).callback(cog, ctx)
+
+    if flow == 'accept':
+        assert await status_of(user_db, duelid) is Duel.ONGOING
+    elif flow == 'draw':
+        row = await user_db.database.fetchone(
+            'SELECT draw_offered_by FROM duel WHERE id = ?', (duelid,)
+        )
+        assert row is not None and row[0] == ALICE
+    else:
+        assert await status_of(user_db, duelid) is Duel.INVALID
+
+
+@pytest.mark.parametrize('flow', ['complete', 'draw', 'invalidate'])
+async def test_a_challenger_who_left_does_not_let_the_challengee_act_elsewhere(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    flow: str,
+) -> None:
+    # Alice challenged Bob in OTHER_GUILD_ID and left it; Bob didn't, so he
+    # still acts there.
+    run_in(bot, 'member left', left=ALICE)
+    duelid = await given_duel(
+        user_db,
+        problem,
+        ALICE,
+        BOB,
+        Duel.ONGOING,
+        guild_id=OTHER_GUILD_ID,
+        start=time.time() - 3600 if flow == 'draw' else None,
+    )
+    ctx = make_context(bot, members[BOB], [], slash=False)
+
+    with pytest.raises(DuelCogError, match='was given in'):
+        await getattr(type(cog), flow).callback(cog, ctx)
+
+    assert await status_of(user_db, duelid) is Duel.ONGOING
+    row = await user_db.database.fetchone(
+        'SELECT draw_offered_by FROM duel WHERE id = ?', (duelid,)
+    )
+    assert row is not None and row[0] is None
+
+
+@pytest.mark.parametrize('flow', ['draw', 'invalidate'])
+async def test_a_challengee_who_left_acts_anywhere(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    flow: str,
+) -> None:
+    # Bob, challenged by Alice in OTHER_GUILD_ID, left it; Alice didn't.
+    run_in(bot, 'member left', left=BOB)
+    duelid = await given_duel(
+        user_db,
+        problem,
+        ALICE,
+        BOB,
+        Duel.ONGOING,
+        guild_id=OTHER_GUILD_ID,
+        start=time.time() - 3600 if flow == 'draw' else None,
+    )
+    ctx = make_context(bot, members[BOB], [], slash=False)
+
+    await getattr(type(cog), flow).callback(cog, ctx)
+
+    if flow == 'draw':
+        row = await user_db.database.fetchone(
+            'SELECT draw_offered_by FROM duel WHERE id = ?', (duelid,)
+        )
+        assert row is not None and row[0] == BOB
+    else:
+        assert await status_of(user_db, duelid) is Duel.INVALID
+
+
+async def test_a_challenger_who_left_does_not_let_the_challengee_accept_elsewhere(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+) -> None:
+    # Bob challenged Alice in OTHER_GUILD_ID and left it; Alice didn't.
+    run_in(bot, 'member left', left=BOB)
+    duelid = await given_duel(
+        user_db, problem, BOB, ALICE, Duel.PENDING, guild_id=OTHER_GUILD_ID
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    with pytest.raises(DuelCogError, match='was given in'):
+        await type(cog).accept.callback(cog, ctx)
+
+    assert await status_of(user_db, duelid) is Duel.PENDING
+
+
+async def test_staff_of_the_server_a_duel_was_given_in_invalidate_it(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+) -> None:
+    # Here, Xavier needs no handle linked: the duel was given here.
+    run_in(bot, 'works')
+    duelid = await given_duel(
+        user_db, problem, ALICE, XAVIER, Duel.ONGOING, guild_id=GUILD_ID
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog)._invalidate.callback(cog, ctx, members[ALICE])
+
+    assert await status_of(user_db, duelid) is Duel.INVALID

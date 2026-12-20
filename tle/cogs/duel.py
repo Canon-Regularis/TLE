@@ -113,11 +113,29 @@ def check_if_allow_self_register(ctx: commands.Context) -> bool:
     return True
 
 
+async def _refuse_elsewhere(
+    bot: commands.Bot,
+    origin_guild_id: int | None,
+    guild: discord.Guild,
+    what: str,
+    user_id: int,
+) -> None:
+    """Refuse to act on ``what``, a duel or challenge given in server
+    ``origin_guild_id``, in ``guild`` for member ``user_id``, unless it may be
+    (see ``discord_common.elsewhere_refusal``).
+    """
+    refusal = await discord_common.elsewhere_refusal(
+        bot, origin_guild_id, guild.id, what, user_id=user_id
+    )
+    if refusal is not None:
+        raise DuelCogError(refusal)
+
+
 def _are_members(guild: discord.Guild, *user_ids: int) -> bool:
     """Whether every one of ``user_ids`` is a member of ``guild``.
 
-    The duel tables don't record the server a duel was fought in, so a
-    server's lists of duels hold those whose two duelists are its members.
+    Duels given before migration 8 don't record their server, so a server's
+    lists of duels hold those whose two duelists are its members.
     """
     return all(guild.get_member(user_id) is not None for user_id in user_ids)
 
@@ -469,6 +487,9 @@ class Dueling(commands.Cog):
         pending = await self.bot.user_db.check_duel_accept(challengee_id)
         if pending is None or pending.id != duelid:
             raise DuelCogError(_NOT_PENDING)
+        await _refuse_elsewhere(
+            self.bot, pending.guild_id, guild, 'This challenge', challengee_id
+        )
         notice = self._stop_expiry(duelid)
         try:
             await send(
@@ -734,8 +755,17 @@ class Dueling(commands.Cog):
 
         issue_time = time.time()
         try:
+            # Judged with these handles, and acted on in this server while the
+            # duelists can act here (see complete).
             duelid = await self.bot.user_db.create_duel(
-                challenger_id, challengee_id, issue_time, problem, dtype
+                challenger_id,
+                challengee_id,
+                issue_time,
+                problem,
+                dtype,
+                guild_id=ctx.guild.id,
+                challenger_handle=handles[0],
+                challengee_handle=handles[1],
             )
         except DuelistBusyError as busy:
             # Another challenge was made while Codeforces was asked.
@@ -771,8 +801,8 @@ class Dueling(commands.Cog):
 
     @duel.command(brief='Decline a challenge to a duel')
     async def decline(self, ctx: commands.Context) -> None:
-        """Decline the challenge to a duel that you received. The Decline button
-        under the challenge does the same.
+        """Decline the challenge to a duel that you received, in any server.
+        The Decline button under the challenge does the same.
 
         Examples:
             /duel decline
@@ -791,8 +821,8 @@ class Dueling(commands.Cog):
 
     @duel.command(brief='Withdraw your challenge to a duel')
     async def withdraw(self, ctx: commands.Context) -> None:
-        """Withdraw your challenge to a duel before it is accepted. The Withdraw
-        button under the challenge does the same.
+        """Withdraw your challenge to a duel before it is accepted, in any
+        server. The Withdraw button under the challenge does the same.
 
         Examples:
             /duel withdraw
@@ -813,7 +843,8 @@ class Dueling(commands.Cog):
     async def accept(self, ctx: commands.Context) -> None:
         """Accept the challenge to a duel that you received. The duel and its
         problem start 15 seconds later. The Accept button under the challenge
-        does the same.
+        does the same. Use it in the server where you were challenged, unless
+        you left that server or the bot no longer works there.
 
         Examples:
             /duel accept
@@ -838,7 +869,10 @@ class Dueling(commands.Cog):
     @commands.cooldown(1, 10, commands.BucketType.user)
     async def complete(self, ctx: commands.Context) -> None:
         """End your duel once one of you has solved its problem on Codeforces:
-        the first to solve it wins. An official duel changes both duelists'
+        the first to solve it wins. Only solutions sent once the duel began
+        count, from the accounts linked when it was given. Use it in the
+        server where the duel was given, unless you left that server or the
+        bot no longer works there. An official duel changes both duelists'
         duel ratings.
 
         Examples:
@@ -847,24 +881,37 @@ class Dueling(commands.Cog):
         active = await self.bot.user_db.check_duel_complete(ctx.author.id)
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not in a duel.')
+        await _refuse_elsewhere(
+            self.bot, active.guild_id, ctx.guild, 'Your duel', ctx.author.id
+        )
 
         # Everything that can be missing, before Codeforces is asked or
         # anything is written.
         challenger = await self._duelist(ctx.guild, active.challenger)
         challengee = await self._duelist(ctx.guild, active.challengee)
-        challenger_handle = await self._judging_handle(challenger)
-        challengee_handle = await self._judging_handle(challengee)
+        # The handles it was given with; for a duel given before they were
+        # kept, those linked here, as then.
+        challenger_handle = active.challenger_handle or await self._judging_handle(
+            challenger
+        )
+        challengee_handle = active.challengee_handle or await self._judging_handle(
+            challengee
+        )
 
         UNSOLVED = 0
         TESTING = -1
 
         async def get_solve_time(handle: str) -> int:
+            # Only what was sent once the duel began. The index is stored in
+            # a column of numbers, so it is compared as text.
+            _, submissions = await cf_common.submissions_following_renames(handle)
             subs = [
                 sub
-                for sub in await cf.user.status(handle=handle)
+                for sub in submissions
                 if (sub.verdict == 'OK' or sub.verdict == 'TESTING')
-                and sub.problem.contestId == active.contest_id
-                and sub.problem.index == active.p_index
+                and str(sub.problem.contestId) == str(active.contest_id)
+                and str(sub.problem.index) == str(active.p_index)
+                and sub.creationTimeSeconds >= active.start_time
             ]
 
             if not subs:
@@ -963,7 +1010,9 @@ class Dueling(commands.Cog):
         brief='Offer a draw, or accept the draw offered to you',
         help=f"""Offer your opponent a draw, or accept the draw they offered. You
         can offer one once the duel has lasted
-        {cf_common.pretty_time_format(_DUEL_NO_DRAW_TIME)}.
+        {cf_common.pretty_time_format(_DUEL_NO_DRAW_TIME)}. Use it in the server
+        where the duel was given, unless you left that server or the bot no
+        longer works there.
 
         Examples:
             /duel draw
@@ -973,6 +1022,9 @@ class Dueling(commands.Cog):
         active = await self.bot.user_db.check_duel_draw(ctx.author.id)
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not in a duel.')
+        await _refuse_elsewhere(
+            self.bot, active.guild_id, ctx.guild, 'Your duel', ctx.author.id
+        )
 
         now = time.time()
         if now - active.start_time < _DUEL_NO_DRAW_TIME:
@@ -1374,8 +1426,9 @@ class Dueling(commands.Cog):
     async def _invalidate_duel(
         self, ctx: commands.Context, duel: Any, *, linked_here: bool
     ) -> None:
-        """Invalidate an ongoing duel. With ``linked_here``, as a moderator does,
-        only one whose duelists both linked a handle in this server.
+        """Invalidate an ongoing duel. With ``linked_here``, as a moderator does
+        outside the server the duel was given in, only one whose duelists both
+        linked a handle in this server.
         """
         challenger = await self._duelist(ctx.guild, duel.challenger)
         challengee = await self._duelist(ctx.guild, duel.challengee)
@@ -1399,7 +1452,9 @@ class Dueling(commands.Cog):
         help=f"""Invalidate your duel if you had solved its problem before the
         duel began. An invalid duel has no winner and changes no ratings. You
         can invalidate a duel only in its first
-        {cf_common.pretty_time_format(_DUEL_INVALIDATE_TIME)}.
+        {cf_common.pretty_time_format(_DUEL_INVALIDATE_TIME)}. Use it in the
+        server where the duel was given, unless you left that server or the bot
+        no longer works there.
 
         Examples:
             /duel invalidate
@@ -1409,6 +1464,9 @@ class Dueling(commands.Cog):
         active = await self.bot.user_db.check_duel_complete(ctx.author.id)
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not in a duel.')
+        await _refuse_elsewhere(
+            self.bot, active.guild_id, ctx.guild, 'Your duel', ctx.author.id
+        )
 
         if time.time() - active.start_time > _DUEL_INVALIDATE_TIME:
             window = cf_common.pretty_time_format(_DUEL_INVALIDATE_TIME)
@@ -1422,7 +1480,10 @@ class Dueling(commands.Cog):
     @app_commands.describe(member='A member in the duel to invalidate')
     async def _invalidate(self, ctx: commands.Context, member: discord.Member) -> None:
         """Invalidate a member's ongoing duel: it ends with no winner and
-        changes no ratings.
+        changes no ratings. Only in the server where it was given, while the
+        member is a member of it and the bot works there; otherwise, as for a
+        duel from before servers were kept, in any server where both duelists
+        linked a handle.
 
         Examples:
             ;duel _invalidate @alice
@@ -1430,8 +1491,17 @@ class Dueling(commands.Cog):
         active = await self.bot.user_db.check_duel_complete(member.id)
         if not active:
             raise DuelCogError(f'{member.mention} is not in a duel.')
+        await _refuse_elsewhere(
+            self.bot,
+            active.guild_id,
+            ctx.guild,
+            f"{member.mention}'s duel",
+            member.id,
+        )
 
-        await self._invalidate_duel(ctx, active, linked_here=True)
+        await self._invalidate_duel(
+            ctx, active, linked_here=active.guild_id != ctx.guild.id
+        )
 
     # Plotting is slow, so it has a cooldown, which a mistyped member doesn't
     # spend.

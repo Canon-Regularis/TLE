@@ -15,7 +15,7 @@ from tle.util import (
     paginator,
 )
 from tle.util.cache import ContestNotFound
-from tle.util.db.user_db_conn import Gitgud
+from tle.util.db.user_db_conn import ActiveChallenge, Gitgud
 
 _GITGUD_NO_SKIP_TIME = 3 * 60 * 60
 _GITGUD_SCORE_DISTRIB = (2, 3, 5, 8, 12, 17, 23)
@@ -38,6 +38,18 @@ def _gitgud_running() -> CodeforcesCogError:
     is still running.
     """
     return CodeforcesCogError(GITGUD_RUNNING_MESSAGE)
+
+
+def _solves(sub: cf.Submission, challenge: ActiveChallenge) -> bool:
+    """Whether ``sub`` solves ``challenge``: accepted, for its problem in its
+    contest, and sent once it was given.
+    """
+    return (
+        sub.verdict == 'OK'
+        and sub.problem.contestId == challenge.contest_id
+        and sub.problem.index == challenge.p_index
+        and sub.creationTimeSeconds >= challenge.issue_time
+    )
 
 
 class Codeforces(commands.Cog):
@@ -64,11 +76,11 @@ class Codeforces(commands.Cog):
         user_id = ctx.message.author.id
         active = await self.bot.user_db.check_challenge(user_id)
         if active is not None:
-            _, _, name, contest_id, index, _ = active
-            url = f'{cf.CONTEST_BASE_URL}{contest_id}/problem/{index}'
+            url = f'{cf.CONTEST_BASE_URL}{active.contest_id}/problem/{active.p_index}'
             discord_common.undo_cooldown(ctx)
             raise CodeforcesCogError(
-                f'You have an active challenge {markdown.escape(name)} at {url}'
+                f'You have an active challenge {markdown.escape(active.problem_name)}'
+                f' at {url}'
             )
 
     async def _gitgud(
@@ -79,7 +91,11 @@ class Codeforces(commands.Cog):
         user_id = ctx.author.id
 
         issue_time = datetime.datetime.now().timestamp()
-        rc = await self.bot.user_db.new_challenge(user_id, issue_time, problem, delta)
+        # Judged with this handle, and claimed in this server while the member
+        # can act here (see gotgud).
+        rc = await self.bot.user_db.new_challenge(
+            user_id, issue_time, problem, delta, guild_id=ctx.guild.id, handle=handle
+        )
         if rc != 1:
             raise CodeforcesCogError(
                 'Your challenge has already been added to the database!'
@@ -393,7 +409,10 @@ class Codeforces(commands.Cog):
 
         It is one you haven't tried, rated your rating plus delta, and is worth
         the points below. Claim them with gotgud once you have solved it, or skip
-        it with nogud. You can have one challenge at a time.
+        it with nogud, in the server where you got it. Only a solve sent after
+        you got it counts, and only of that problem: not its copy in another
+        contest, such as the other division's. You can have one challenge at a
+        time.
 
         delta  | -300 | -200 | -100 |  0  | +100 | +200 | +300
         points |   2  |   3  |   5  |  8  |  12  |  17  |  23
@@ -509,29 +528,47 @@ class Codeforces(commands.Cog):
     async def gotgud(self, ctx: commands.Context) -> None:
         """Claim the points for your gitgud challenge once you have solved it.
 
-        It counts as solved once Codeforces has accepted a solution of yours.
+        It counts as solved once Codeforces has accepted a solution of yours,
+        sent after you got the challenge, from the account you had linked
+        then. Only that problem counts: not the same problem in another
+        contest, such as the other division's. Claim it in the server where
+        you got it, unless you left that server or the bot no longer works
+        there.
 
         Examples:
             /gotgud
             ;gotgud
         """
-        (handle,) = await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
         user_id = ctx.message.author.id
         active = await self.bot.user_db.check_challenge(user_id)
         if not active:
             raise CodeforcesCogError('You do not have an active challenge')
+        refusal = await discord_common.elsewhere_refusal(
+            self.bot,
+            active.guild_id,
+            ctx.guild.id,
+            'Your gitgud challenge',
+            user_id=user_id,
+        )
+        if refusal is not None:
+            raise CodeforcesCogError(refusal)
+        if active.handle is not None:
+            handle = active.handle
+        else:
+            # Given before handles were kept: the one linked here, as then.
+            (handle,) = await cf_common.resolve_handles(
+                ctx, self.converter, (ctx.author,)
+            )
 
         # Codeforces may take longer than the 3 seconds a slash command has to
         # answer, so typing defers the answer first.
         async with ctx.typing():
-            submissions = await cf.user.status(handle=handle)
-        solved = {sub.problem.name for sub in submissions if sub.verdict == 'OK'}
-
-        challenge_id, issue_time, name, contestId, index, delta = active
-        if name not in solved:
+            handle, submissions = await cf_common.submissions_following_renames(handle)
+        if not any(_solves(sub, active) for sub in submissions):
             raise CodeforcesCogError("You haven't completed your challenge.")
 
-        delta = _GITGUD_SCORE_DISTRIB[delta // 100 + 3]
+        challenge_id, issue_time = active.id, active.issue_time
+        delta = _GITGUD_SCORE_DISTRIB[active.rating_delta // 100 + 3]
         finish_time = int(datetime.datetime.now().timestamp())
         rc = await self.bot.user_db.complete_challenge(
             user_id, challenge_id, finish_time, delta
@@ -551,19 +588,28 @@ class Codeforces(commands.Cog):
         """Skip your gitgud challenge, without points.
 
         You can skip it once 3 hours have passed since you got it, and gitgud
-        won't give you that problem again.
+        won't give you that problem again. Skip it in the server where you got
+        it, unless you left that server or the bot no longer works there.
 
         Examples:
             /nogud
             ;nogud
         """
-        await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
         user_id = ctx.message.author.id
         active = await self.bot.user_db.check_challenge(user_id)
         if not active:
             raise CodeforcesCogError('You do not have an active challenge')
+        refusal = await discord_common.elsewhere_refusal(
+            self.bot,
+            active.guild_id,
+            ctx.guild.id,
+            'Your gitgud challenge',
+            user_id=user_id,
+        )
+        if refusal is not None:
+            raise CodeforcesCogError(refusal)
 
-        challenge_id, issue_time, name, contestId, index, delta = active
+        challenge_id, issue_time = active.id, active.issue_time
         finish_time = int(datetime.datetime.now().timestamp())
         if finish_time - issue_time < _GITGUD_NO_SKIP_TIME:
             skip_time = cf_common.pretty_time_format(
@@ -581,7 +627,10 @@ class Codeforces(commands.Cog):
         """Skip a member's gitgud challenge for them, at once and without points.
 
         The challenge leaves their gitgud history, and gitgud may give them the
-        problem again.
+        problem again. Only in the server where they got it, while they are a
+        member of it and the bot works there; otherwise, as for a challenge
+        from before servers were kept, in any server where they linked a
+        handle.
 
         Examples:
             /_nogud member:@alice
@@ -592,8 +641,26 @@ class Codeforces(commands.Cog):
             raise CodeforcesCogError(
                 f'{member.mention} has no gitgud challenge to skip.'
             )
+        refusal = await discord_common.elsewhere_refusal(
+            self.bot,
+            active.guild_id,
+            ctx.guild.id,
+            f"{member.mention}'s challenge",
+            user_id=member.id,
+        )
+        if refusal is not None:
+            raise CodeforcesCogError(refusal)
+        if active.guild_id != ctx.guild.id and (
+            await self.bot.user_db.get_handle(member.id, ctx.guild.id) is None
+        ):
+            # Not given here: only staff of a server where they linked a
+            # handle may skip it.
+            raise CodeforcesCogError(
+                f'{member.mention} has no Codeforces handle linked in this server,'
+                " so their challenge can't be skipped here."
+            )
         rc = await self.bot.user_db.skip_challenge(
-            member.id, active[0], Gitgud.FORCED_NOGUD
+            member.id, active.id, Gitgud.FORCED_NOGUD
         )
         if rc == 1:
             await ctx.send('Challenge skip forced.')

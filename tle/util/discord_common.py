@@ -247,6 +247,58 @@ def bot_works_in(bot: object, guild_id: int | None) -> bool:
     return bool(access.guild_allowed(guild_id))
 
 
+async def origin_works(bot: Any, origin_guild_id: int | None, user_id: int) -> bool:
+    """Whether member ``user_id`` can still act in the server something was
+    given in: the bot is in it, ALLOWED_GUILD_IDS doesn't leave it out, and
+    they are a member of it. Not for something given before servers were
+    recorded (``origin_guild_id`` None).
+
+    A member missing from the bot's list of the server's members, which may
+    not have loaded yet, as just after a restart, is asked about; if Discord
+    can't say, they count as a member.
+    """
+    if origin_guild_id is None:
+        return False
+    guild = bot.get_guild(origin_guild_id)
+    if guild is None or not bot_works_in(bot, origin_guild_id):
+        return False
+    if guild.get_member(user_id) is not None:
+        return True
+    try:
+        await guild.fetch_member(user_id)
+    except discord.NotFound:
+        return False
+    except discord.HTTPException:
+        return True
+    return True
+
+
+async def elsewhere_refusal(
+    bot: Any,
+    origin_guild_id: int | None,
+    guild_id: int | None,
+    what: str,
+    *,
+    user_id: int,
+) -> str | None:
+    """Why ``what``, given in server ``origin_guild_id``, such as a gitgud
+    challenge or a duel, can't be acted on in server ``guild_id`` for member
+    ``user_id``; None if it can.
+
+    It can in the server it was given in, and anywhere once they can't act
+    there (``origin_works``): the bot no longer works there, or they left
+    it. So it never gets stuck. And anywhere if it was given before servers
+    were recorded.
+    """
+    if guild_id == origin_guild_id or not await origin_works(
+        bot, origin_guild_id, user_id
+    ):
+        return None
+    guild = bot.get_guild(origin_guild_id)
+    name = markdown.escape(guild.name)
+    return f'{what} was given in **{name}**. Use the command there.'
+
+
 def set_author_footer(
     embed: discord.Embed, user: discord.Member | discord.User
 ) -> None:

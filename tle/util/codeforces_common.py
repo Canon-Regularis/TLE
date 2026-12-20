@@ -153,6 +153,25 @@ def is_nonstandard_problem(problem: cf.Problem) -> bool:
     ) or problem.matches_all_tags(['*special'])
 
 
+async def submissions_following_renames(
+    handle: str,
+) -> tuple[str, list[cf.Submission]]:
+    """The account's handle now, and its submissions, for a ``handle`` kept
+    since, as by a gitgud challenge or a duel.
+
+    Codeforces answers submissions only under an account's current handle,
+    but finds a renamed account under its old one, so a handle it no longer
+    knows is looked up once, and the account asked under its new handle.
+    """
+    try:
+        return handle, await cf.user.status(handle=handle)
+    except cf.HandleNotFoundError:
+        renamed = (await cf.resolve_redirects([handle], skip_filter=True)).get(handle)
+        if renamed is None or renamed.handle == handle:
+            raise
+        return renamed.handle, await cf.user.status(handle=renamed.handle)
+
+
 async def get_visited_contests(handles: list[str]) -> set[int]:
     """Returns a set of contest ids of contests that any of the given handles
     has at least one non-CE submission.

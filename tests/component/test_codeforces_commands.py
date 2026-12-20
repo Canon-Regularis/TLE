@@ -565,7 +565,9 @@ async def test_gitgud_while_a_challenge_is_active_costs_no_wait(
     bot: TLEBot, guild: MagicMock, codeforces: AsyncMock, posted: AsyncMock
 ) -> None:
     member = make_member(guild, MEMBER_ID)
-    await bot.user_db.new_challenge(MEMBER_ID, ISSUED, PROBLEM, 0)
+    await bot.user_db.new_challenge(
+        MEMBER_ID, ISSUED, PROBLEM, 0, guild_id=None, handle=None
+    )
 
     await use_prefix(bot, member, BOT_CHANNEL_ID, ';gitgud')
     await use_prefix(bot, member, BOT_CHANNEL_ID, ';gitgud')
@@ -580,7 +582,9 @@ async def test_slash_gitgud_while_a_challenge_is_active_costs_no_wait(
     bot: TLEBot, guild: MagicMock, codeforces: AsyncMock, steps: list[str]
 ) -> None:
     member = make_member(guild, MEMBER_ID)
-    await bot.user_db.new_challenge(MEMBER_ID, ISSUED, PROBLEM, 0)
+    await bot.user_db.new_challenge(
+        MEMBER_ID, ISSUED, PROBLEM, 0, guild_id=None, handle=None
+    )
 
     first = await use_slash(bot, member, BOT_CHANNEL_ID, 'gitgud', steps)
     again = await use_slash(bot, member, BOT_CHANNEL_ID, 'gitgud', steps)
@@ -709,7 +713,9 @@ async def test_an_admin_without_tle_s_roles_can_skip_a_member_s_challenge(
 ) -> None:
     admin = make_member(guild, MEMBER_ID, manage_guild=True)
     guild.get_member.side_effect = {OTHER_ID: make_member(guild, OTHER_ID)}.get
-    await bot.user_db.new_challenge(OTHER_ID, ISSUED, PROBLEM, 0)
+    await bot.user_db.new_challenge(
+        OTHER_ID, ISSUED, PROBLEM, 0, guild_id=GUILD_ID, handle='Other'
+    )
 
     await use_prefix(bot, admin, BOT_CHANNEL_ID, f';_nogud <@{OTHER_ID}>')
 
@@ -746,7 +752,9 @@ async def test_gitlog_shows_the_problem_of_each_challenge_s_contest(
     bot.cf_cache.problem_cache = cache
     member = make_member(guild, MEMBER_ID)
     member.display_name = 'Alice'
-    await bot.user_db.new_challenge(MEMBER_ID, ISSUED, second, 0)
+    await bot.user_db.new_challenge(
+        MEMBER_ID, ISSUED, second, 0, guild_id=None, handle=None
+    )
 
     await use_prefix(bot, member, BOT_CHANNEL_ID, ';gitlog')
 

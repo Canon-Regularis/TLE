@@ -118,6 +118,16 @@ class StatusChange:
     active: int
 
 
+# A member's open gitgud challenge. ``guild_id`` is the server it was given
+# in and ``handle`` the one it is judged with; both None for one given before
+# migration 8. ``p_index`` is the problem's index, as text: its column is one
+# of numbers, so an index such as 1 would come back as a number.
+ActiveChallenge = namedtuple(
+    'ActiveChallenge',
+    'id issue_time problem_name contest_id p_index rating_delta guild_id handle',
+)
+
+
 class DuelistBusyError(UserDbError):
     """A member already in a pending or ongoing duel."""
 
@@ -234,16 +244,27 @@ class UserDbConn:
         )
 
     async def new_challenge(
-        self, user_id: int, issue_time: float, prob: Any, delta: int
+        self,
+        user_id: int,
+        issue_time: float,
+        prob: Any,
+        delta: int,
+        *,
+        guild_id: int | None,
+        handle: str | None,
     ) -> int:
+        """Give the member a gitgud challenge, given in server ``guild_id`` and
+        judged with ``handle``; 1, or 0 if they have one already. Both None
+        make one as given before migration 8, as tests do.
+        """
         query1 = """
             INSERT INTO challenge
             (
                 user_id, issue_time, problem_name,
-                contest_id, p_index, rating_delta, status
+                contest_id, p_index, rating_delta, status, guild_id, handle
             )
             VALUES
-            (?, ?, ?, ?, ?, ?, 1)
+            (?, ?, ?, ?, ?, ?, 1, ?, ?)
         """
         query2 = """
             INSERT OR IGNORE INTO user_challenge (
@@ -264,7 +285,16 @@ class UserDbConn:
                 return 0
             result = await db.execute(
                 query1,
-                (user_id, issue_time, prob.name, prob.contestId, prob.index, delta),
+                (
+                    user_id,
+                    issue_time,
+                    prob.name,
+                    prob.contestId,
+                    prob.index,
+                    delta,
+                    guild_id,
+                    handle,
+                ),
             )
             await db.execute(query2, (user_id,))
             _expect_one(
@@ -277,6 +307,10 @@ class UserDbConn:
             return await self._check_challenge(user_id)
 
     async def _check_challenge(self, user_id: int) -> Any:
+        """The member's open challenge, or None: (id, issue_time, problem_name,
+        contest_id, p_index, rating_delta, guild_id, handle), by name too. The
+        server and handle are None for one given before migration 8.
+        """
         query1 = """
             SELECT
                 active_challenge_id,
@@ -293,14 +327,26 @@ class UserDbConn:
                 problem_name,
                 contest_id,
                 p_index,
-                rating_delta
+                rating_delta,
+                guild_id,
+                handle
             FROM challenge
             WHERE id = ?
         """
         res = await self.database.fetchone(query2, (c_id,))
         if res is None:
             return None
-        return c_id, issue_time, res[0], res[1], res[2], res[3]
+        name, contest_id, index, delta, guild_id, handle = res
+        return ActiveChallenge(
+            c_id,
+            issue_time,
+            name,
+            contest_id,
+            None if index is None else str(index),
+            delta,
+            guild_id,
+            handle,
+        )
 
     async def get_gudgitters(self) -> list[Any]:
         query = """
@@ -822,7 +868,9 @@ class UserDbConn:
 
     async def check_duel_accept(self, challengee: int) -> Any:
         query = """
-            SELECT id, challenger, problem_name, contest_id, p_index, expires_at
+            SELECT
+                id, challenger, problem_name, contest_id, p_index, expires_at,
+                guild_id
             FROM duel
             WHERE challengee = ? AND status == ?
         """
@@ -845,7 +893,8 @@ class UserDbConn:
     async def check_duel_draw(self, userid: int) -> Any:
         query = """
             SELECT
-                id, challenger, challengee, start_time, type, draw_offered_by
+                id, challenger, challengee, start_time, type, draw_offered_by,
+                guild_id
             FROM duel
             WHERE (challenger = ? OR challengee = ?) AND status == ?
         """
@@ -855,7 +904,9 @@ class UserDbConn:
         query = """
             SELECT
                 id, challenger, challengee, start_time, problem_name,
-                contest_id, p_index, type FROM duel
+                contest_id, p_index, type, guild_id, challenger_handle,
+                challengee_handle
+            FROM duel
             WHERE (challenger = ? OR challengee = ?) AND status == ?
         """
         return await self.database.fetchone(query, (userid, userid, Duel.ONGOING))
@@ -867,9 +918,15 @@ class UserDbConn:
         issue_time: float,
         prob: Any,
         dtype: int,
+        *,
+        guild_id: int | None,
+        challenger_handle: str | None,
+        challengee_handle: str | None,
     ) -> int:
         """Store a pending duel, which expires DUEL_EXPIRY_TIME after
-        ``issue_time``; its id.
+        ``issue_time``; its id. It was given in server ``guild_id``, and is
+        judged with the two handles; all None make one as given before
+        migration 8, as tests do.
 
         A member already in a pending or ongoing duel, the challenger first,
         raises ``DuelistBusyError``, and nothing is stored. The database
@@ -878,8 +935,9 @@ class UserDbConn:
         query = """
             INSERT INTO duel (
                 challenger, challengee, issue_time, problem_name, contest_id,
-                p_index, status, type, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                p_index, status, type, expires_at, guild_id, challenger_handle,
+                challengee_handle
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         params = (
             challenger,
@@ -891,6 +949,9 @@ class UserDbConn:
             Duel.PENDING,
             dtype,
             issue_time + DUEL_EXPIRY_TIME,
+            guild_id,
+            challenger_handle,
+            challengee_handle,
         )
         async with self.transaction() as db:
             try:
