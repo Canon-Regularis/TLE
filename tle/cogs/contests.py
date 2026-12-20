@@ -119,7 +119,8 @@ VC_RANKLIST_NOTE = (
 )
 RATED_VC_START_TEXT = (
     'Start it on Codeforces as a virtual contest, on your own, within {minutes} '
-    'minutes.'
+    'minutes. Leaving costs nothing until its first standings; after, it still '
+    'rates you, on what you had sent when you left.'
 )
 UNSCORABLE_RATED_VC_TEXT = (
     "{name} can't be a rated virtual contest: the bot scores only contests in "
@@ -158,7 +159,21 @@ RATED_VC_ALL_BUSY_TEXT = (
     "it doesn't start."
 )
 RATED_VC_LEFT_SIGNUP_TEXT = 'You left the sign-up.'
-RATED_VC_LEFT_TEXT = "You left the rated virtual contest: it won't change your rating."
+RATED_VC_LEFT_TEXT = (
+    "You left the rated virtual contest before its standings were posted, so it won't "
+    'change your rating.'
+)
+RATED_VC_LEFT_LATE_TEXT = (
+    'You left the rated virtual contest. Its standings were posted already, so it '
+    "still rates you, on what you had sent by now, and you can't join another until "
+    'it ends.'
+)
+RATED_VC_ALREADY_LEFT_TEXT = (
+    'You left this rated virtual contest already. It still rates you, on what you '
+    'had sent by then.'
+)
+# Beside the handle of a member who left a rated virtual contest late.
+RATED_VC_LEFT_MARK = ' (left)'
 # The footer of each message of a rated virtual contest's results, by which a
 # retry finds the parts already posted.
 RATED_VC_RESULTS_FOOTER = (
@@ -440,9 +455,10 @@ class RatedVcSignUpView(discord.ui.View):
 
 
 class RatedVcLeaveView(discord.ui.View):
-    """The Leave button under the start of a rated virtual contest. It counts
-    as ratedvc leave for the access rules, and times out when the contest
-    ends; ;ratedvc leave works after a restart too.
+    """The Leave button under the start of a rated virtual contest, which
+    does what ;ratedvc leave does (see Contests.leave_rated_vc). It counts as
+    ratedvc leave for the access rules, and times out when the contest ends;
+    ;ratedvc leave works after a restart too.
     """
 
     def __init__(self, cog: 'Contests', vc_id: int, *, finish_time: float) -> None:
@@ -1329,10 +1345,12 @@ class Contests(commands.Cog):
         now: float,
         judging: bool,
         final: bool,
+        left: frozenset[str] = frozenset(),
     ) -> list[discord.Embed]:
         """The standings of the rated virtual contest ``vc``, for one message: a
         heading, then a page of rows per embed. Pages that Discord's limits
-        leave no room for are left out, and the heading says so.
+        leave no room for are left out, and the heading says so. The members
+        whose handles, in lower case, are in ``left`` are marked as having left.
         """
         contest = ranklist.contest
         heading = discord.Embed(title=markdown.escape(contest.name), url=contest.url)
@@ -1361,7 +1379,7 @@ class Contests(commands.Cog):
         heading.timestamp = dt.datetime.fromtimestamp(now, dt.timezone.utc)
         pages = [
             discord.Embed(description=content)
-            for content, _ in self._standings_pages(contest, ranklist, rows)
+            for content, _ in self._standings_pages(contest, ranklist, rows, left=left)
         ]
         embeds = [heading, *pages]
         room = discord_common.EMBED_LIMIT - _RESULTS_FOOTER_ROOM
@@ -1495,15 +1513,28 @@ class Contests(commands.Cog):
         return rows
 
     def _standings_pages(
-        self, contest: Any, ranklist: Any, rows: list[tuple[str, Any]]
+        self,
+        contest: Any,
+        ranklist: Any,
+        rows: list[tuple[str, Any]],
+        *,
+        left: frozenset[str] = frozenset(),
     ) -> list[tuple[str, None]]:
+        """The pages of ``rows``; the handles, in lower case, in ``left`` are
+        marked as having left the rated virtual contest.
+        """
         if not rows:
             return []
         deltas = None
         if ranklist.is_rated:
             deltas = [ranklist.get_delta(handle) for handle, _ in rows]
+        # Marked only once the changes are looked up, by the handle itself.
+        shown = [
+            (handle + RATED_VC_LEFT_MARK if handle.lower() in left else handle, row)
+            for handle, row in rows
+        ]
         problem_indices = [problem.index for problem in ranklist.problems]
-        return self._make_standings_pages(contest, problem_indices, rows, deltas)
+        return self._make_standings_pages(contest, problem_indices, shown, deltas)
 
     async def _show_ranklist(
         self,
@@ -1539,7 +1570,9 @@ class Contests(commands.Cog):
         Join under it, at most {_RATED_VC_MAX_MEMBERS}, and leave with its Leave
         button or ;ratedvc leave. After {_RATED_VC_SIGNUP_TIME // 60} minutes it
         starts for those who joined, and lasts as long as the contest, plus
-        {_RATED_VC_EXTRA_TIME // 60} minutes to start it on Codeforces. It must
+        {_RATED_VC_EXTRA_TIME // 60} minutes to start it on Codeforces. Leaving
+        costs nothing until its first standings; after, it still rates you, on
+        what you had sent when you left. It must
         be a rated contest in Codeforces or ICPC format. Each member who joins
         needs a Codeforces handle linked here, and no submissions to it. Use it
         in the rated virtual contest channel, where the standings follow every
@@ -1620,8 +1653,10 @@ class Contests(commands.Cog):
     @ratedvc.command(name='leave', brief='Leave the rated virtual contest you joined')
     async def ratedvc_leave(self, ctx: commands.Context) -> None:
         """Leave this server's sign-up that you joined, or the rated virtual
-        contest of this server that you are in, so that it doesn't change your
-        rating. Once the contest has ended, you can't leave it.
+        contest of this server that you are in. Until its first standings, it
+        then doesn't change your rating. After, it still rates you, on what
+        you had sent when you left, and you can't join another until it ends.
+        Once the contest has ended, you can't leave it.
 
         Examples:
             ;ratedvc leave
@@ -1759,19 +1794,27 @@ class Contests(commands.Cog):
         return RATED_VC_LEFT_SIGNUP_TEXT
 
     async def leave_rated_vc(self, vc_id: int, member_id: int) -> str:
-        """Take the member out of the rated virtual contest ``vc_id`` before
-        its end, or say why not. A contest left with nobody finishes, so that
-        no empty standings are posted.
+        """The member leaves the rated virtual contest ``vc_id`` before its
+        end, or is told why not.
+
+        Before its first standings, they are taken out, so that it doesn't
+        rate them, and a contest left with nobody finishes, so that no empty
+        standings are posted. After, it still rates them, on what they had
+        sent by then: else a member losing near the end could leave and never
+        lose rating. A contest that everyone has left so finishes at the next
+        watch (see _watch_rated_vc).
         """
+        now = time.time()
         vc = await self.bot.user_db.get_rated_vc(vc_id)
-        if (
-            vc is None
-            or vc.status != db.RatedVC.ONGOING
-            or time.time() >= vc.finish_time
-        ):
+        if vc is None or vc.status != db.RatedVC.ONGOING or now >= vc.finish_time:
             raise ContestCogError(RATED_VC_ENDED_TEXT)
-        if not await self.bot.user_db.leave_rated_vc(vc_id, str(member_id)):
+        left = await self.bot.user_db.leave_rated_vc(vc_id, str(member_id), now=now)
+        if left is db.RatedVcLeave.NOT_IN:
             raise ContestCogError(RATED_VC_NOT_IN_TEXT)
+        if left is db.RatedVcLeave.ALREADY_LEFT:
+            raise ContestCogError(RATED_VC_ALREADY_LEFT_TEXT)
+        if left is db.RatedVcLeave.LATE:
+            return RATED_VC_LEFT_LATE_TEXT
         if not await self.bot.user_db.get_rated_vc_user_ids(vc_id):
             await self.bot.user_db.finish_rated_vc(vc_id)
             await self._remove_vc_standings(vc_id)
@@ -1779,7 +1822,9 @@ class Contests(commands.Cog):
 
     async def _remove_vc_standings(self, vc_id: int) -> None:
         """Delete the standings message of the rated virtual contest ``vc_id``,
-        which ended with nobody in it, so that no stale standings stay.
+        which ended with nobody in it, so that no stale standings stay. Its
+        members all left before its first standings, but a watch may have
+        posted them meanwhile.
         """
         vc = await self.bot.user_db.get_rated_vc(vc_id)
         if vc.standings_message_id is None:
@@ -2079,21 +2124,29 @@ class Contests(commands.Cog):
         await self._post_rated_vc_results(vc_id, channel)
 
     async def _find_vc_participations(
-        self, vc: Any, handles: Sequence[str | None]
+        self,
+        vc: Any,
+        handles: Sequence[str | None],
+        left_at: Sequence[float | None] | None = None,
     ) -> dict[str, virtual.VirtualParticipation]:
         """The participations in the rated virtual contest ``vc`` of the
-        members with ``handles``, by handle.
+        members with ``handles``, by handle, who left it when ``left_at`` says
+        (None for those who haven't).
 
         A member's participation is their virtual one, on their own, that
         started from _RATED_VC_EXTRA_TIME before the rated virtual contest
         until it finished, with the submissions made by then: a member who
-        started late has a shorter contest. A member without a handle, or
-        whose handle Codeforces doesn't know, took no part.
+        started late has a shorter contest. For a member who left, it ends
+        when they left. A member without a handle, or whose handle Codeforces
+        doesn't know, took no part.
         """
+        if left_at is None:
+            left_at = [None] * len(handles)
         participations = {}
-        for handle in handles:
+        for handle, left in zip(handles, left_at, strict=True):
             if handle is None:
                 continue
+            end = vc.finish_time if left is None else min(vc.finish_time, left)
             try:
                 submissions = await cf.contest.status(
                     contest_id=vc.contest_id, handle=handle
@@ -2106,13 +2159,13 @@ class Contests(commands.Cog):
             in_time = [
                 submission
                 for submission in submissions
-                if submission.creationTimeSeconds <= vc.finish_time
+                if submission.creationTimeSeconds <= end
             ]
             participation = virtual.find_participation(
                 in_time,
                 handle,
                 earliest=vc.start_time - _RATED_VC_EXTRA_TIME,
-                latest=vc.finish_time,
+                latest=end,
             )
             if participation is not None:
                 participations[handle] = participation
@@ -2148,12 +2201,14 @@ class Contests(commands.Cog):
             # Not in discord.py's cache yet, or gone: the next tick tries again.
             self.logger.info(f'Rated virtual contest {vc_id} has no channel yet.')
             return
-        member_ids = await self.bot.user_db.get_rated_vc_user_ids(vc_id)
+        members = await self.bot.user_db.get_rated_vc_members(vc_id)
+        member_ids = [member.user_id for member in members]
+        left_at = [member.left_at for member in members]
         handles = [
             await self.bot.user_db.get_handle(member_id, int(vc.guild_id))
             for member_id in member_ids
         ]
-        participations = await self._find_vc_participations(vc, handles)
+        participations = await self._find_vc_participations(vc, handles, left_at)
         handle_to_member_id = {
             handle: member_id
             for handle, member_id in zip(handles, member_ids, strict=True)
@@ -2163,6 +2218,13 @@ class Contests(commands.Cog):
             vc.contest_id, handle_to_member_id, participations
         )
         handles_shown = list(handle_to_member_id)
+        left_handles = frozenset(
+            handle.lower()
+            for handle, left in zip(handles, left_at, strict=True)
+            if handle is not None and left is not None
+        )
+        # Everyone left after its first standings: it needn't wait for its end.
+        everyone_left = bool(members) and all(left is not None for left in left_at)
 
         judging = any(
             participation.pending for participation in participations.values()
@@ -2179,9 +2241,15 @@ class Contests(commands.Cog):
                     'channel is gone.'
                 )
             return
-        over = now >= vc.finish_time and not judging
+        over = (now >= vc.finish_time or everyone_left) and not judging
         embeds = self._make_vc_standings_embeds(
-            vc, ranklist, handles_shown, now=now, judging=judging, final=over
+            vc,
+            ranklist,
+            handles_shown,
+            now=now,
+            judging=judging,
+            final=over,
+            left=left_handles,
         )
         if not over:
             await self._show_vc_standings(vc, channel, embeds)
@@ -2194,7 +2262,15 @@ class Contests(commands.Cog):
                 f'The final standings of rated virtual contest {vc_id} were not '
                 f'shown. {error!r}'
             )
-        await self._finish_rated_vc(vc_id, ranklist, handles, member_ids, post=True)
+        await self._finish_rated_vc(
+            vc_id,
+            ranklist,
+            handles,
+            member_ids,
+            post=True,
+            # Everyone left: it ends now, before its time.
+            finished_at=now if now < vc.finish_time else None,
+        )
         await self._post_rated_vc_results(vc_id, channel)
 
     async def _finish_rated_vc(
@@ -2205,11 +2281,12 @@ class Contests(commands.Cog):
         member_ids: Sequence[str],
         *,
         post: bool,
+        finished_at: float | None = None,
     ) -> None:
         """Finish the rated virtual contest ``vc_id``, in one transaction: save
         the new ratings that its members, with ``handles``, earned in
         ``ranklist``, take out those who took no part, and mark its results to
-        post if ``post``.
+        post if ``post``; one that ends before its time ends at ``finished_at``.
 
         Members whose rating an earlier finish saved keep it, as a change
         counts once.
@@ -2218,7 +2295,9 @@ class Contests(commands.Cog):
             member_id: self._get_vc_delta(ranklist, handle)
             for handle, member_id in zip(handles, member_ids, strict=True)
         }
-        await self.bot.user_db.record_rated_vc_results(vc_id, deltas, post=post)
+        await self.bot.user_db.record_rated_vc_results(
+            vc_id, deltas, post=post, finished_at=finished_at
+        )
 
     @tasks.task_spec(
         name='WatchRatedVCs',

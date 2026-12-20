@@ -41,6 +41,7 @@ from tle.cogs.contests import (
     RANKLIST_OFFICIAL_NOTE,
     RANKLIST_PREDICTED_NOTE,
     RATED_VC_ALL_BUSY_TEXT,
+    RATED_VC_ALREADY_LEFT_TEXT,
     RATED_VC_BUSY_TEXT,
     RATED_VC_CHANNEL_SET_TEXT,
     RATED_VC_CHECKING_TEXT,
@@ -49,6 +50,7 @@ from tle.cogs.contests import (
     RATED_VC_ENDED_TEXT,
     RATED_VC_FULL_TEXT,
     RATED_VC_JOINED_TEXT,
+    RATED_VC_LEFT_LATE_TEXT,
     RATED_VC_LEFT_SIGNUP_TEXT,
     RATED_VC_LEFT_TEXT,
     RATED_VC_NAMES_TEXT,
@@ -2272,8 +2274,10 @@ class VcStandings:
             for participation in participations.values()
         ]
         ranklist = Ranklist(contest, [watermelon(contest)], rows, 0.0, is_rated=True)
+        # As the cache keys them: by the handle as Codeforces spells it.
         ranklist.delta_by_handle = {
-            handle: self.deltas.get(handle, 0) for handle in participations
+            Ranklist.get_ranklist_lookup_key(row): self.deltas.get(handle, 0)
+            for handle, row in zip(participations, rows, strict=True)
         }
         ranklist.deltas_status = 'Predicted'
         return ranklist
@@ -3445,26 +3449,266 @@ async def test_a_retry_gives_up_when_too_many_messages_came_since(
     assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
 
 
-async def test_the_standings_of_a_contest_everyone_left_are_removed(
+async def test_a_leave_after_the_first_standings_still_rates_what_was_sent_by_then(
     cog: Contests,
     user_db: UserDbConn,
+    guild: MagicMock,
     clock: Clock,
     submissions: Submissions,
     vc_standings: VcStandings,
     vc_channel: MagicMock,
 ) -> None:
+    alice, _, _ = people(guild)
     vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    # Alice started at VC_START + 1 minute: solved at 11, and again at 51.
+    # Codeforces spells her handle in its own case.
+    early = virtual_submission('Alice', 10)
+    late = virtual_submission('Alice', 50)
+    submissions.by_handle['alice'] = [early, late]
+    submissions.by_handle['bob'] = [virtual_submission('bob', 20)]
+    vc_standings.deltas.update(alice=-30, bob=30)
+    clock.now = VC_START + 30 * 60
+    await tick(cog)  # the first standings
+
+    clock.now = VC_START + 40 * 60
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_LATE_TEXT
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_ALREADY_LEFT_TEXT
+    assert sorted(await user_db.get_rated_vc_user_ids(vc_id)) == sorted(
+        [str(MEMBER_ID), str(OTHER_ID)]
+    )
+
+    clock.now = VC_START + 45 * 60
+    await tick(cog)
+    [standings] = vc_channel.fake.messages
+    edited, embeds = vc_channel.fake.edits[-1]
+    assert edited == standings.id
+    assert standings_rows(embeds) == [
+        ['1', 'Alice', '(left):#', '1', '-30'],
+        ['1', 'bob:#', '1', '+30'],
+    ]
+    assert vc_standings.scored[-1]['alice'].submissions == (early,)
+
+    clock.now = VC_FINISH + 60
+    await tick(cog)
+
+    assert vc_standings.scored[-1]['alice'].submissions == (early,)
+    assert await vc_rating(user_db, MEMBER_ID) == 1470
+    assert await vc_rating(user_db, OTHER_ID) == 1530
+    _, final = vc_channel.fake.edits[-1]
+    assert final[0].author.name == 'Final standings'
+    assert ['1', 'Alice', '(left):#', '1', '-30'] in standings_rows(final)
+
+
+async def test_a_participation_started_after_leaving_takes_no_part(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    submissions.by_handle['alice'] = [
+        virtual_submission('alice', 5, started=VC_START + 40 * 60)
+    ]
+    submissions.by_handle['bob'] = [virtual_submission('bob', 20)]
+    vc_standings.deltas.update(alice=50, bob=30)
+    clock.now = VC_START + 20 * 60
+    await tick(cog)
+    clock.now = VC_START + 30 * 60
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_LATE_TEXT
+
+    clock.now = VC_FINISH + 60
+    await tick(cog)
+
+    assert 'alice' not in vc_standings.scored[-1]
+    assert await vc_rating(user_db, MEMBER_ID) is None
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(OTHER_ID)]
+    assert await vc_rating(user_db, OTHER_ID) == 1530
+
+
+async def test_a_contest_everyone_left_late_finishes_and_rates_them(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    alice, bob, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    submissions.by_handle['alice'] = [virtual_submission('alice', 10)]
+    submissions.by_handle['bob'] = [virtual_submission('bob', 20)]
+    vc_standings.deltas.update(alice=-30, bob=30)
     clock.now = VC_START + 30 * 60
     await tick(cog)
     [standings] = vc_channel.fake.messages
 
-    await cog.leave_rated_vc(vc_id, MEMBER_ID)
+    clock.now = VC_START + 35 * 60
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_LATE_TEXT
+    assert await press_leave(cog, vc_id, bob) == RATED_VC_LEFT_LATE_TEXT
+    # Kept, to be rated.
     assert vc_channel.fake.removed == []
-    await cog.leave_rated_vc(vc_id, OTHER_ID)
+    assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]
 
-    assert vc_channel.fake.removed == [standings.id]
+    # The next watch finishes it, long before its end.
+    clock.now = VC_START + 40 * 60
     await tick(cog)
-    assert vc_channel.fake.messages == [standings]
+
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+    assert await vc_rating(user_db, MEMBER_ID) == 1470
+    assert await vc_rating(user_db, OTHER_ID) == 1530
+    first, results = vc_channel.fake.messages
+    assert first.id == standings.id
+    edited, final = vc_channel.fake.edits[-1]
+    assert edited == standings.id
+    assert final[0].author.name == 'Final standings'
+    assert results_of([results]) == [results]
+
+
+async def test_a_contest_everyone_left_late_ends_when_they_left_for_its_results(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    # Another server's contest, which keeps its end.
+    other = await user_db.create_rated_vc(
+        CONTEST_ID, VC_START, VC_FINISH, GUILD_ID + 1, [THIRD_ID]
+    )
+    submissions.by_handle['alice'] = [virtual_submission('alice', 10)]
+    clock.now = VC_START + 30 * 60
+    await tick(cog)
+    clock.now = VC_START + 35 * 60
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_LATE_TEXT
+    clock.now = VC_START + 40 * 60
+    await tick(cog)
+    assert len(results_of(vc_channel.fake.messages)) == 1
+
+    # Its end is when it ended, so a retry of its results post looks for them
+    # from 10 minutes before then, not from 10 minutes before its time.
+    assert (await user_db.get_rated_vc(vc_id)).finish_time == VC_START + 40 * 60
+    assert (await user_db.get_rated_vc(other)).finish_time == VC_FINISH
+    await user_db.set_rated_vc_results_post(vc_id, ResultsPost.STARTED)
+    clock.now = VC_START + 45 * 60
+    await tick(cog)
+
+    assert vc_channel.fake.reads == [
+        dt.datetime.fromtimestamp(VC_START + 30 * 60, dt.timezone.utc)
+    ]
+    assert len(results_of(vc_channel.fake.messages)) == 1
+    assert (await user_db.get_rated_vc(vc_id)).results_post == ResultsPost.DONE
+
+
+async def test_a_contest_everyone_left_late_waits_for_its_judging(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    submissions.by_handle['alice'] = [virtual_submission('alice', 10, None)]
+    vc_standings.deltas['alice'] = 40
+    clock.now = VC_START + 30 * 60
+    await tick(cog)
+    clock.now = VC_START + 35 * 60
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_LATE_TEXT
+
+    clock.now = VC_START + 40 * 60
+    await tick(cog)
+    assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]
+    assert await vc_rating(user_db, MEMBER_ID) is None
+
+    submissions.by_handle['alice'] = [virtual_submission('alice', 10)]
+    clock.now = VC_START + 45 * 60
+    await tick(cog)
+
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+    assert await vc_rating(user_db, MEMBER_ID) == 1540
+
+
+async def test_standings_posted_while_the_last_member_left_freely_are_removed(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    vc_channel: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    leave = user_db.leave_rated_vc
+
+    async def leave_as_a_watch_posts_standings(*args: Any, **kwargs: Any) -> Any:
+        left = await leave(*args, **kwargs)
+        await user_db.set_rated_vc_standings_message(vc_id, 777)
+        return left
+
+    monkeypatch.setattr(user_db, 'leave_rated_vc', leave_as_a_watch_posts_standings)
+
+    assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_TEXT
+
+    assert vc_channel.fake.removed == [777]
+    assert await user_db.get_ongoing_rated_vc_ids() == []
+
+
+async def test_a_contest_staff_emptied_waits_for_its_end(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
+    clock.now = VC_START + 30 * 60
+    await tick(cog)
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+    await type(cog)._unregistervc.callback(cog, ctx, alice)
+
+    # Nobody in it isn't everyone having left: it isn't ended early.
+    clock.now = VC_START + 35 * 60
+    await tick(cog)
+
+    assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]
+    assert (await user_db.get_rated_vc(vc_id)).finish_time == VC_FINISH
+
+
+async def test_ratedvc_leave_after_the_first_standings_says_it_still_rates(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    clock: Clock,
+    submissions: Submissions,
+    vc_standings: VcStandings,
+    vc_channel: MagicMock,
+) -> None:
+    alice, _, _ = people(guild)
+    vc_id = await start_vc(user_db, {MEMBER_ID: 'alice', OTHER_ID: 'bob'})
+    clock.now = VC_START + 30 * 60
+    await tick(cog)
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
+
+    await type(cog).ratedvc_leave.callback(cog, ctx)
+
+    assert sent_embed(ctx).description == RATED_VC_LEFT_LATE_TEXT
+    assert str(MEMBER_ID) in await user_db.get_rated_vc_user_ids(vc_id)
+    with pytest.raises(ContestCogError, match='left this rated virtual contest'):
+        await type(cog).ratedvc_leave.callback(cog, ctx)
 
 
 async def test_the_results_mention_the_rank_role_the_server_chose(

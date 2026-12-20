@@ -53,6 +53,15 @@ class RatedVC(IntEnum):
     FINISHED = 1
 
 
+class RatedVcLeave(IntEnum):
+    """What leaving a rated vc did."""
+
+    FREE = 0  # before its first standings: taken out, so it doesn't rate them
+    LATE = 1  # after them: kept, and rated on what they had sent by then
+    ALREADY_LEFT = 2
+    NOT_IN = 3  # not in it, or it isn't ongoing
+
+
 class ResultsPost(IntEnum):
     """How far the post of a finished rated vc's results got. A rated vc that
     runs has none (NULL).
@@ -1419,6 +1428,13 @@ class UserDbConn:
         vcs = await self.database.fetchall(query, (RatedVC.ONGOING,))
         return [vc.id for vc in vcs]
 
+    async def get_rated_vc_members(self, vc_id: int) -> list[Any]:
+        """Each member of rated vc ``vc_id``: their id, and when they left it
+        after its first standings, or None.
+        """
+        query = 'SELECT user_id, left_at FROM rated_vc_users WHERE vc_id = ? '
+        return await self.database.fetchall(query, (vc_id,))
+
     async def get_rated_vc_user_ids(self, vc_id: int) -> list[str]:
         query = 'SELECT user_id FROM rated_vc_users WHERE vc_id = ? '
         users = await self.database.fetchall(query, (vc_id,))
@@ -1498,12 +1514,19 @@ class UserDbConn:
         await self.database.execute(query, (vc_id, user_id, rating))
 
     async def record_rated_vc_results(
-        self, vc_id: int, deltas: Mapping[str, int | None], *, post: bool = True
+        self,
+        vc_id: int,
+        deltas: Mapping[str, int | None],
+        *,
+        post: bool = True,
+        finished_at: float | None = None,
     ) -> dict[str, tuple[int, int]]:
         """Finish rated vc ``vc_id``, in one transaction: each member in
         ``deltas`` gets their new rating, those whose delta is None, who didn't
         take part, are removed from it, and it is marked finished, with its
-        results to post if ``post``.
+        results to post if ``post``. One that ends before its time, as all its
+        members left, gets ``finished_at`` as its end: a retry of its results
+        post looks for them from there.
 
         The members are those it has now: one taken out since ``deltas`` was
         reckoned stays out, and one already rated for it, by a finish tried
@@ -1552,6 +1575,11 @@ class UserDbConn:
             # (Some Pythons give -1 for an executemany of nothing.)
             if changes and rated != len(changes):
                 raise RuntimeError(f'Expected to rate {len(changes)}, rated {rated}')
+            if finished_at is not None:
+                await db.execute(
+                    'UPDATE rated_vcs SET finish_time = ? WHERE id = ?',
+                    (finished_at, vc_id),
+                )
             await self.finish_rated_vc(
                 vc_id,
                 results_post=ResultsPost.NOT_STARTED if post else ResultsPost.DONE,
@@ -1642,18 +1670,38 @@ class UserDbConn:
         """
         return await self.database.fetchone(query, (user_id, RatedVC.ONGOING))
 
-    async def leave_rated_vc(self, vc_id: int, user_id: str) -> int:
-        """Remove the member from the rated vc ``vc_id`` if it is ongoing; 0 if
-        it isn't, or they aren't in it.
+    async def leave_rated_vc(
+        self, vc_id: int, user_id: str, *, now: float
+    ) -> RatedVcLeave:
+        """The member leaves the ongoing rated vc ``vc_id`` at ``now``: before
+        its first standings, taken out, so that it doesn't rate them; after,
+        kept, with when they left, so that it rates them on what they had sent
+        by then. In one transaction, which every other task waits for, so that
+        a standings post or a second leave meanwhile can't change what it
+        finds.
         """
-        query = """
-            DELETE FROM rated_vc_users
-            WHERE vc_id = ? AND user_id = ? AND vc_id IN (
-                SELECT id FROM rated_vcs WHERE status = ?
+        member_query = """
+            SELECT u.left_at, v.standings_message_id
+            FROM rated_vc_users AS u JOIN rated_vcs AS v ON v.id = u.vc_id
+            WHERE u.vc_id = ? AND u.user_id = ? AND v.status = ?
+        """
+        async with self.transaction() as db:
+            member = await db.fetchone(member_query, (vc_id, user_id, RatedVC.ONGOING))
+            if member is None:
+                return RatedVcLeave.NOT_IN
+            if member.left_at is not None:
+                return RatedVcLeave.ALREADY_LEFT
+            if member.standings_message_id is None:
+                await db.execute(
+                    'DELETE FROM rated_vc_users WHERE vc_id = ? AND user_id = ?',
+                    (vc_id, user_id),
+                )
+                return RatedVcLeave.FREE
+            await db.execute(
+                'UPDATE rated_vc_users SET left_at = ? WHERE vc_id = ? AND user_id = ?',
+                (now, vc_id, user_id),
             )
-        """
-        result = await self.database.execute(query, (vc_id, user_id, RatedVC.ONGOING))
-        return result.rowcount
+            return RatedVcLeave.LATE
 
     # The roles the bot gives
 
