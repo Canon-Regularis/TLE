@@ -147,19 +147,38 @@ everything.
   twice: to check, it needs Read Message History there. If more than 1000
   messages come before it can check, it gives up and logs a warning. When
   everyone leaves a contest, its standings message is deleted.
+- **Gitgud.** A challenge is judged with the account you had linked where you
+  got it, followed if you rename it on Codeforces, by an accepted solution of
+  that problem sent after you got it: the same problem in another contest,
+  such as the other division's, doesn't count. `/gotgud` and `/nogud` work
+  only in the server where you got it, and a moderator's `;_nogud` only
+  there. Once you can't use them there (you left that server, the bot left
+  it, or `ALLOWED_GUILD_IDS` leaves it out), they work anywhere, and
+  `;_nogud` where the member linked a handle. A challenge given before this
+  was kept is judged with the handle linked where it is claimed, from any
+  server, and `;_nogud` acts on it only where the member linked a handle.
+  Points are shared by every server.
 - **Duels.** `/duel recent` and `/duel ongoing` show only duels between
   members of this server. The Accept, Decline and Withdraw buttons under a
   challenge follow who may use `duel accept`, `duel decline` and
   `duel withdraw`, and whether this server switched them off, but not
   channels. `/duel selfregister` needs a Codeforces handle linked first, with
   `/link codeforces`.
-  Duels are shared by every server the bot is in. A duelist can always end
-  their own duel, even with someone who left. Someone who isn't a member is
-  shown by the Codeforces handle they linked in this server, else as
-  `member <ID>`, and is never pinged. A moderator's `;duel _invalidate`, and
-  `;_unregistervc`, act only on duels whose duelists both linked a handle in
-  this server (kept after they leave), and on rated virtual contests started
-  here. A challenge still expires after a restart, and a draw offer is kept.
+  A duel is judged with the accounts its duelists had linked where it was
+  given, followed if they rename them on Codeforces, and only by solutions
+  sent once it began. `duel accept`, `duel complete`, `duel draw`,
+  `duel invalidate` and a moderator's `;duel _invalidate` work only in the
+  server where it was given, until the member can't act there (they left
+  it, the bot left it, or `ALLOWED_GUILD_IDS` leaves it out); `duel decline`
+  and `duel withdraw` work anywhere. Duel ratings are shared by every server
+  the bot is in. A duelist can always end their own duel, even with someone
+  who left. Someone who isn't a member is shown by the Codeforces handle
+  they linked in this server, else as `member <ID>`, and is never pinged.
+  Outside the server a duel was given in, as for a duel given before servers
+  were kept, `;duel _invalidate` acts only on duels whose duelists both
+  linked a handle in this server (kept after they leave). `;_unregistervc`
+  acts only on rated virtual contests started here. A challenge still
+  expires after a restart, and a draw offer is kept.
 - **Starboard.** Messages in the staff channel and its threads, in private
   threads, and in channels that some readers of the starboard channel can't
   see, by their roles or their own permissions, are never reposted. Messages
