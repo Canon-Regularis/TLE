@@ -26,6 +26,7 @@ from tle.util.db.user_db_conn import (
     Gitgud,
     RatedVC,
     RatedVcBusyError,
+    RatedVcLeave,
     ResultsPost,
     StatusChange,
     TooManyInactiveError,
@@ -1562,12 +1563,47 @@ class TestRatedVcMembers:
         new = await user_db.create_rated_vc(43, 2.0, 3.0, 'guild1', ['u1', 'u2'])
 
         # A finished contest keeps its members, and their ratings.
-        assert await user_db.leave_rated_vc(old, 'u1') == 0
-        assert await user_db.leave_rated_vc(new, 'u3') == 0
-        assert await user_db.leave_rated_vc(new, 'u1') == 1
+        assert await user_db.leave_rated_vc(old, 'u1', now=5.0) is RatedVcLeave.NOT_IN
+        assert await user_db.leave_rated_vc(new, 'u3', now=5.0) is RatedVcLeave.NOT_IN
+        assert await user_db.leave_rated_vc(new, 'u1', now=5.0) is RatedVcLeave.FREE
 
         assert await user_db.get_rated_vc_user_ids(old) == ['u1', 'u2']
         assert await user_db.get_rated_vc_user_ids(new) == ['u2']
+
+    async def test_leaving_before_the_first_standings_takes_the_member_out(
+        self, user_db
+    ):
+        vc_id = await user_db.create_rated_vc(42, 0.0, 9.0, 'guild1', ['u1', 'u2'])
+
+        assert await user_db.leave_rated_vc(vc_id, 'u1', now=1.0) is RatedVcLeave.FREE
+
+        assert await user_db.get_rated_vc_user_ids(vc_id) == ['u2']
+        assert await user_db.get_ongoing_rated_vc_of('u1') is None
+        assert await user_db.leave_rated_vc(vc_id, 'u1', now=2.0) is RatedVcLeave.NOT_IN
+
+    async def test_leaving_after_the_first_standings_keeps_the_member(self, user_db):
+        vc_id = await user_db.create_rated_vc(42, 0.0, 9.0, 'guild1', ['u1', 'u2'])
+        await user_db.set_rated_vc_standings_message(vc_id, 77)
+
+        assert await user_db.leave_rated_vc(vc_id, 'u1', now=3.0) is RatedVcLeave.LATE
+        # Leaving again changes nothing: they left at 3.
+        assert (
+            await user_db.leave_rated_vc(vc_id, 'u1', now=4.0)
+            is RatedVcLeave.ALREADY_LEFT
+        )
+
+        members = await user_db.get_rated_vc_members(vc_id)
+        assert sorted((m.user_id, m.left_at) for m in members) == [
+            ('u1', 3.0),
+            ('u2', None),
+        ]
+        # Still in it, so in no other until it ends.
+        assert (await user_db.get_ongoing_rated_vc_of('u1')).id == vc_id
+        with pytest.raises(RatedVcBusyError):
+            await user_db.create_rated_vc(43, 5.0, 9.0, 'guild1', ['u1'])
+        # And it still rates them.
+        changes = await user_db.record_rated_vc_results(vc_id, {'u1': -20, 'u2': 20})
+        assert changes == {'u1': (1500, 1480), 'u2': (1500, 1520)}
 
     async def test_the_ongoing_contest_of_a_member_is_found_in_any_server(
         self, user_db
@@ -1744,7 +1780,7 @@ class TestUpsertsKeepOneRow:
             ),
             (
                 lambda db, n: db.update_vc_rating(1, 'u1', n),
-                'SELECT * FROM rated_vc_users',
+                'SELECT vc_id, user_id, rating FROM rated_vc_users',
                 (1, 'u1', 2),
             ),
         ],

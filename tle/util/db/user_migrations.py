@@ -509,6 +509,16 @@ async def _keep_the_server_and_handles_of_challenges_and_duels(
             await db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {kind}')
 
 
+async def _keep_when_members_left_rated_vcs(db: Database) -> None:
+    """When a member left a rated virtual contest after its first standings,
+    so that it still rates them, on what they had sent by then. Those who
+    haven't left, or left before, keep NULL.
+    """
+    # Unless it is there already: a file's migrations can run again.
+    if not await _has_column(db, 'rated_vc_users', 'left_at'):
+        await db.execute('ALTER TABLE rated_vc_users ADD COLUMN left_at REAL')
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
@@ -533,5 +543,10 @@ MIGRATIONS: tuple[Migration, ...] = (
         8,
         'keep the server and handles of challenges and duels',
         _keep_the_server_and_handles_of_challenges_and_duels,
+    ),
+    Migration(
+        9,
+        'keep when members left rated virtual contests',
+        _keep_when_members_left_rated_vcs,
     ),
 )

@@ -370,6 +370,8 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         ('at version 6', user_migrations.MIGRATIONS[:7], 7),
         # A look for each of the 5 columns of challenges and duels, each added.
         ('at version 7', user_migrations.MIGRATIONS[:8], 14),
+        # The same, with when members left rated vcs.
+        ('at version 8', user_migrations.MIGRATIONS[:9], 6),
     ],
     ids=[
         '1 on an old file',
@@ -381,6 +383,7 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         '6',
         '7',
         '8',
+        '9',
     ],
 )
 async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
@@ -493,6 +496,33 @@ async def test_challenges_and_duels_given_before_keep_no_server_or_handle(
     # Judged as before, with the handle linked where it is claimed.
     assert challenge == [(None, None)]
     assert duels == [(None, None, None)]
+
+
+async def test_members_of_rated_vcs_before_have_not_left(tmp_path: Path) -> None:
+    path = tmp_path / 'user.db'
+    load(USER_DB_BEFORE_VERSIONS, path)
+    db = await bare(path)
+    try:
+        await migrate(db, user_migrations.MIGRATIONS[:8])
+        await db.execute(
+            'INSERT INTO rated_vcs (contest_id, start_time, finish_time, status,'
+            " guild_id) VALUES (1, 0, 1, 0, 'g')"
+        )
+        await db.execute("INSERT INTO rated_vc_users (vc_id, user_id) VALUES (1, 'u')")
+    finally:
+        await db.close()
+
+    await open_and_close(UserDbConn(str(path)))
+    # Its migration can run again on the file.
+    db = await bare(path)
+    try:
+        await user_migrations.MIGRATIONS[8].apply(db)
+    finally:
+        await db.close()
+
+    with closing(sqlite3.connect(path)) as conn:
+        members = conn.execute('SELECT user_id, left_at FROM rated_vc_users').fetchall()
+    assert members == [('u', None)]
 
 
 async def test_rated_vcs_finished_before_are_never_posted(tmp_path: Path) -> None:
