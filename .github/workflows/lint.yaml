@@ -42,4 +42,8 @@ jobs:
           pip install .
           pip install pip-audit
       - name: Run pip-audit
-        run: pip-audit
+        # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow's ImageMath divide and
+        # modulo crash on a crafted image, in every release, with no fix yet.
+        # The bot never uses ImageMath, and neither does matplotlib, which is
+        # what installs Pillow. Drop the ignore once Pillow ships a fix.
+        run: pip-audit --ignore-vuln CVE-2026-137940
