@@ -419,6 +419,84 @@ async def test_a_decision_on_another_command_does_not_count(bot: AccessBot) -> N
     assert ephemeral_flags(ctx) == [True]
 
 
+# Commands that always answer privately on slash
+
+
+@pytest.fixture
+def clist_private_on_slash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The clist group, as /link and /kcpc are, always answers privately on
+    slash."""
+    monkeypatch.setattr(table, 'PRIVATE_ON_SLASH', frozenset({'clist'}))
+
+
+@pytest.mark.usefixtures('clist_private_on_slash')
+@pytest.mark.parametrize('name', ['clist', 'clist future'])
+async def test_a_private_on_slash_command_answers_privately_whatever_it_asks(
+    bot: AccessBot, name: str
+) -> None:
+    # Even when the access check says public, and the command forgets
+    # ephemeral=True.
+    answered, deferred, typed = (make_context(bot, name) for _ in range(3))
+    for ctx in (answered, deferred, typed):
+        decide(ctx, Outcome.PUBLIC)
+
+    await answered.send('first')
+    await answered.send('second', ephemeral=False)
+    await deferred.defer()
+    typing = typed.typing()
+
+    assert ephemeral_flags(answered) == [True, True]
+    response(deferred).defer.assert_awaited_once_with(ephemeral=True)
+    assert isinstance(typing, DeferTyping) and typing.ephemeral
+
+
+@pytest.mark.usefixtures('clist_private_on_slash')
+async def test_a_private_on_slash_command_is_private_without_an_access_service(
+    plain_bot: AccessBot,
+) -> None:
+    ctx = make_context(plain_bot, 'clist')
+
+    await ctx.send('hi')
+
+    assert ephemeral_flags(ctx) == [True]
+
+
+@pytest.mark.usefixtures('clist_private_on_slash')
+async def test_a_command_outside_private_on_slash_keeps_its_decision(
+    bot: AccessBot,
+) -> None:
+    ctx = make_context(bot, 'ping')
+    decide(ctx, Outcome.PUBLIC)
+
+    await ctx.send('hi')
+
+    assert ephemeral_flags(ctx) == [False]
+
+
+@pytest.mark.usefixtures('clist_private_on_slash')
+async def test_a_private_on_slash_command_used_with_the_prefix_posts_as_before(
+    bot: AccessBot, posted: AsyncMock
+) -> None:
+    ctx = make_context(bot, 'clist', slash=False)
+
+    await ctx.send('hi')
+
+    posted.assert_awaited_once()
+
+
+@pytest.mark.usefixtures('clist_private_on_slash')
+async def test_a_late_answer_of_a_private_on_slash_command_is_dropped(
+    bot: AccessBot, posted: AsyncMock
+) -> None:
+    ctx = make_context(bot, 'clist', expired=True)
+    decide(ctx, Outcome.PUBLIC)
+
+    with pytest.raises(PrivateAnswerExpired):
+        await ctx.send('too late')
+
+    nothing_sent(ctx, posted)
+
+
 # With the access check
 
 

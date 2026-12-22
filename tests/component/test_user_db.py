@@ -18,6 +18,7 @@ from tle.kcpc.core.migrations import migrate
 from tle.util.db import user_migrations
 from tle.util.db.user_db_conn import (
     DUEL_EXPIRY_TIME,
+    REFERRAL_WINDOW,
     DatabaseDisabledError,
     Duel,
     DuelType,
@@ -27,6 +28,7 @@ from tle.util.db.user_db_conn import (
     RatedVC,
     RatedVcBusyError,
     RatedVcLeave,
+    Referral,
     ResultsPost,
     StatusChange,
     TooManyInactiveError,
@@ -1715,6 +1717,104 @@ class TestBotRoles:
         assert await user_db.adopt_bot_role(1, 'rank:expert', 11) == 11
         assert await user_db.adopt_bot_role(1, 'rank:expert', 12) == 11
         assert await user_db.get_bot_roles(1) == {'rank:expert': 11}
+
+
+class TestTrustReferrals:
+    async def refer(self, user_db, target, *, at, referrer=1, guild=10, cap=3):
+        return await user_db.claim_referral(guild, referrer, target, now=at, cap=cap)
+
+    async def test_the_fourth_in_24_hours_is_refused(self, user_db):
+        for target, at in ((2, 100.0), (3, 200.0), (4, 300.0)):
+            claim = await self.refer(user_db, target, at=at)
+            assert claim.referral_id is not None
+            assert claim.free_at is None
+
+        refused = await self.refer(user_db, 5, at=400.0)
+
+        # A place comes free when the first of the three turns 24 hours old.
+        assert refused.referral_id is None
+        assert refused.free_at == 100.0 + REFERRAL_WINDOW
+        assert [r.target_id for r in await user_db.referrals_by(10, 1)] == [4, 3, 2]
+
+    async def test_one_older_than_24_hours_no_longer_counts(self, user_db):
+        for target, at in ((2, 100.0), (3, 200.0), (4, 300.0)):
+            await self.refer(user_db, target, at=at)
+
+        assert (await self.refer(user_db, 5, at=100.0 + REFERRAL_WINDOW)).referral_id
+        assert (
+            await self.refer(user_db, 6, at=100.0 + REFERRAL_WINDOW)
+        ).referral_id is None
+
+    async def test_the_limit_is_for_each_referrer_in_each_server(self, user_db):
+        for target in (2, 3, 4):
+            await self.refer(user_db, target, at=100.0)
+
+        assert (await self.refer(user_db, 5, at=101.0, referrer=9)).referral_id
+        assert (await self.refer(user_db, 5, at=101.0, guild=20)).referral_id
+        assert (await self.refer(user_db, 5, at=101.0)).referral_id is None
+
+    async def test_the_window_is_24_hours(self, user_db):
+        hour = 60 * 60
+        for target in (2, 3, 4):
+            await self.refer(user_db, target, at=0.0)
+
+        # Still counted 23 hours on; no longer just after 24.
+        assert (await self.refer(user_db, 5, at=23.0 * hour)).referral_id is None
+        assert (await self.refer(user_db, 5, at=24.0 * hour + 1)).referral_id
+
+    async def test_a_place_comes_free_by_the_last_three(self, user_db):
+        # Made five while a moderator, then no longer one.
+        for target, at in ((2, 100.0), (3, 200.0), (4, 300.0), (5, 400.0), (6, 500.0)):
+            await self.refer(user_db, target, at=at, cap=None)
+
+        refused = await self.refer(user_db, 7, at=600.0)
+
+        # The third newest turns 24 hours old first, among the last three.
+        assert refused.free_at == 300.0 + REFERRAL_WINDOW
+
+    async def test_no_cap_is_no_limit(self, user_db):
+        for target in range(2, 12):
+            claim = await self.refer(user_db, target, at=100.0, cap=None)
+            assert claim.referral_id is not None
+        assert len(await user_db.referrals_by(10, 1)) == 10
+
+    async def test_a_dropped_referral_frees_its_place(self, user_db):
+        await self.refer(user_db, 2, at=100.0)
+        await self.refer(user_db, 3, at=101.0)
+        last = await self.refer(user_db, 4, at=102.0)
+
+        await user_db.drop_referral(last.referral_id)
+
+        assert (await self.refer(user_db, 5, at=103.0)).referral_id is not None
+        assert [r.target_id for r in await user_db.referrals_by(10, 1)] == [5, 3, 2]
+
+    async def test_two_at_once_cant_both_take_the_last_place(self, user_db):
+        await self.refer(user_db, 2, at=100.0)
+        await self.refer(user_db, 3, at=101.0)
+
+        claims = await asyncio.gather(
+            self.refer(user_db, 4, at=102.0), self.refer(user_db, 5, at=102.0)
+        )
+
+        assert sorted(claim.referral_id is None for claim in claims) == [False, True]
+        assert len(await user_db.referrals_by(10, 1)) == 3
+
+    async def test_who_made_a_member_trusted_newest_first(self, user_db):
+        await self.refer(user_db, 5, at=100.0, referrer=1)
+        await self.refer(user_db, 5, at=300.0, referrer=2)
+        await self.refer(user_db, 5, at=200.0, referrer=3, guild=20)
+        await self.refer(user_db, 6, at=400.0, referrer=1)
+
+        assert await user_db.referrals_of(10, 5) == [
+            Referral(2, 5, 300.0),
+            Referral(1, 5, 100.0),
+        ]
+        assert await user_db.referrals_of(20, 5) == [Referral(3, 5, 200.0)]
+        assert await user_db.referrals_by(10, 1) == [
+            Referral(1, 6, 400.0),
+            Referral(1, 5, 100.0),
+        ]
+        assert await user_db.referrals_of(10, 1) == []
 
 
 class TestHandleRace:

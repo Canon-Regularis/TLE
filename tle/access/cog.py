@@ -1493,15 +1493,18 @@ def _subtree(
 def _still_limited(
     bot: commands.Bot, target: _Target | None, settings: GuildAccess
 ) -> list[str]:
-    """A line naming the limits that still apply to ``target``'s commands."""
+    """A line naming the limits that still apply to ``target``'s commands:
+    for a group, every command in it; else the command itself, and not a
+    command that only shares its limits (``table.SHARED_LIMITS``).
+    """
     if target is None:
         return []
-    keys = {
-        key
-        for command in _subtree(bot, target)
-        for key in limit_keys(command.qualified_name)
-        if key in settings.limits
-    }
+    names = (
+        [command.qualified_name for command in _subtree(bot, target)]
+        if target.whole
+        else [target.name]
+    )
+    keys = {key for name in names for key in limit_keys(name) if key in settings.limits}
     if not keys:
         return []
     limits = '\n'.join(

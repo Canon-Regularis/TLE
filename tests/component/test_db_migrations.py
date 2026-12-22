@@ -175,7 +175,7 @@ async def test_a_user_db_from_before_versions_keeps_its_data(tmp_path: Path) -> 
     # were first recorded.
     after = contents(path)
     started = after.pop('rank_update_start')
-    assert after == {**before, 'bot_role': [], 'rank_update': []}
+    assert after == {**before, 'bot_role': [], 'rank_update': [], 'trust_referral': []}
     assert len(started) == 1
     cache_path = tmp_path / 'cache.db'
     load(CACHE_DB_BEFORE_VERSIONS, cache_path)
@@ -523,6 +523,40 @@ async def test_members_of_rated_vcs_before_have_not_left(tmp_path: Path) -> None
     with closing(sqlite3.connect(path)) as conn:
         members = conn.execute('SELECT user_id, left_at FROM rated_vc_users').fetchall()
     assert members == [('u', None)]
+
+
+async def test_referrals_are_kept_from_migration_10(tmp_path: Path) -> None:
+    path = tmp_path / 'user.db'
+    load(USER_DB_BEFORE_VERSIONS, path)
+    await open_and_close(UserDbConn(str(path)))
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(
+            'INSERT INTO trust_referral (guild_id, referrer_id, target_id, '
+            "referred_at) VALUES ('1', '2', '3', 4.0)"
+        )
+        conn.commit()
+
+    # Its migration can run again on the file, and keeps what it holds.
+    db = await bare(path)
+    try:
+        assert user_migrations.MIGRATIONS[9].version == 10
+        await user_migrations.MIGRATIONS[9].apply(db)
+    finally:
+        await db.close()
+
+    with closing(sqlite3.connect(path)) as conn:
+        rows = conn.execute(
+            'SELECT guild_id, referrer_id, target_id, referred_at FROM trust_referral'
+        ).fetchall()
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE tbl_name = 'trust_referral' "
+                "AND type = 'index'"
+            )
+        }
+    assert rows == [('1', '2', '3', 4.0)]
+    assert indexes == {'ix_trust_referral_referrer', 'ix_trust_referral_target'}
 
 
 async def test_rated_vcs_finished_before_are_never_posted(tmp_path: Path) -> None:

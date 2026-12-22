@@ -274,6 +274,25 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
+    (
+        'claim_referral',
+        lambda db: db.claim_referral(1, 2, 3, now=0.0, cap=3),
+        'ix_trust_referral_referrer',
+        # The at most ``cap`` rows the index found.
+        r'^SCAN \(subquery|^SCAN \w+$',
+    ),
+    (
+        'referrals_by',
+        lambda db: db.referrals_by(1, 2),
+        'ix_trust_referral_referrer',
+        None,
+    ),
+    (
+        'referrals_of',
+        lambda db: db.referrals_of(1, 2),
+        'ix_trust_referral_target',
+        None,
+    ),
 ]
 
 

@@ -12,8 +12,9 @@ top-level slash command by the rules of the commands in it:
 - one that the code already gives default permissions keeps them, with all
   its commands;
 - one whose commands are all for staff (``STAFF_LEVELS``) needs a permission
-  to be seen: Manage Messages if they are all for moderators, and Manage
-  Server otherwise. All its commands stay, the bot owner's too;
+  to be seen: Manage Messages if any of them is for moderators, who may use
+  that one, and Manage Server otherwise. All its commands stay, the bot
+  owner's and the admins' too;
 - from any other group, the commands for staff are removed, and then the
   subgroups left empty.
 
@@ -90,7 +91,8 @@ def apply_visibility(
         elif command.default_permissions is not None:
             visibility.hidden[command.name] = _names(command.default_permissions)
         elif all(level in STAFF_LEVELS for level in levels.values()):
-            if all(level is Who.MODERATOR for level in levels.values()):
+            # Shown to those who can use at least one of its commands.
+            if any(level is Who.MODERATOR for level in levels.values()):
                 permissions = discord.Permissions(manage_messages=True)
             else:
                 permissions = discord.Permissions(manage_guild=True)

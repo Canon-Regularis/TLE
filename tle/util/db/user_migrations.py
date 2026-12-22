@@ -519,6 +519,30 @@ async def _keep_when_members_left_rated_vcs(db: Database) -> None:
         await db.execute('ALTER TABLE rated_vc_users ADD COLUMN left_at REAL')
 
 
+async def _keep_who_referred_whom(db: Database) -> None:
+    """Each time a member made another trusted with ;handle refer, in which
+    server and when: so that the daily limit on referrals holds across
+    restarts, and moderators can see who made a member trusted.
+    """
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS trust_referral (
+            id INTEGER PRIMARY KEY,
+            guild_id TEXT NOT NULL,
+            referrer_id TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            referred_at REAL NOT NULL
+        )
+    """)
+    await db.execute("""
+        CREATE INDEX IF NOT EXISTS ix_trust_referral_referrer
+        ON trust_referral (guild_id, referrer_id, referred_at)
+    """)
+    await db.execute("""
+        CREATE INDEX IF NOT EXISTS ix_trust_referral_target
+        ON trust_referral (guild_id, target_id, referred_at)
+    """)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
@@ -549,4 +573,5 @@ MIGRATIONS: tuple[Migration, ...] = (
         'keep when members left rated virtual contests',
         _keep_when_members_left_rated_vcs,
     ),
+    Migration(10, 'keep who referred whom', _keep_who_referred_whom),
 )

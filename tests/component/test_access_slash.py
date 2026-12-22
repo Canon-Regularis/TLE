@@ -425,7 +425,7 @@ AFTER: dict[str, tuple[int | None, list[Any]]] = {
     'purge': (MANAGE_GUILD, []),
     'roles': (MANAGE_MESSAGES, ['show', 'now', 'auto', 'publish']),
     'board': (
-        MANAGE_GUILD,
+        MANAGE_MESSAGES,
         ['show', 'add', 'clear', 'debug', 'wipe', ('feeds', ['add', 'sync'])],
     ),
     'mods': (MANAGE_GUILD, ['show', 'kick']),
@@ -458,7 +458,9 @@ HIDDEN = {
     'inspect': 'manage_guild',
     'purge': 'manage_guild',
     'roles': 'manage_messages',
-    'board': 'manage_guild',
+    # Mostly admins' commands, but a moderator may use board clear, so the
+    # tree is shown to those who can manage messages.
+    'board': 'manage_messages',
     'mods': 'manage_guild',
     'club': 'manage_guild',
     'legacy': 'ban_members',
@@ -632,7 +634,18 @@ async def test_a_tree_of_moderators_commands_needs_manage_messages(
     assert menu(bot)['roles'] == (MANAGE_MESSAGES, ['show', 'now', 'auto', 'publish'])
 
 
-@pytest.mark.parametrize('name', ['configure', 'inspect', 'board'])
+async def test_a_staff_tree_with_one_moderators_command_needs_manage_messages(
+    bot: commands.Bot, rules: Rules
+) -> None:
+    # Mostly admins' commands, but moderators may use board clear, so they
+    # must see the tree; the access rules refuse them the rest.
+    apply_visibility(bot, rules)
+
+    permissions, _subcommands = menu(bot)['board']
+    assert permissions == MANAGE_MESSAGES
+
+
+@pytest.mark.parametrize('name', ['configure', 'inspect'])
 async def test_a_tree_of_other_staff_commands_needs_manage_server(
     bot: commands.Bot, rules: Rules, name: str
 ) -> None:
