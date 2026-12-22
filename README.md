@@ -71,6 +71,21 @@ everything.
   that name, the bot gives none, so choose the role).
   `/handle refer`, `;handle grandfather` and a handle rated 1900 or more
   before 11 September 2024 give it.
+- **Referrals.** A trusted member makes another member trusted with
+  `/handle refer`. Neither may be in purgatory, and bots can't be made
+  trusted. A member who isn't a moderator or admin can make 3 members trusted
+  in any 24 hours, in each server; the bot says when they can refer again.
+  Each referral is kept, written to the log file and posted in the staff
+  channel, naming both members without pinging them. The post is left out if
+  there is no staff channel; if it is a forum, or the bot lacks Send Messages
+  or Embed Links there, it is left out and the log file says so. A moderator
+  sees who made a member trusted, and whom they made trusted, with
+  `;handle referrals @member`, and takes the role away with
+  `;handle untrust @member`, which lists the same. Both take a mention or an
+  ID, so they work for someone who has left or was banned. The members they
+  referred keep the role, so take it from each in turn if need be. Both work
+  in the staff channel alone. Referrals made before this was added aren't
+  known.
 - **Rank roles.** With `/roleupdate auto on`, which is for admins, the bot
   updates every linked member's rank role after each rated round, and gives a
   linked member who rejoins theirs; with it off, members keep their rank roles
