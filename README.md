@@ -71,9 +71,10 @@ everything.
   that name, the bot gives none, so choose the role).
   `/handle refer`, `;handle grandfather` and a handle rated 1900 or more
   before 11 September 2024 give it.
-- **Rank roles.** With `/roleupdate auto on`, the bot updates every linked
-  member's rank role after each rated round, and gives a linked member who
-  rejoins theirs; with it off, members keep their rank roles until
+- **Rank roles.** With `/roleupdate auto on`, which is for admins, the bot
+  updates every linked member's rank role after each rated round, and gives a
+  linked member who rejoins theirs; with it off, members keep their rank roles
+  until
   `/roleupdate now`. A member it can't update, as their rank has no role it
   may give, Discord refuses, or Codeforces no longer has their handle, is
   skipped, and
@@ -194,7 +195,9 @@ everything.
   even if part of it fails to close; `;meta backup` copies the databases now
   (see §6); `;meta tasks` shows the bot's background tasks, such as the cache
   updates: when each next runs, when it last ran, and its failures; `;cache …`
-  reloads the Codeforces caches that every server shares.
+  reloads the Codeforces caches that every server shares. `;meta backup` and
+  `;meta tasks` can show file paths and errors, so they answer only in the
+  staff channel.
 
 ### KCPC club features
 
@@ -427,11 +430,16 @@ started. Admins turn the results posts off, or on again, with
 TLE's own contest reminders (`;remind`) also ping for Codeforces rounds. In a
 server that uses KCPC's contest reminders, a TLE admin should switch TLE's off
 with `;remind clear`, or members are pinged twice for each round. Likewise,
-TLE's `;roleupdate publish here` posts the rank changes and the top rating
+TLE's `;roleupdate channel here` posts the rank changes and the top rating
 gains of a server's members after each rated Codeforces round, in the channel
 where it was run. A server that wants one post per round should turn off one
-of them: TLE's with `;roleupdate publish off`, or KCPC's with
-`/kcpc contests results off`, which stops its AtCoder results too.
+of them: TLE's with `;roleupdate channel off`, or KCPC's with
+`/kcpc contests results off`, which stops its AtCoder results too. Choosing
+TLE's channel is for admins; a moderator's `;roleupdate publish 1950` posts
+one finished contest's rank changes, in the channel where it is run. The
+channel command was part of `roleupdate publish`, so every limit on
+`roleupdate publish`, whenever it was set, holds for `roleupdate channel`
+too, and `/access limit` lists both.
 
 #### Account linking
 
@@ -772,7 +780,8 @@ server's admins choose its bot channels and its staff channel with
   you the bot owner. The owner's commands concern every server the bot is in:
   `;meta kill`, `;meta guilds`, `;meta backup`, `;meta tasks`, `;cache …` and
   the club contests (`/kcpc contests add`, `settime`, `remove` and `sync`). They work
-  in any channel, for the owner alone; the club contest commands also need the
+  in any channel, for the owner alone, except `;meta backup` and `;meta tasks`,
+  which work only in the staff channel; the club contest commands also need the
   owner to be an admin of the server they are used in (Manage Server or the
   admin role).
 - The bot finds its owners when it starts, so changes to the application's
@@ -783,14 +792,19 @@ server's admins choose its bot channels and its staff channel with
 
 - `/help` answers only the member who asked, and lists the commands they can
   use where they ask.
+- `/link`, `/unlink`, `/notify` and `/handle identify`, and the server setup
+  under `/access` and `/kcpc`, always answer privately on slash, wherever
+  they are used, every message of the answer included.
 - A member slash command outside the bot channels answers privately: Discord
   marks the answer "Only you can see this".
 - `;` commands work in bot channels only, and most staff ones in the staff
   channel alone. A refused `;` command with a slash form says so: "Or use
   `/x` here: only you will see the answer."
-- Members don't see staff commands in their slash lists. The trees of
-  moderators' commands (`/_nogud`, `/_unregistervc`, `/roleupdate`) need
-  Manage Messages to be seen, and the other staff trees (`/access`, `/kcpc`,
+- Members don't see staff commands in their slash lists. The staff trees
+  with moderators' commands (`/_nogud`, `/_unregistervc`, `/roleupdate`) need
+  Manage Messages to be seen, even if some of their commands are for admins,
+  such as `/roleupdate auto` and `channel`, and the other staff trees
+  (`/access`, `/kcpc`,
   `/starboard`, `/set_ratedvc_channel`, `/_updatestatus`) need Manage Server.
   Staff commands in members' groups, such as `;handle set`, have no slash
   form, and neither has `;cache`.
@@ -897,7 +911,8 @@ A limit tightens a command's rule in one server; it never loosens it.
 ### Integrations: staff slash commands for moderators
 
 Discord shows a hidden slash command only to members with the permission it
-needs: Manage Messages for the moderators' trees, Manage Server for the rest.
+needs: Manage Messages for the trees with moderators' commands, Manage Server
+for the rest.
 A moderator, developer or admin who has only the role doesn't see them, but
 can use the `;` forms in the staff channel. To show them the slash commands
 too, open
