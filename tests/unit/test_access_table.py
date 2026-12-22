@@ -26,6 +26,7 @@ from tle.access.table import (
     PRIVATE_ON_SLASH,
     PROTECTED_ROOTS,
     RULES,
+    SHARED_LIMITS,
     TWINS,
     by_direct_message,
     canonical,
@@ -193,16 +194,26 @@ EXPECTED: tuple[tuple[Who, Where, tuple[str, ...]], ...] = (
             'handle unmagic_debug',
             'roleupdate',
             'roleupdate now',
-            'roleupdate auto',
         ),
     ),
-    # Setup commands that act on the channel they are used in.
+    # Posting one contest's rank changes in the channel it is used in.
     (MODERATOR, ANYWHERE, ('roleupdate publish',)),
-    (ADMIN, ANYWHERE, ('remind here', 'set_ratedvc_channel', 'starboard here')),
+    # Setup commands that choose the channel for automatic posts.
+    (
+        ADMIN,
+        ANYWHERE,
+        (
+            'remind here',
+            'set_ratedvc_channel',
+            'starboard here',
+            'roleupdate channel',
+        ),
+    ),
     (
         ADMIN,
         STAFF,
         (
+            'roleupdate auto',
             'remind clear',
             'handle grandfather',
             '_updatestatus',
@@ -253,14 +264,14 @@ EXPECTED: tuple[tuple[Who, Where, tuple[str, ...]], ...] = (
     (DEVELOPER, STAFF, ('meta git',)),
     (DEVELOPER, STAFF_ONLY, ('kcpc status',)),
     # What every server shares: the bot owner's alone.
+    # Backups and tasks can show file paths and errors.
+    (OWNER, STAFF, ('meta backup', 'meta tasks')),
     (
         OWNER,
         ANYWHERE,
         (
             'meta kill',
             'meta guilds',
-            'meta backup',
-            'meta tasks',
             'cache',
             'cache contests',
             'cache problems',
@@ -297,7 +308,7 @@ def test_every_rule() -> None:
     }
     assert wrong == {}
     assert sorted(set(RULES) - set(expected)) == []
-    assert len(RULES) == len(expected) == 160
+    assert len(RULES) == len(expected) == 161
 
 
 @pytest.mark.parametrize(
@@ -315,10 +326,11 @@ def test_every_rule() -> None:
         ),
         # The group's own callback only shows its help.
         (['kcpc contests'], Rule(ADMIN, STAFF)),
-        (
-            ['meta kill', 'meta guilds', 'meta backup', 'meta tasks'],
-            Rule(OWNER, ANYWHERE),
-        ),
+        (['meta kill', 'meta guilds'], Rule(OWNER, ANYWHERE)),
+        (['meta backup', 'meta tasks'], Rule(OWNER, STAFF)),
+        (['roleupdate auto'], Rule(ADMIN, STAFF)),
+        (['roleupdate channel'], Rule(ADMIN, ANYWHERE)),
+        (['roleupdate publish'], Rule(MODERATOR, ANYWHERE)),
         (
             [
                 'cache',
@@ -368,7 +380,7 @@ def by_root() -> dict[str, list[Rule]]:
 
 def test_the_trees_kept_out_of_members_slash_lists() -> None:
     # Removed from the slash list when every command in the tree is the bot
-    # owner's; hidden behind Manage Messages when every one is for moderators,
+    # owner's; hidden behind Manage Messages when any one is for moderators,
     # and behind Manage Server when every one is for some other staff.
     trees = by_root()
     owners = {
@@ -380,7 +392,7 @@ def test_the_trees_kept_out_of_members_slash_lists() -> None:
         if all(rule.who in STAFF_LEVELS for rule in rules)
     }
     moderators = {
-        root for root in staff if all(rule.who is MODERATOR for rule in trees[root])
+        root for root in staff if any(rule.who is MODERATOR for rule in trees[root])
     }
 
     assert owners == {'cache'}
@@ -609,6 +621,16 @@ def test_the_owners_commands_that_need_an_admin_are_those_kcpc_checks() -> None:
         ('weekly current', ('weekly', 'weekly *')),
         ('handle', ('handle show', 'handle show *', 'handle *')),
         ('  duel   register ', ('duel register', 'duel register *', 'duel *')),
+        # It was part of roleupdate publish, so it takes publish's limit too.
+        (
+            'roleupdate channel',
+            (
+                'roleupdate channel',
+                'roleupdate channel *',
+                'roleupdate *',
+                'roleupdate publish',
+            ),
+        ),
         ('', ()),
         ('   ', ()),
     ],
@@ -635,7 +657,11 @@ def test_a_group_key_covers_exactly_the_group_and_its_subcommands() -> None:
     assert covered == {'contests', 'contests live', 'contests upcoming'}
 
     for name in names:
-        for key in limit_keys(name)[1:]:
+        keys = limit_keys(name)
+        if canonical(name) in SHARED_LIMITS:
+            assert keys[-1] == SHARED_LIMITS[canonical(name)]
+            keys = keys[:-1]
+        for key in keys[1:]:
             group = key.removesuffix(' *')
             assert f'{canonical(name)} '.startswith(f'{group} '), (name, key)
 
@@ -1137,8 +1163,8 @@ def test_the_reader_refuses_what_it_cannot_read(source: str) -> None:
         declared_commands(source)
 
 
-def test_the_cogs_declare_104_tle_and_50_kcpc_commands() -> None:
-    assert len(declared_in(TLE_COG_FILES)) == 104
+def test_the_cogs_declare_105_tle_and_50_kcpc_commands() -> None:
+    assert len(declared_in(TLE_COG_FILES)) == 105
     assert len(declared_in(KCPC_COG_FILES)) == 50
 
 
@@ -1148,8 +1174,8 @@ def test_the_table_has_a_rule_for_exactly_the_declared_commands() -> None:
 
     assert sorted(names - ruled) == [], 'commands without a rule'
     assert sorted(ruled - names) == [], 'rules for no command'
-    assert len(names) == 164
-    assert len(RULES) == 164 - len(TWINS) == 160
+    assert len(names) == 165
+    assert len(RULES) == 165 - len(TWINS) == 161
 
 
 def test_the_kcpc_admin_groups_are_attached_under_kcpc() -> None:

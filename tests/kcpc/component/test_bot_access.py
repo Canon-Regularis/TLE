@@ -24,9 +24,10 @@ from tests.kcpc.component.booting import booted
 from tle import constants
 from tle.__main__ import TLEBot
 from tle.access.context import TLEContext
-from tle.access.rules import Outcome
+from tle.access.rules import Limit, Outcome
 from tle.access.service import SLASH_HINT, cached_decision
 from tle.access.settings import GuildAccess
+from tle.util.cache import ContestNotFound
 from tle.util.discord_common import NOT_ALLOWED_MESSAGE, REFUSAL_DELETE_AFTER
 
 # Real snowflakes are 64-bit, so use big ones.
@@ -207,6 +208,91 @@ def post(posted: AsyncMock) -> tuple[discord.Embed, dict[str, Any]]:
     assert posted.await_args is not None
     options = dict(posted.await_args.kwargs)
     return options.pop('embed'), options
+
+
+def staff_member(guild: MagicMock, role: str) -> MagicMock:
+    """A member with TLE's role named ``role``, and no permission."""
+    member = MagicMock(spec=discord.Member, id=MEMBER_ID, guild=guild, bot=False)
+    member.guild_permissions = discord.Permissions.none()
+    staff_role = MagicMock(spec=discord.Role, id=MEMBER_ID + 1)
+    staff_role.name = role
+    member.roles = [staff_role]
+    return member
+
+
+@pytest.mark.parametrize('content', [';roleupdate auto on', ';roleupdate channel here'])
+async def test_a_moderator_may_not_choose_where_or_whether_rank_changes_go(
+    bot: TLEBot, guild: MagicMock, posted: AsyncMock, content: str
+) -> None:
+    moderator = staff_member(guild, 'Moderator')
+
+    ctx = await use_prefix(bot, moderator, STAFF_CHANNEL_ID, content)
+
+    decision = cached_decision(ctx)
+    assert decision is not None and decision.outcome is Outcome.NOT_ALLOWED
+    posted.assert_not_awaited()
+    assert await bot.user_db.get_rankup_channel(GUILD_ID) is None
+    assert not await bot.user_db.has_auto_role_update_enabled(GUILD_ID)
+
+
+@pytest.mark.parametrize('channel_id', [STAFF_CHANNEL_ID, GENERAL_ID])
+async def test_a_moderator_may_still_publish_one_contest_s_rank_changes(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    channel_id: int,
+) -> None:
+    # The Codeforces caches, which booting skips, don't know the contest, so
+    # the command runs and answers as for any unknown contest.
+    cf_cache = MagicMock()
+    cf_cache.contest_cache.get_contest.side_effect = ContestNotFound(1950)
+    monkeypatch.setattr(bot, 'cf_cache', cf_cache, raising=False)
+    moderator = staff_member(guild, 'Moderator')
+
+    ctx = await use_prefix(bot, moderator, channel_id, ';roleupdate publish 1950')
+
+    decision = cached_decision(ctx)
+    assert decision is not None and decision.outcome is Outcome.PUBLIC
+    cf_cache.contest_cache.get_contest.assert_called_once_with(1950)
+    embed, _options = post(posted)
+    assert embed.description == 'Contest with ID `1950` not found.'
+
+
+async def test_an_admin_may_choose_the_rank_change_channel(
+    bot: TLEBot, guild: MagicMock, posted: AsyncMock
+) -> None:
+    admin = staff_member(guild, 'Admin')
+
+    ctx = await use_prefix(bot, admin, GENERAL_ID, ';roleupdate channel here')
+
+    decision = cached_decision(ctx)
+    assert decision is not None and decision.outcome is Outcome.PUBLIC
+    assert await bot.user_db.get_rankup_channel(GUILD_ID) == GENERAL_ID
+    embed, _options = post(posted)
+    assert embed.description == (
+        'Rank changes will be posted in this channel after each rated contest.'
+    )
+
+
+async def test_a_limit_on_publish_holds_for_the_channel_command_too(
+    bot: TLEBot, guild: MagicMock, posted: AsyncMock
+) -> None:
+    # A server that switched publish off before the channel command split
+    # from it keeps the channel locked too.
+    settings = GuildAccess(
+        frozenset({BOT_CHANNEL_ID}),
+        STAFF_CHANNEL_ID,
+        limits={'roleupdate publish': Limit(off=True)},
+    )
+    await bot.access.change(GUILD_ID, lambda _: settings)
+    admin = staff_member(guild, 'Admin')
+
+    ctx = await use_prefix(bot, admin, GENERAL_ID, ';roleupdate channel here')
+
+    decision = cached_decision(ctx)
+    assert decision is not None and decision.outcome is Outcome.OFF
+    assert await bot.user_db.get_rankup_channel(GUILD_ID) is None
 
 
 async def test_the_bot_owner_s_prefix_command_gets_no_reply(

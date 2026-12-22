@@ -1,7 +1,8 @@
 """The context of every command, which keeps private answers private.
 
 When the access check decides that a slash command answers only the member
-who used it, ``TLEContext`` makes everything the command sends private: each
+who used it, or the command is one that always answers privately on slash
+(``table.PRIVATE_ON_SLASH``), ``TLEContext`` makes everything it sends private: each
 message, and the deferral that ``defer`` and ``typing`` send first. It never
 makes an answer public. A private answer that comes after the interaction has
 expired raises ``PrivateAnswerExpired`` instead, since discord.py would post it
@@ -16,6 +17,7 @@ from discord.context_managers import Typing
 from discord.ext import commands
 from discord.ext.commands.context import DeferTyping
 
+from tle.access import table
 from tle.access.service import cached_decision
 from tle.util.discord_common import PrivateAnswerExpired
 
@@ -24,9 +26,9 @@ class TLEContext(commands.Context[Any]):
     """The bot's command context.
 
     A prefix command's messages reply to the message that ran it, without
-    pinging its author. A slash command's are private if the access check
-    said so, or if no check decided on it although the bot has an access
-    service.
+    pinging its author. A slash command's are private if it always answers
+    privately on slash, if the access check said so, or if no check decided
+    on it although the bot has an access service.
     """
 
     async def send(self, *args: Any, **kwargs: Any) -> discord.Message:
@@ -68,6 +70,9 @@ class TLEContext(commands.Context[Any]):
         """Whether this slash command must answer only the member who used it."""
         if self.interaction is None:
             return False
+        command = self.command
+        if command is not None and table.private_on_slash(command.qualified_name):
+            return True
         decision = cached_decision(self)
         if decision is not None:
             return decision.private

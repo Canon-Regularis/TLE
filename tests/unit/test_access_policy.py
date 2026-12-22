@@ -188,8 +188,10 @@ def test_the_bot_owners_commands_ignore_limits(name: str) -> None:
     # The club contest commands need the owner to be an admin too, as KCPC's
     # own check on them does.
     who = {OWNER, ADMIN} if name.startswith('kcpc contests') else {OWNER}
+    # Backups and tasks answer only in the staff channel, limits or not.
+    where = STAFF if name in ('meta backup', 'meta tasks') else ANYWHERE
 
-    assert effective_for(name, access) == rule(who, ANYWHERE)
+    assert effective_for(name, access) == rule(who, where)
 
 
 @pytest.mark.parametrize('name', sorted(OWNER_AND_ADMIN))

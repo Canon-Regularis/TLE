@@ -88,7 +88,13 @@ SLASH_LIST: dict[str, tuple[int | None, set[str]]] = {
     '_updatestatus': (MANAGE_SERVER, {'_updatestatus'}),
     'roleupdate': (
         MANAGE_MESSAGES,
-        {'roleupdate show', 'roleupdate now', 'roleupdate auto', 'roleupdate publish'},
+        {
+            'roleupdate show',
+            'roleupdate now',
+            'roleupdate auto',
+            'roleupdate channel',
+            'roleupdate publish',
+        },
     ),
     'role': (None, {'role'}),
     # Meta

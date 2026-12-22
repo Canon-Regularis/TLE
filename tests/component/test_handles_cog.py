@@ -261,7 +261,7 @@ def test_no_command_checks_roles_of_its_own(cog: Any) -> None:
     # own would refuse what /help offers.
     commands_ = list(cog.walk_commands())
 
-    assert len(commands_) == 20
+    assert len(commands_) == 21
     assert [command.qualified_name for command in commands_ if command.checks] == []
 
 
@@ -871,10 +871,10 @@ async def test_roleupdate_auto_refuses_another_value_politely(
     assert not await user_db.has_auto_role_update_enabled(GUILD_ID)
 
 
-async def test_roleupdate_publish_here_posts_rank_changes_in_this_channel(
+async def test_roleupdate_channel_here_posts_rank_changes_in_this_channel(
     cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await type(cog).publish.callback(cog, ctx, 'here')
+    await type(cog).channel.callback(cog, ctx, 'here')
 
     assert await user_db.get_rankup_channel(GUILD_ID) == CHANNEL_ID
     assert replies(ctx) == [
@@ -882,7 +882,7 @@ async def test_roleupdate_publish_here_posts_rank_changes_in_this_channel(
     ]
 
 
-async def test_roleupdate_publish_here_refuses_a_thread(
+async def test_roleupdate_channel_here_refuses_a_thread(
     handles: ModuleType, cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
     # The posts go to the channel found among the server's channels, which
@@ -892,27 +892,64 @@ async def test_roleupdate_publish_here_refuses_a_thread(
     )
 
     with pytest.raises(handles.HandleCogError) as raised:
-        await type(cog).publish.callback(cog, ctx, 'here')
+        await type(cog).channel.callback(cog, ctx, 'here')
 
     assert str(raised.value) == NOT_IN_A_THREAD_MESSAGE
     assert await user_db.get_rankup_channel(GUILD_ID) is None
     ctx.send.assert_not_awaited()
 
 
-async def test_roleupdate_publish_off_stops_the_posts(
+async def test_roleupdate_channel_off_stops_the_posts(
     handles: ModuleType, cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
     await user_db.set_rankup_channel(GUILD_ID, CHANNEL_ID)
 
-    await type(cog).publish.callback(cog, ctx, 'off')
+    await type(cog).channel.callback(cog, ctx, 'off')
 
     assert await user_db.get_rankup_channel(GUILD_ID) is None
     assert replies(ctx) == ['Rank changes will no longer be posted after contests.']
     with pytest.raises(handles.HandleCogError) as raised:
-        await type(cog).publish.callback(cog, ctx, 'off')
+        await type(cog).channel.callback(cog, ctx, 'off')
     assert str(raised.value) == (
         "Rank changes aren't posted after contests, so there is nothing to stop."
     )
+
+
+async def test_roleupdate_channel_refuses_another_value_politely(
+    handles: ModuleType, cog: Any, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).channel.callback(cog, ctx, 'maybe')
+
+    assert str(raised.value) == 'Choose `here` or `off`.'
+    assert await user_db.get_rankup_channel(GUILD_ID) is None
+    ctx.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize('arg', ['here', 'off'])
+async def test_roleupdate_publish_here_and_off_point_to_the_channel_command(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    arg: str,
+) -> None:
+    # A moderator may publish, but only an admin may choose the channel.
+    await user_db.set_rankup_channel(GUILD_ID, CHANNEL_ID + 1)
+    rating_changes = AsyncMock()
+    monkeypatch.setattr(cf.contest, 'ratingChanges', rating_changes)
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).publish.callback(cog, ctx, arg)
+
+    assert str(raised.value) == (
+        'Choosing the rank-change channel is now its own admin command: '
+        f'`/roleupdate channel arg:{arg}`.'
+    )
+    assert await user_db.get_rankup_channel(GUILD_ID) == CHANNEL_ID + 1
+    rating_changes.assert_not_awaited()
+    ctx.send.assert_not_awaited()
 
 
 async def test_roleupdate_publish_refuses_another_value_politely(
@@ -929,9 +966,7 @@ async def test_roleupdate_publish_refuses_another_value_politely(
     with pytest.raises(handles.HandleCogError) as raised:
         await type(cog).publish.callback(cog, ctx, 'soon')
 
-    assert str(raised.value) == (
-        'Choose `here`, `off` or a contest ID, such as `1950`.'
-    )
+    assert str(raised.value) == 'Choose a contest ID, such as `1950`.'
     assert await user_db.get_rankup_channel(GUILD_ID) is None
     rating_changes.assert_not_awaited()
     ctx.defer.assert_not_awaited()
@@ -1202,10 +1237,9 @@ async def run(bot: commands.Bot, member: MagicMock, typed: str) -> Any:
     [
         ('roleupdate auto maybe', 'Choose `on` or `off`.'),
         ('roleupdate auto', 'Choose `on` or `off`.'),
-        (
-            'roleupdate publish',
-            'Choose `here`, `off` or a contest ID, such as `1950`.',
-        ),
+        ('roleupdate channel maybe', 'Choose `here` or `off`.'),
+        ('roleupdate channel', 'Choose `here` or `off`.'),
+        ('roleupdate publish', 'Choose a contest ID, such as `1950`.'),
         ('role', 'Choose `give` to take the role, or `remove` to drop it.'),
         ('role give', 'Choose `duel` or `vc`.'),
     ],
@@ -1235,6 +1269,24 @@ async def test_roleupdate_auto_offers_on_and_off_as_a_slash_command(
     assert [choice.value for choice in option.choices] == ['on', 'off']
     assert option.description == (
         'on to update rank roles after each rated contest; off to stop'
+    )
+
+
+async def test_roleupdate_channel_offers_here_and_off_as_a_slash_command(
+    live_bot: commands.Bot,
+) -> None:
+    group = live_bot.tree.get_command('roleupdate')
+    assert isinstance(group, discord.app_commands.Group)
+    channel = group.get_command('channel')
+    assert isinstance(channel, discord.app_commands.Command)
+
+    (option,) = channel.parameters
+
+    assert option.name == 'arg'
+    assert [choice.value for choice in option.choices] == ['here', 'off']
+    assert option.description == (
+        'here to post rank changes in this channel after each rated contest; '
+        'off to stop'
     )
 
 

@@ -2496,6 +2496,46 @@ async def test_reset_of_a_command_without_a_limit_of_its_own_says_what_limits_it
     assert await user_db.get_all_access_settings() == stored
 
 
+@pytest.fixture
+def challenge_shares_register_s_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Duel challenge takes duel register's limits too, as roleupdate channel
+    takes roleupdate publish's."""
+    monkeypatch.setattr(
+        table, 'SHARED_LIMITS', MappingProxyType({'duel challenge': 'duel register'})
+    )
+
+
+@pytest.mark.usefixtures('challenge_shares_register_s_limits')
+async def test_reset_of_a_command_leaves_out_a_limit_of_one_sharing_its_limits(
+    bot: AccessBot, admin: MagicMock
+) -> None:
+    # Challenge's own limit doesn't limit register, so register's reset
+    # mustn't say it does.
+    await configure(bot, limits={'duel challenge': Limit(off=True)})
+
+    embed = await reset(bot, admin, 'duel register')
+
+    assert embed.title == 'Nothing changed'
+    assert embed.description == NO_OWN_LIMIT_TEXT.format(name='duel register')
+
+
+@pytest.mark.usefixtures('challenge_shares_register_s_limits')
+async def test_reset_of_a_command_that_shares_limits_names_the_shared_one(
+    bot: AccessBot, admin: MagicMock
+) -> None:
+    await configure(bot, limits={'duel register': Limit(off=True)})
+
+    embed = await reset(bot, admin, 'duel challenge')
+
+    assert embed.title == 'Nothing changed'
+    assert embed.description == '\n'.join(
+        [
+            NO_OWN_LIMIT_TEXT.format(name='duel challenge'),
+            STILL_LIMITED_TEXT.format(limits='`duel register`: switched off.'),
+        ]
+    )
+
+
 async def test_reset_clears_the_limits_of_a_command_the_bot_no_longer_has(
     bot: AccessBot, admin: MagicMock
 ) -> None:

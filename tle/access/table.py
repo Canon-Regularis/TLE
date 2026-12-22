@@ -105,21 +105,28 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'handle list': Rule(Who.EVERYONE, Where.BOT_ONLY),
         'roleupdate': Rule(Who.MODERATOR, Where.STAFF),
         'roleupdate now': Rule(Who.MODERATOR, Where.STAFF),
-        'roleupdate auto': Rule(Who.MODERATOR, Where.STAFF),
+        # Turning automatic rank role updates on or off changes every
+        # member's roles, and choosing where rank changes are posted, or
+        # stopping them, is like every other channel for automatic posts: both
+        # are for admins.
+        'roleupdate auto': Rule(Who.ADMIN, Where.STAFF),
+        'roleupdate channel': Rule(Who.ADMIN, Where.ANYWHERE),
         'roleupdate publish': Rule(Who.MODERATOR, Where.ANYWHERE),
         'role': Rule(Who.EVERYONE, Where.BOT),
         'handle refer': Rule(Who.TRUSTED, Where.BOT_ONLY),
         'handle grandfather': Rule(Who.ADMIN, Where.STAFF),
         # Meta. Stopping the bot, listing its servers and its tasks, and
-        # backing up the databases concern every server.
+        # backing up the databases concern every server. Backups and tasks
+        # can show file paths and errors, so they answer only in the staff
+        # channel.
         'meta': Rule(Who.EVERYONE, Where.BOT),
         'meta kill': Rule(Who.OWNER, Where.ANYWHERE),
         'meta ping': Rule(Who.EVERYONE, Where.BOT),
         'meta git': Rule(Who.DEVELOPER, Where.STAFF),
         'meta uptime': Rule(Who.EVERYONE, Where.BOT),
         'meta guilds': Rule(Who.OWNER, Where.ANYWHERE),
-        'meta backup': Rule(Who.OWNER, Where.ANYWHERE),
-        'meta tasks': Rule(Who.OWNER, Where.ANYWHERE),
+        'meta backup': Rule(Who.OWNER, Where.STAFF),
+        'meta tasks': Rule(Who.OWNER, Where.STAFF),
         # Starboard
         'starboard': Rule(Who.ADMIN, Where.STAFF),
         'starboard add': Rule(Who.ADMIN, Where.STAFF),
@@ -228,6 +235,12 @@ PROTECTED_ROOTS = frozenset({'help', 'access'})
 PRIVATE_ON_SLASH = frozenset(
     {'help', 'access', 'kcpc', 'link', 'unlink', 'notify', 'handle identify'}
 )
+# The commands that also take the limits of another command, because they
+# used to be part of it: choosing the rank-change channel was `roleupdate
+# publish here` and `off`, so a server's limit on publish still holds there.
+SHARED_LIMITS: Mapping[str, str] = MappingProxyType(
+    {'roleupdate channel': 'roleupdate publish'}
+)
 # The commands that answer by direct message, never in the channel.
 BY_DIRECT_MESSAGE = frozenset({'meta guilds'})
 # The bot owner's commands that the owner may use only as an admin of the
@@ -289,14 +302,18 @@ def limit_keys(name: str) -> tuple[str, ...]:
     """The keys of every limit that applies to command ``name``.
 
     For a canonical name n whose groups are a1 (the nearest) to ak (the
-    top-level one), that is n, 'n *', 'a1 *' and so on to 'ak *'.
+    top-level one), that is n, 'n *', 'a1 *' and so on to 'ak *'. A command
+    in SHARED_LIMITS also takes the key of the command it shares limits
+    with, after its own.
     """
     words = canonical(name).split()
     if not words:
         return ()
     groups = (' '.join(words[:end]) for end in range(len(words) - 1, 0, -1))
     full = ' '.join(words)
-    return (full, f'{full} *', *(f'{group} *' for group in groups))
+    keys = (full, f'{full} *', *(f'{group} *' for group in groups))
+    shared = SHARED_LIMITS.get(full)
+    return keys if shared is None else (*keys, shared)
 
 
 @dataclass(frozen=True)

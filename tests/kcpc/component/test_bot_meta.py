@@ -181,7 +181,7 @@ async def test_the_bot_owner_backs_up_the_databases_without_any_role(
 ) -> None:
     owner = make_member(guild, OWNER_ID)
 
-    await use_prefix(bot, owner, BOT_CHANNEL_ID, ';meta backup')
+    await use_prefix(bot, owner, STAFF_CHANNEL_ID, ';meta backup')
 
     # The stand-in user database is in memory, so only kcpc.db is copied.
     [copy] = (tmp_path / 'db' / 'backups').glob('kcpc.db.*.bak')
@@ -189,6 +189,29 @@ async def test_the_bot_owner_backs_up_the_databases_without_any_role(
     assert answer.kwargs['content'] == (
         f'`kcpc.db`: copied to `{copy.name}` ({describe_size(copy.stat().st_size)})'
     )
+
+
+@pytest.mark.parametrize('channel_id', [BOT_CHANNEL_ID, GENERAL_ID])
+@pytest.mark.parametrize('content', [';meta backup', ';meta tasks'])
+async def test_the_bot_owner_s_backups_and_tasks_answer_only_in_the_staff_channel(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    tmp_path: Path,
+    channel_id: int,
+    content: str,
+) -> None:
+    # They can show file paths and errors, which members mustn't see.
+    owner = make_member(guild, OWNER_ID)
+
+    ctx = await use_prefix(bot, owner, channel_id, content)
+
+    decision = cached_decision(ctx)
+    assert decision is not None and decision.outcome is Outcome.WRONG_CHANNEL
+    assert not list((tmp_path / 'db' / 'backups').glob('*.bak'))
+    # Only the refusal, which names no file and no task.
+    for call in posted.await_args_list:
+        assert 'kcpc.db' not in str(call)
 
 
 async def test_the_bot_owner_reloads_a_cache_without_any_role(

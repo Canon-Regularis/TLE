@@ -63,9 +63,8 @@ _MEMBER_LIST_GRACE = 30 * 60
 # option instead, such as arg.
 _CHOICES = {
     ('roleupdate auto', 'arg'): 'Choose `on` or `off`.',
-    ('roleupdate publish', 'arg'): (
-        'Choose `here`, `off` or a contest ID, such as `1950`.'
-    ),
+    ('roleupdate channel', 'arg'): 'Choose `here` or `off`.',
+    ('roleupdate publish', 'arg'): 'Choose a contest ID, such as `1950`.',
     ('role', 'action'): 'Choose `give` to take the role, or `remove` to drop it.',
     ('role', 'which'): 'Choose `duel` or `vc`.',
 }
@@ -1781,21 +1780,20 @@ class Handles(commands.Cog):
             raise HandleCogError(_CHOICES['roleupdate auto', 'arg'])
 
     @roleupdate.command(
-        brief='Post rank changes here after each contest, or for one contest now'
+        name='channel', brief='Post rank changes here after each contest, or stop'
     )
     @app_commands.describe(
-        arg='here to post after each contest, off to stop, or a contest ID to post '
-        'its changes now'
+        arg='here to post rank changes in this channel after each rated contest; '
+        'off to stop'
     )
-    async def publish(self, ctx: commands.Context, arg: str) -> None:
-        """Post this server's rank changes and biggest rating gains in this
-        channel. With here, they come after each rated contest, until you use
-        off. With a contest ID, that contest's come now.
+    async def channel(self, ctx: commands.Context, arg: Literal['here', 'off']) -> None:
+        """Choose where this server's rank changes and biggest rating gains
+        are posted after each rated contest. With here, they come in this
+        channel, until you use off.
 
         Examples:
-            /roleupdate publish arg:here
-            /roleupdate publish arg:1950
-            ;roleupdate publish off
+            /roleupdate channel arg:here
+            ;roleupdate channel off
         """
         if arg == 'here':
             if isinstance(ctx.channel, discord.Thread):
@@ -1820,11 +1818,33 @@ class Handles(commands.Cog):
                 )
             )
         else:
-            try:
-                contest_id = int(arg)
-            except ValueError:
-                raise HandleCogError(_CHOICES['roleupdate publish', 'arg'])
-            await self._publish_now(ctx, contest_id)
+            # Discord offers only here and off, and ;roleupdate channel takes
+            # no other value, so only a stray value gets here.
+            raise HandleCogError(_CHOICES['roleupdate channel', 'arg'])
+
+    @roleupdate.command(brief="Post one contest's rank changes here now")
+    @app_commands.describe(arg='the ID of the contest whose rank changes to post')
+    async def publish(self, ctx: commands.Context, arg: str) -> None:
+        """Post this server's rank changes and biggest rating gains in one
+        finished contest, in this channel, now. To post them after each rated
+        contest, an admin uses /roleupdate channel.
+
+        Examples:
+            /roleupdate publish arg:1950
+            ;roleupdate publish 1950
+        """
+        if arg in ('here', 'off'):
+            # Choosing the channel was part of this command, and is now an
+            # admin's command of its own.
+            raise HandleCogError(
+                'Choosing the rank-change channel is now its own admin command: '
+                f'`/roleupdate channel arg:{arg}`.'
+            )
+        try:
+            contest_id = int(arg)
+        except ValueError:
+            raise HandleCogError(_CHOICES['roleupdate publish', 'arg'])
+        await self._publish_now(ctx, contest_id)
 
     async def _publish_now(self, ctx: commands.Context, contest_id: int) -> None:
         try:
