@@ -192,6 +192,8 @@ EXPECTED: tuple[tuple[Who, Where, tuple[str, ...]], ...] = (
         (
             'handle unmagic_all',
             'handle unmagic_debug',
+            'handle untrust',
+            'handle referrals',
             'roleupdate',
             'roleupdate now',
         ),
@@ -308,7 +310,7 @@ def test_every_rule() -> None:
     }
     assert wrong == {}
     assert sorted(set(RULES) - set(expected)) == []
-    assert len(RULES) == len(expected) == 161
+    assert len(RULES) == len(expected) == 163
 
 
 @pytest.mark.parametrize(
@@ -433,6 +435,8 @@ def test_the_staff_commands_in_members_trees() -> None:
         'handle remove',
         'handle unmagic_all',
         'handle unmagic_debug',
+        'handle untrust',
+        'handle referrals',
         'handle grandfather',
         'meta git',
         'meta kill',
@@ -1163,8 +1167,8 @@ def test_the_reader_refuses_what_it_cannot_read(source: str) -> None:
         declared_commands(source)
 
 
-def test_the_cogs_declare_105_tle_and_50_kcpc_commands() -> None:
-    assert len(declared_in(TLE_COG_FILES)) == 105
+def test_the_cogs_declare_107_tle_and_50_kcpc_commands() -> None:
+    assert len(declared_in(TLE_COG_FILES)) == 107
     assert len(declared_in(KCPC_COG_FILES)) == 50
 
 
@@ -1174,8 +1178,8 @@ def test_the_table_has_a_rule_for_exactly_the_declared_commands() -> None:
 
     assert sorted(names - ruled) == [], 'commands without a rule'
     assert sorted(ruled - names) == [], 'rules for no command'
-    assert len(names) == 165
-    assert len(RULES) == 165 - len(TWINS) == 161
+    assert len(names) == 167
+    assert len(RULES) == 167 - len(TWINS) == 163
 
 
 def test_the_kcpc_admin_groups_are_attached_under_kcpc() -> None:

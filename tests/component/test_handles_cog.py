@@ -30,7 +30,9 @@ from discord.ext.commands.view import StringView
 
 from tests.dbfaults import fails_cleanly_at_every_statement
 from tle import constants
+from tle.access.rules import Asker
 from tle.access.service import AccessService
+from tle.access.settings import GuildAccess
 from tle.util import (
     codeforces_api as cf,
     codeforces_common as cf_common,
@@ -39,14 +41,16 @@ from tle.util import (
     oauth,
 )
 from tle.util.cache import ContestNotFound
-from tle.util.db.user_db_conn import DummyUserDbConn, UserDbConn
+from tle.util.db.user_db_conn import DummyUserDbConn, Referral, UserDbConn
 from tle.util.discord_common import NOT_IN_A_THREAD_MESSAGE
 
 # Real snowflakes are 64-bit, so use big ones.
 GUILD_ID = 1_100_000_000_000_000_001
 MEMBER_ID = 1_200_000_000_000_000_001
 OTHER_MEMBER_ID = 1_200_000_000_000_000_002
+THIRD_MEMBER_ID = 1_200_000_000_000_000_003
 CHANNEL_ID = 1_300_000_000_000_000_001
+STAFF_CHANNEL_ID = 1_300_000_000_000_000_009
 PING_ROLE_ID = 1_400_000_000_000_000_001
 TRUSTED_ROLE_ID = 1_400_000_000_000_000_002
 PURGATORY_ROLE_ID = 1_400_000_000_000_000_003
@@ -169,6 +173,8 @@ def make_member(
     member.name = member.display_name
     member.roles = list(roles)
     member.joined_at = joined_at
+    member.bot = False
+    member.guild_permissions = discord.Permissions.none()
 
     async def add_roles(*added: discord.Role, reason: str | None = None) -> None:
         member.roles = [*member.roles, *added]
@@ -261,7 +267,7 @@ def test_no_command_checks_roles_of_its_own(cog: Any) -> None:
     # own would refuse what /help offers.
     commands_ = list(cog.walk_commands())
 
-    assert len(commands_) == 21
+    assert len(commands_) == 23
     assert [command.qualified_name for command in commands_ if command.checks] == []
 
 
@@ -1994,6 +2000,810 @@ async def test_handle_refer_gives_the_trusted_role_the_server_chose(
     await type(cog).refer.callback(cog, ctx, target)
 
     assert target.roles == [chosen]
+
+
+# Referrals: who may refer, how many a day, and the record of each
+
+# Not a whole second, as time.time() never is. (NOW is the rank updates' clock.)
+REFERRAL_NOW = 1_800_000_000.25
+TRUSTED_ROLE_NOT_TAKEN = (
+    "I can't take the trusted role: it must be below my highest role, and I need "
+    'the Manage Roles permission.'
+)
+
+
+@pytest.fixture
+def clock(handles: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It is REFERRAL_NOW, for the cog."""
+    monkeypatch.setattr(handles.time, 'time', lambda: REFERRAL_NOW)
+
+
+@pytest.fixture
+def trusted(guild: MagicMock, clock: None) -> discord.Role:
+    """The server's trusted role, by its default name; and it is REFERRAL_NOW."""
+    role = make_role(guild, TRUSTED_ROLE_ID, 'Trusted', position=2)
+    guild.roles = [*guild.roles, role]
+    return role
+
+
+@pytest.fixture
+def purgatory(guild: MagicMock) -> discord.Role:
+    role = make_role(guild, PURGATORY_ROLE_ID, 'Purgatory', position=2)
+    guild.roles = [*guild.roles, role]
+    return role
+
+
+def stand_in_access(
+    staff_channel: int | None = STAFF_CHANNEL_ID, *, broken: bool = False
+) -> MagicMock:
+    """An access service whose server has ``staff_channel``, and whose staff
+    are those with TLE's roles.
+    """
+    access = MagicMock()
+    access.guild_access.return_value = GuildAccess(
+        staff_channel=staff_channel, broken=broken
+    )
+    access.asker.side_effect = lambda member: Asker(
+        manage_guild=member.guild_permissions.manage_guild,
+        admin_role=discord_common.has_staff_role(member, 'admin'),
+        moderator_role=discord_common.has_staff_role(member, 'moderator'),
+        trusted_role=discord_common.has_staff_role(member, 'trusted'),
+    )
+    return access
+
+
+@pytest.fixture
+def staff_channel(guild: MagicMock, bot: MagicMock) -> MagicMock:
+    """The server's staff channel, where the bot may post."""
+    channel = MagicMock(spec=discord.TextChannel, id=STAFF_CHANNEL_ID)
+    channel.permissions_for.return_value = discord.Permissions(
+        send_messages=True, embed_links=True
+    )
+    channel.send = AsyncMock()
+    guild.get_channel.side_effect = {STAFF_CHANNEL_ID: channel}.get
+    bot.access = stand_in_access()
+    return channel
+
+
+async def refer(cog: Any, ctx: MagicMock, target: MagicMock) -> None:
+    await type(cog).refer.callback(cog, ctx, target)
+
+
+def staff_post(channel: MagicMock) -> str:
+    """The one post in the staff channel, which pings nobody."""
+    channel.send.assert_awaited_once()
+    sent = channel.send.await_args
+    mentions = sent.kwargs['allowed_mentions']
+    assert not (
+        mentions.everyone or mentions.users or mentions.roles or mentions.replied_user
+    )
+    return sent.kwargs['embed'].description
+
+
+async def test_handle_refer_refuses_a_referrer_in_purgatory(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    trusted: discord.Role,
+    purgatory: discord.Role,
+    user_db: UserDbConn,
+) -> None:
+    # Put in purgatory, they kept the trusted role.
+    member.roles = [trusted, purgatory]
+    target = make_member(ctx.guild, OTHER_MEMBER_ID)
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await refer(cog, ctx, target)
+
+    assert str(raised.value) == "You're in purgatory, so you can't refer anyone."
+    target.add_roles.assert_not_awaited()
+    assert await user_db.referrals_by(GUILD_ID, MEMBER_ID) == []
+
+
+async def test_handle_refer_refuses_a_bot(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+) -> None:
+    target = make_member(ctx.guild, OTHER_MEMBER_ID)
+    target.bot = True
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await refer(cog, ctx, target)
+
+    assert str(raised.value) == "Bots can't be made trusted."
+    target.add_roles.assert_not_awaited()
+    assert await user_db.referrals_by(GUILD_ID, MEMBER_ID) == []
+
+
+@pytest.mark.parametrize('with_access', [True, False])
+async def test_the_fourth_referral_in_a_day_is_refused_even_after_a_reload(
+    handles: ModuleType,
+    bot: MagicMock,
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    trusted: discord.Role,
+    with_access: bool,
+) -> None:
+    member.roles = [trusted]
+    if with_access:
+        bot.access = stand_in_access(None)
+    for offset in range(3):
+        await refer(cog, ctx, make_member(ctx.guild, OTHER_MEMBER_ID + 10 + offset))
+    fourth = make_member(ctx.guild, OTHER_MEMBER_ID)
+    refused = (
+        "You've made 3 members trusted in the last 24 hours. You can refer again "
+        # 24 hours after the first, rounded up: the place is free only then.
+        '<t:1800086401:R>.'
+    )
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await refer(cog, ctx, fourth)
+    assert str(raised.value) == refused
+
+    # The limit counts what the database keeps, so a reloaded cog holds it.
+    reloaded = handles.Handles(bot)
+    with pytest.raises(handles.HandleCogError) as raised:
+        await refer(reloaded, ctx, fourth)
+    assert str(raised.value) == refused
+    assert fourth.roles == []
+
+
+@pytest.mark.parametrize(
+    ('staff', 'with_access'),
+    [
+        ('Moderator', True),
+        ('Admin', True),
+        ('Moderator', False),
+        ('Admin', False),
+        ('manage_guild', True),
+        ('manage_guild', False),
+    ],
+)
+async def test_moderators_and_admins_may_refer_more_than_3_a_day(
+    bot: MagicMock,
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    trusted: discord.Role,
+    staff: str,
+    with_access: bool,
+) -> None:
+    if staff == 'manage_guild':
+        member.guild_permissions = discord.Permissions(manage_guild=True)
+    else:
+        member.roles = [make_role(guild, TRUSTED_ROLE_ID + 7, staff, position=3)]
+    if with_access:
+        bot.access = stand_in_access(None)
+    targets = [make_member(guild, OTHER_MEMBER_ID + 10 + n) for n in range(5)]
+
+    for target in targets:
+        await refer(cog, ctx, target)
+
+    assert all(target.roles == [trusted] for target in targets)
+    # Still kept, so moderators can see them.
+    assert len(await user_db.referrals_by(GUILD_ID, MEMBER_ID)) == 5
+
+
+async def test_a_referral_defers_before_its_slow_steps(
+    cog: Any,
+    ctx: MagicMock,
+    trusted: discord.Role,
+    staff_channel: MagicMock,
+) -> None:
+    steps: list[str] = []
+    ctx.defer.side_effect = lambda *args, **kwargs: steps.append('defer')
+    staff_channel.send.side_effect = lambda *args, **kwargs: steps.append('post')
+    target = make_member(ctx.guild, OTHER_MEMBER_ID)
+    target.add_roles.side_effect = lambda *roles, reason=None: steps.append('role')
+
+    await refer(cog, ctx, target)
+
+    # Every refusal comes before the defer, so the error handler's private
+    # answer stays private on slash.
+    assert steps == ['role', 'defer', 'post']
+
+
+async def test_a_refused_referral_isnt_deferred(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    trusted: discord.Role,
+) -> None:
+    member.roles = [trusted]
+    for n in range(3):
+        await refer(cog, ctx, make_member(ctx.guild, OTHER_MEMBER_ID + 10 + n))
+    ctx.defer.reset_mock()
+
+    with pytest.raises(handles.HandleCogError):
+        await refer(cog, ctx, make_member(ctx.guild, OTHER_MEMBER_ID))
+
+    ctx.defer.assert_not_awaited()
+
+
+async def test_a_referral_is_kept_logged_and_posted_in_the_staff_channel(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    trusted: discord.Role,
+    staff_channel: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    member.roles = [trusted]
+    target = make_member(ctx.guild, OTHER_MEMBER_ID)
+
+    with caplog.at_level(logging.INFO):
+        await refer(cog, ctx, target)
+
+    assert target.roles == [trusted]
+    assert await user_db.referrals_of(GUILD_ID, OTHER_MEMBER_ID) == [
+        Referral(MEMBER_ID, OTHER_MEMBER_ID, REFERRAL_NOW)
+    ]
+    assert any(
+        record.levelno == logging.INFO
+        and f'{MEMBER_ID} made {OTHER_MEMBER_ID} trusted' in record.getMessage()
+        for record in caplog.records
+    )
+    assert staff_post(staff_channel) == (
+        f'{member.mention} made {target.mention} trusted with `handle refer`.'
+    )
+    # The bot's own permissions there.
+    staff_channel.permissions_for.assert_called_with(ctx.guild.me)
+    assert replies(ctx) == [
+        f'{target.mention} is now trusted, referred by {member.mention}.'
+    ]
+
+
+@pytest.mark.parametrize(
+    'access',
+    [None, stand_in_access(None), stand_in_access(broken=True)],
+    ids=['no access service', 'no staff channel', 'broken settings'],
+)
+async def test_without_a_staff_channel_a_referral_is_kept_all_the_same(
+    bot: MagicMock,
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+    access: MagicMock | None,
+) -> None:
+    channel = MagicMock(spec=discord.TextChannel, id=STAFF_CHANNEL_ID)
+    channel.send = AsyncMock()
+    guild.get_channel.side_effect = {STAFF_CHANNEL_ID: channel}.get
+    if access is not None:
+        bot.access = access
+    target = make_member(guild, OTHER_MEMBER_ID)
+
+    await refer(cog, ctx, target)
+
+    assert target.roles == [trusted]
+    assert len(await user_db.referrals_of(GUILD_ID, OTHER_MEMBER_ID)) == 1
+    channel.send.assert_not_awaited()
+
+
+async def test_a_moderators_referrals_are_posted_and_logged_too(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    purgatory: discord.Role,
+    staff_channel: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    member.roles = [make_role(guild, TRUSTED_ROLE_ID + 7, 'Moderator', position=3)]
+    targets = [make_member(guild, OTHER_MEMBER_ID + 10 + n) for n in range(4)]
+
+    with caplog.at_level(logging.INFO):
+        for target in targets:
+            await refer(cog, ctx, target)
+
+    assert staff_channel.send.await_count == 4
+    logged = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and 'trusted.' in record.getMessage()
+    ]
+    assert len(logged) == 4
+
+
+async def test_a_forum_staff_channel_gets_no_post_and_a_warning(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    purgatory: discord.Role,
+    staff_channel: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A forum takes no messages: only threads of its own.
+    forum = MagicMock(spec=discord.ForumChannel, id=STAFF_CHANNEL_ID)
+    forum.permissions_for.return_value = discord.Permissions(
+        send_messages=True, embed_links=True
+    )
+    guild.get_channel.side_effect = {STAFF_CHANNEL_ID: forum}.get
+    target = make_member(guild, OTHER_MEMBER_ID)
+
+    await refer(cog, ctx, target)
+
+    assert target.roles == [trusted]
+    assert [record.getMessage() for record in warned(caplog)] == [
+        f"Can't post in the staff channel {STAFF_CHANNEL_ID} of guild {GUILD_ID}: "
+        "it doesn't take messages."
+    ]
+
+
+async def test_a_staff_channel_that_is_gone_gets_no_post(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    staff_channel: MagicMock,
+    user_db: UserDbConn,
+) -> None:
+    guild.get_channel.side_effect = {}.get
+    target = make_member(guild, OTHER_MEMBER_ID)
+
+    await refer(cog, ctx, target)
+
+    assert target.roles == [trusted]
+    staff_channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    'permissions',
+    [discord.Permissions(send_messages=True), discord.Permissions(embed_links=True)],
+)
+async def test_a_staff_channel_the_bot_cant_post_in_is_left_out_with_a_warning(
+    cog: Any,
+    ctx: MagicMock,
+    trusted: discord.Role,
+    purgatory: discord.Role,
+    staff_channel: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+    permissions: discord.Permissions,
+) -> None:
+    staff_channel.permissions_for.return_value = permissions
+    target = make_member(ctx.guild, OTHER_MEMBER_ID)
+
+    await refer(cog, ctx, target)
+
+    staff_channel.send.assert_not_awaited()
+    staff_channel.permissions_for.assert_called_with(ctx.guild.me)
+    assert target.roles == [trusted]
+    assert [record.getMessage() for record in warned(caplog)] == [
+        f"Can't post in the staff channel {STAFF_CHANNEL_ID} of guild {GUILD_ID}."
+    ]
+
+
+async def test_staff_hear_of_a_referral_whose_reply_fails(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    trusted: discord.Role,
+    staff_channel: MagicMock,
+) -> None:
+    ctx.send.side_effect = discord.HTTPException(
+        MagicMock(status=500, reason='Server Error'), 'boom'
+    )
+    target = make_member(ctx.guild, OTHER_MEMBER_ID)
+
+    with pytest.raises(discord.HTTPException):
+        await refer(cog, ctx, target)
+
+    assert staff_post(staff_channel) == (
+        f'{member.mention} made {target.mention} trusted with `handle refer`.'
+    )
+
+
+async def test_a_failed_post_is_logged_and_the_referral_stands(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    trusted: discord.Role,
+    purgatory: discord.Role,
+    staff_channel: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    staff_channel.send.side_effect = discord.HTTPException(
+        MagicMock(status=500, reason='Server Error'), 'boom'
+    )
+    target = make_member(ctx.guild, OTHER_MEMBER_ID)
+
+    await refer(cog, ctx, target)
+
+    assert target.roles == [trusted]
+    assert len(await user_db.referrals_of(GUILD_ID, OTHER_MEMBER_ID)) == 1
+    assert replies(ctx) == [
+        f'{target.mention} is now trusted, referred by {member.mention}.'
+    ]
+    assert len(warned(caplog)) == 1
+    assert (
+        warned(caplog)[0]
+        .getMessage()
+        .startswith(f'Could not post in the staff channel of guild {GUILD_ID}:')
+    )
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        discord.Forbidden(MagicMock(status=403, reason='Forbidden'), 'Missing'),
+        discord.HTTPException(MagicMock(status=500, reason='Server Error'), 'boom'),
+    ],
+    ids=['refused', 'failed'],
+)
+async def test_a_referral_that_gives_no_role_doesnt_count(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    trusted: discord.Role,
+    staff_channel: MagicMock,
+    user_db: UserDbConn,
+    error: discord.HTTPException,
+) -> None:
+    member.roles = [trusted]
+    target = make_member(ctx.guild, OTHER_MEMBER_ID)
+    target.add_roles.side_effect = error
+
+    for _ in range(4):
+        with pytest.raises(handles.HandleCogError):
+            await refer(cog, ctx, target)
+
+    assert await user_db.referrals_by(GUILD_ID, MEMBER_ID) == []
+    staff_channel.send.assert_not_awaited()
+    # The limit was never reached: three more may still be made trusted.
+    for n in range(3):
+        await refer(cog, ctx, make_member(ctx.guild, OTHER_MEMBER_ID + 10 + n))
+    assert len(await user_db.referrals_by(GUILD_ID, MEMBER_ID)) == 3
+
+
+@pytest.mark.parametrize('already', ['trusted', 'in purgatory'])
+async def test_a_member_who_cant_be_made_trusted_doesnt_count(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    trusted: discord.Role,
+    purgatory: discord.Role,
+    staff_channel: MagicMock,
+    user_db: UserDbConn,
+    already: str,
+) -> None:
+    member.roles = [trusted]
+    role = trusted if already == 'trusted' else purgatory
+    target = make_member(ctx.guild, OTHER_MEMBER_ID, role)
+
+    for _ in range(4):
+        await refer(cog, ctx, target)
+
+    assert await user_db.referrals_by(GUILD_ID, MEMBER_ID) == []
+    staff_channel.send.assert_not_awaited()
+    target.add_roles.assert_not_awaited()
+
+
+async def referred(
+    user_db: UserDbConn, referrer: int, target: int, *, ago: float
+) -> None:
+    claim = await user_db.claim_referral(
+        GUILD_ID, referrer, target, now=REFERRAL_NOW - ago, cap=None
+    )
+    assert claim.referral_id is not None
+
+
+def when(ago: float) -> str:
+    return f'<t:{int(REFERRAL_NOW - ago)}:R>'
+
+
+async def test_handle_untrust_takes_the_role_and_lists_the_referrals(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    staff_channel: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID, trusted)
+    still = make_member(guild, OTHER_MEMBER_ID + 10, trusted)
+    dropped = make_member(guild, OTHER_MEMBER_ID + 11)
+    gone = OTHER_MEMBER_ID + 12  # has left the server
+    await referred(user_db, THIRD_MEMBER_ID, OTHER_MEMBER_ID, ago=400)
+    await referred(user_db, OTHER_MEMBER_ID, still.id, ago=300)
+    await referred(user_db, OTHER_MEMBER_ID, dropped.id, ago=200)
+    await referred(user_db, OTHER_MEMBER_ID, gone, ago=100)
+
+    with caplog.at_level(logging.INFO):
+        await type(cog).untrust.callback(cog, ctx, target)
+
+    assert target.roles == []
+    # Those they referred keep the role.
+    assert still.roles == [trusted]
+    assert replies(ctx) == [
+        f'{target.mention} is no longer trusted.\n'
+        f'Made trusted by <@{THIRD_MEMBER_ID}> {when(400)}.\n'
+        '\n'
+        'They have referred 3:\n'
+        f'- <@{gone}> {when(100)}, has left the server\n'
+        f'- <@{dropped.id}> {when(200)}, no longer trusted\n'
+        f'- <@{still.id}> {when(300)}, still trusted'
+    ]
+    # In the log file alone: a warning would reach the bot-wide log channel.
+    assert any(
+        record.levelno == logging.INFO
+        and f'{MEMBER_ID} took the trusted role from {OTHER_MEMBER_ID}'
+        in record.getMessage()
+        for record in caplog.records
+    )
+    assert warned(caplog) == []
+    # It is used in the staff channel alone, so it posts nothing more there.
+    staff_channel.send.assert_not_awaited()
+
+
+async def test_handle_untrust_of_a_member_who_isnt_trusted_still_lists(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID)
+
+    await type(cog).untrust.callback(cog, ctx, target)
+
+    target.remove_roles.assert_not_awaited()
+    assert replies(ctx) == [
+        f"{target.mention} isn't trusted.\n"
+        'No referral made them trusted.\n'
+        '\n'
+        'They have referred nobody.'
+    ]
+
+
+async def test_a_trusted_member_with_no_referral_got_the_role_another_way(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID, trusted)
+
+    await type(cog).referrals.callback(cog, ctx, target)
+
+    assert replies(ctx) == [
+        f'{target.mention} is trusted.\n'
+        'No referral made them trusted: they got the role another way, or before '
+        'referrals were kept.\n'
+        '\n'
+        'They have referred nobody.'
+    ]
+
+
+async def test_handle_untrust_of_a_member_no_referral_made_trusted(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID, trusted)
+
+    await type(cog).untrust.callback(cog, ctx, target)
+
+    assert target.roles == []
+    assert replies(ctx) == [
+        f'{target.mention} is no longer trusted.\n'
+        'No referral made them trusted: they got the role another way, or before '
+        'referrals were kept.\n'
+        '\n'
+        'They have referred nobody.'
+    ]
+
+
+@pytest.mark.parametrize('command', ['referrals', 'untrust'])
+async def test_someone_who_left_with_no_referral_is_said_to_have_none(
+    cog: Any,
+    ctx: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+    command: str,
+) -> None:
+    gone = MagicMock(spec=discord.User, id=OTHER_MEMBER_ID)
+
+    await getattr(type(cog), command).callback(cog, ctx, gone)
+
+    assert replies(ctx) == [
+        f"<@{OTHER_MEMBER_ID}> isn't in the server.\n"
+        'No referral made them trusted.\n'
+        '\n'
+        'They have referred nobody.'
+    ]
+
+
+@pytest.mark.parametrize('command', ['referrals', 'untrust'])
+async def test_the_referrals_of_someone_who_left_are_still_listed(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+    command: str,
+) -> None:
+    # Banned, say, after making an account of theirs trusted.
+    gone = MagicMock(spec=discord.User, id=OTHER_MEMBER_ID)
+    alt = make_member(guild, OTHER_MEMBER_ID + 10, trusted)
+    await referred(user_db, THIRD_MEMBER_ID, OTHER_MEMBER_ID, ago=400)
+    await referred(user_db, OTHER_MEMBER_ID, alt.id, ago=300)
+
+    await getattr(type(cog), command).callback(cog, ctx, gone)
+
+    assert replies(ctx) == [
+        f"<@{OTHER_MEMBER_ID}> isn't in the server.\n"
+        f'Made trusted by <@{THIRD_MEMBER_ID}> {when(400)}.\n'
+        '\n'
+        'They have referred 1:\n'
+        f'- <@{alt.id}> {when(300)}, still trusted'
+    ]
+    assert alt.roles == [trusted]
+
+
+@pytest.mark.parametrize(
+    ('error', 'text'),
+    [
+        (
+            discord.Forbidden(MagicMock(status=403, reason='Forbidden'), 'Missing'),
+            TRUSTED_ROLE_NOT_TAKEN,
+        ),
+        (
+            discord.HTTPException(MagicMock(status=500, reason='Error'), 'boom'),
+            'Something went wrong while taking the trusted role. Try again later.',
+        ),
+    ],
+    ids=['refused', 'failed'],
+)
+async def test_handle_untrust_that_discord_refuses_says_why(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    error: discord.HTTPException,
+    text: str,
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID, trusted)
+    target.remove_roles.side_effect = error
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).untrust.callback(cog, ctx, target)
+
+    assert str(raised.value) == text
+    ctx.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize('level', ['Admin', 'Moderator', 'Purgatory'])
+async def test_handle_untrust_wont_take_a_trusted_role_that_is_also_a_staff_role(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    clock: None,
+    level: str,
+) -> None:
+    # The trusted role an admin chose is the one .env names for another level.
+    chosen = make_role(guild, TRUSTED_ROLE_ID, level, position=2)
+    guild.roles = [*guild.roles, chosen]
+    discord_common.use_chosen_staff_roles(
+        lambda guild_id: {'trusted': TRUSTED_ROLE_ID} if guild_id == GUILD_ID else {}
+    )
+    target = make_member(guild, OTHER_MEMBER_ID, chosen)
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).untrust.callback(cog, ctx, target)
+
+    assert str(raised.value) == (
+        "I won't take the trusted role: the bot uses it to decide what members may "
+        'do. Ask an admin to fix the role.'
+    )
+    target.remove_roles.assert_not_awaited()
+    assert target.roles == [chosen]
+
+
+async def test_handle_untrust_wont_take_a_role_above_its_own(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    clock: None,
+) -> None:
+    high = make_role(guild, TRUSTED_ROLE_ID, 'Trusted', position=BOT_POSITION + 1)
+    guild.roles = [*guild.roles, high]
+    target = make_member(guild, OTHER_MEMBER_ID, high)
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).untrust.callback(cog, ctx, target)
+
+    assert str(raised.value) == TRUSTED_ROLE_NOT_TAKEN
+    target.remove_roles.assert_not_awaited()
+
+
+async def test_handle_referrals_lists_both_ways_and_takes_nothing(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID, trusted)
+    still = make_member(guild, OTHER_MEMBER_ID + 10, trusted)
+    # Made trusted twice, after losing the role: the latest counts.
+    await referred(user_db, THIRD_MEMBER_ID + 1, OTHER_MEMBER_ID, ago=900)
+    await referred(user_db, THIRD_MEMBER_ID, OTHER_MEMBER_ID, ago=400)
+    await referred(user_db, OTHER_MEMBER_ID, still.id, ago=300)
+
+    await type(cog).referrals.callback(cog, ctx, target)
+
+    assert target.roles == [trusted]
+    assert replies(ctx) == [
+        f'{target.mention} is trusted.\n'
+        f'Made trusted by <@{THIRD_MEMBER_ID}> {when(400)}.\n'
+        '\n'
+        'They have referred 1:\n'
+        f'- <@{still.id}> {when(300)}, still trusted'
+    ]
+
+
+async def test_handle_referrals_of_a_member_who_isnt_trusted(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID)
+
+    await type(cog).referrals.callback(cog, ctx, target)
+
+    assert replies(ctx) == [
+        f"{target.mention} isn't trusted.\n"
+        'No referral made them trusted.\n'
+        '\n'
+        'They have referred nobody.'
+    ]
+
+
+async def test_handle_referrals_turns_pages_of_15(
+    cog: Any,
+    ctx: MagicMock,
+    guild: MagicMock,
+    trusted: discord.Role,
+    user_db: UserDbConn,
+) -> None:
+    target = make_member(guild, OTHER_MEMBER_ID)
+    for n in range(16):
+        await referred(user_db, OTHER_MEMBER_ID, OTHER_MEMBER_ID + 10 + n, ago=n + 1)
+
+    await type(cog).referrals.callback(cog, ctx, target)
+
+    sent = ctx.send.await_args
+    embed = sent.kwargs['embed']
+    assert embed.footer.text == 'Page 1 / 2'
+    lines = embed.description.split('\n')
+    assert lines[3] == 'They have referred 16:'
+    assert len(lines) == 4 + 15
+    pages = sent.kwargs['view'].pages
+    assert len(pages[1][1].description.split('\n')) == 4 + 1
 
 
 # Which members are active: the status task and /_updatestatus

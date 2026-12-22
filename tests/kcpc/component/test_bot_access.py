@@ -235,6 +235,29 @@ async def test_a_moderator_may_not_choose_where_or_whether_rank_changes_go(
     assert not await bot.user_db.has_auto_role_update_enabled(GUILD_ID)
 
 
+@pytest.mark.parametrize('command', ['untrust', 'referrals'])
+@pytest.mark.parametrize(
+    ('role', 'outcome'),
+    [('Trusted', Outcome.NOT_ALLOWED), ('Moderator', Outcome.PUBLIC)],
+)
+async def test_only_moderators_may_take_trust_away_or_see_referrals(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    command: str,
+    role: str,
+    outcome: Outcome,
+) -> None:
+    asker = staff_member(guild, role)
+
+    ctx = await use_prefix(
+        bot, asker, STAFF_CHANNEL_ID, f';handle {command} <@{MEMBER_ID + 5}>'
+    )
+
+    decision = cached_decision(ctx)
+    assert decision is not None and decision.outcome is outcome
+
+
 @pytest.mark.parametrize('channel_id', [STAFF_CHANNEL_ID, GENERAL_ID])
 async def test_a_moderator_may_still_publish_one_contest_s_rank_changes(
     bot: TLEBot,

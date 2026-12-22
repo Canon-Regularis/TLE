@@ -187,6 +187,8 @@ REMOVED = frozenset(
         'handle set',
         'handle remove',
         'handle unmagic_all',
+        'handle untrust',
+        'handle referrals',
         'handle grandfather',
         'meta git',
         'meta kill',

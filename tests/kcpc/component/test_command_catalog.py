@@ -92,7 +92,7 @@ async def test_the_bot_has_tle_s_kcpc_s_and_the_access_commands(bot: TLEBot) -> 
 
     found = Counter(origin(command) for command in registered(bot).values())
 
-    assert found == {'tle': 105, 'kcpc': 50, 'access': 10}
+    assert found == {'tle': 107, 'kcpc': 50, 'access': 10}
 
 
 async def test_every_command_has_a_rule(bot: TLEBot) -> None:
@@ -124,7 +124,7 @@ async def test_every_rule_names_a_command(bot: TLEBot) -> None:
     assert sorted(set(RULES) - names) == []
     # The twins share the rules of the commands they are twins of.
     assert set(RULES) == names - set(TWINS)
-    assert len(RULES) == 161
+    assert len(RULES) == 163
 
 
 async def test_each_twin_is_the_other_form_of_the_command_it_shares_a_rule_with(

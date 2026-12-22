@@ -114,6 +114,11 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'roleupdate publish': Rule(Who.MODERATOR, Where.ANYWHERE),
         'role': Rule(Who.EVERYONE, Where.BOT),
         'handle refer': Rule(Who.TRUSTED, Where.BOT_ONLY),
+        # Taking trust away, and seeing who made whom trusted, are for
+        # moderators, in the staff channel: on ; alone, like the other staff
+        # commands of members' trees.
+        'handle untrust': Rule(Who.MODERATOR, Where.STAFF),
+        'handle referrals': Rule(Who.MODERATOR, Where.STAFF),
         'handle grandfather': Rule(Who.ADMIN, Where.STAFF),
         # Meta. Stopping the bot, listing its servers and its tasks, and
         # backing up the databases concern every server. Backups and tasks

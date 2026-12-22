@@ -7,6 +7,7 @@ import datetime as dt
 import html
 import io
 import logging
+import math
 import time
 from collections.abc import Collection
 from typing import Any, Literal
@@ -18,6 +19,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from tle import constants
+from tle.access.rules import Who, satisfies
 from tle.util import (
     ansi,
     bot_roles,
@@ -82,6 +84,16 @@ _TRUSTED_ROLE_REFUSED = (
     "I can't give the trusted role: it must be below my highest role, and I "
     'need the Manage Roles permission.'
 )
+# Why it can't be taken away, likewise.
+_TRUSTED_ROLE_NOT_TAKEN = (
+    "I can't take the trusted role: it must be below my highest role, and I "
+    'need the Manage Roles permission.'
+)
+# The most members someone who isn't a moderator or admin may make trusted
+# with ;handle refer in 24 hours (db.REFERRAL_WINDOW), in each server.
+_REFERRALS_PER_DAY = 3
+# How many referred members a page of ;handle referrals lists.
+_REFERRALS_PER_PAGE = 15
 
 
 class HandleCogError(commands.CommandError):
@@ -1956,8 +1968,13 @@ class Handles(commands.Cog):
     @handle.command(brief='Make another member trusted')
     @app_commands.describe(target_user='The member to make trusted')
     async def refer(self, ctx: commands.Context, target_user: discord.Member) -> None:
-        """Make another member trusted, unless they are in purgatory. Trusted
-        members can then refer others too.
+        """Make another member trusted. Trusted members can then refer others
+        too.
+
+        Neither of you may be in purgatory, and bots can't be made trusted.
+        Members who aren't moderators or admins can make 3 members trusted
+        in any 24 hours. Each referral is kept, and posted in the staff
+        channel, so moderators can see who made whom trusted.
 
         Examples:
             /handle refer target_user:@alice
@@ -1968,6 +1985,8 @@ class Handles(commands.Cog):
 
         if target_user == ctx.author:
             raise HandleCogError("You can't refer yourself.")
+        if target_user.bot:
+            raise HandleCogError("Bots can't be made trusted.")
 
         # Find the Purgatory role
         purgatory_role = discord_common.get_role(guild, purgatory_role_name)
@@ -1978,6 +1997,9 @@ class Handles(commands.Cog):
                 f"Role '{purgatory_role_name}'"
                 f' not found in guild {guild.name} ({guild.id}).'
             )
+        elif discord_common.has_role(ctx.author, purgatory_role_name):
+            # A member put in purgatory may still have the trusted role.
+            raise HandleCogError("You're in purgatory, so you can't refer anyone.")
         elif discord_common.has_role(target_user, purgatory_role_name):
             await ctx.send(
                 embed=discord_common.embed_alert(
@@ -1998,6 +2020,20 @@ class Handles(commands.Cog):
             )
             return
 
+        # Recorded before the role is given, in one step with the count, so
+        # that two referrals at once can't both take the last place; dropped
+        # again if the role isn't given.
+        cap = None if self._is_staff(ctx.author) else _REFERRALS_PER_DAY
+        claim = await self.bot.user_db.claim_referral(
+            guild.id, ctx.author.id, target_user.id, now=time.time(), cap=cap
+        )
+        if claim.referral_id is None:
+            assert claim.free_at is not None
+            raise HandleCogError(
+                f"You've made {_REFERRALS_PER_DAY} members trusted in the last 24 "
+                f'hours. You can refer again <t:{math.ceil(claim.free_at)}:R>.'
+            )
+
         # Grant the Trusted role
         try:
             await discord_common.give_role(
@@ -2006,17 +2042,237 @@ class Handles(commands.Cog):
                 reason=f'Referred by {ctx.author.name} ({ctx.author.id})',
             )
         except discord_common.RoleRefused as e:
+            await self.bot.user_db.drop_referral(claim.referral_id)
             raise HandleCogError(_trusted_refused(e.problem))
         except discord.HTTPException as e:
+            await self.bot.user_db.drop_referral(claim.referral_id)
             self.logger.warning(
                 f'Could not make {target_user.id} trusted in guild {guild.id}: {e}'
             )
             raise HandleCogError(
                 'Something went wrong while giving the trusted role. Try again later.'
             )
+        self.logger.info(
+            f'Referral in guild {guild.id}: {ctx.author.id} made {target_user.id} '
+            'trusted.'
+        )
+        # The post waits on Discord once more, which may take longer than a
+        # slash command may wait for its first answer. Deferring only now
+        # keeps every refusal above private, as the error handler sends it.
+        await ctx.defer()
+        # Staff hear of it first, so that a reply that fails doesn't keep a
+        # referral that counted from them.
+        await self._post_to_staff_channel(
+            guild,
+            f'{ctx.author.mention} made {target_user.mention} trusted with '
+            '`handle refer`.',
+        )
         await ctx.send(
             f'{target_user.mention} is now trusted, referred by {ctx.author.mention}.'
         )
+
+    @handle.command(brief='Take the trusted role, and list who the member referred')
+    @app_commands.describe(member='The member to take the trusted role from')
+    async def untrust(
+        self, ctx: commands.Context, member: discord.Member | discord.User
+    ) -> None:
+        """Take the trusted role from a member. Then list who made them
+        trusted and the members they made trusted, who keep the role: take it
+        from them one by one if need be. Someone who has left the server, by
+        mention or ID, has no role to take, but the list still shows.
+
+        Examples:
+            ;handle untrust @alice
+            ;handle untrust 123456789012345678
+        """
+        guild = ctx.guild
+        trusted_role = self._trusted_role(guild)
+        in_server = guild.get_member(member.id)
+        if in_server is None:
+            headline = f"<@{member.id}> isn't in the server."
+            was_trusted = False
+        elif trusted_role in in_server.roles:
+            member = in_server
+            # The bot takes only a role it would give: never one that is also
+            # TLE's admin, moderator, purgatory or developer role, which an
+            # admin may have chosen as the trusted role by mistake.
+            problem = discord_common.grantable_problem(trusted_role, guild.me)
+            if problem is not None:
+                raise HandleCogError(_trusted_not_taken(problem))
+            try:
+                await member.remove_roles(
+                    trusted_role,
+                    reason=f'Untrusted by {ctx.author.name} ({ctx.author.id})',
+                )
+            except discord.Forbidden:
+                raise HandleCogError(_TRUSTED_ROLE_NOT_TAKEN)
+            except discord.HTTPException as e:
+                self.logger.warning(
+                    f'Could not take the trusted role from {member.id} in guild '
+                    f'{guild.id}: {e}'
+                )
+                raise HandleCogError(
+                    'Something went wrong while taking the trusted role. Try again '
+                    'later.'
+                )
+            self.logger.info(
+                f'Untrust in guild {guild.id}: {ctx.author.id} took the trusted '
+                f'role from {member.id}.'
+            )
+            headline = f'<@{member.id}> is no longer trusted.'
+            was_trusted = True
+        else:
+            headline = f"<@{member.id}> isn't trusted."
+            was_trusted = False
+        await self._send_referrals(ctx, member.id, headline, trusted_role, was_trusted)
+
+    @handle.command(brief='Show who made a member trusted, and who they referred')
+    @app_commands.describe(member='The member whose referrals to show')
+    async def referrals(
+        self, ctx: commands.Context, member: discord.Member | discord.User
+    ) -> None:
+        """Show who made a member trusted with `handle refer`, and the
+        members they made trusted. For someone who has left the server, give
+        their mention or ID.
+
+        Examples:
+            ;handle referrals @alice
+            ;handle referrals 123456789012345678
+        """
+        trusted_role = self._trusted_role(ctx.guild)
+        in_server = ctx.guild.get_member(member.id)
+        if in_server is None:
+            headline = f"<@{member.id}> isn't in the server."
+            trusted = False
+        elif trusted_role in in_server.roles:
+            headline = f'<@{member.id}> is trusted.'
+            trusted = True
+        else:
+            headline = f"<@{member.id}> isn't trusted."
+            trusted = False
+        await self._send_referrals(ctx, member.id, headline, trusted_role, trusted)
+
+    async def _send_referrals(
+        self,
+        ctx: commands.Context,
+        member_id: int,
+        headline: str,
+        trusted_role: discord.Role,
+        had_role: bool,
+    ) -> None:
+        """Answer with ``headline``, who made member ``member_id`` trusted
+        with ;handle refer, and whom they made trusted, a page at a time.
+        ``had_role`` is whether they have the trusted role, or had it until
+        now.
+        """
+        guild = ctx.guild
+        user_db = self.bot.user_db
+        made_by = await user_db.referrals_of(guild.id, member_id)
+        made = await user_db.referrals_by(guild.id, member_id)
+        if made_by:
+            latest = made_by[0]
+            intro = (
+                f'Made trusted by <@{latest.referrer_id}> '
+                f'<t:{int(latest.referred_at)}:R>.'
+            )
+        elif had_role:
+            intro = (
+                'No referral made them trusted: they got the role another way, or '
+                'before referrals were kept.'
+            )
+        else:
+            intro = 'No referral made them trusted.'
+
+        if not made:
+            lines = ['They have referred nobody.']
+        else:
+            lines = [f'They have referred {len(made)}:']
+            for referral in made:
+                target = guild.get_member(referral.target_id)
+                if target is None:
+                    now = 'has left the server'
+                elif trusted_role in target.roles:
+                    now = 'still trusted'
+                else:
+                    now = 'no longer trusted'
+                lines.append(
+                    f'- <@{referral.target_id}> <t:{int(referral.referred_at)}:R>, '
+                    f'{now}'
+                )
+        head = f'{headline}\n{intro}\n\n{lines[0]}'
+        items = lines[1:]
+        chunks = paginator.chunkify(items, _REFERRALS_PER_PAGE) or [[]]
+        pages = [
+            (
+                None,
+                discord_common.embed_neutral('\n'.join([head, *chunk])),
+            )
+            for chunk in chunks
+        ]
+        await paginator.paginate(
+            ctx.channel,
+            pages,
+            wait_time=_PAGINATE_WAIT_TIME,
+            set_pagenum_footers=True,
+            ctx=ctx,
+        )
+
+    def _is_staff(self, member: discord.Member) -> bool:
+        """Whether ``member`` is a moderator or admin, as the access rules
+        count them; without an access service, by the staff roles and Manage
+        Server.
+        """
+        access = getattr(self.bot, 'access', None)
+        if access is not None:
+            return satisfies(access.asker(member), Who.MODERATOR)
+        return (
+            member.guild_permissions.manage_guild
+            or discord_common.has_staff_role(member, 'admin')
+            or discord_common.has_staff_role(member, 'moderator')
+        )
+
+    def _staff_channel(self, guild: discord.Guild) -> Any:
+        """The server's staff channel, or None if it has none, it is gone, or
+        its access settings need repair.
+        """
+        access = getattr(self.bot, 'access', None)
+        if access is None:
+            return None
+        settings = access.guild_access(guild.id)
+        if settings.broken or settings.staff_channel is None:
+            return None
+        return guild.get_channel(settings.staff_channel)
+
+    async def _post_to_staff_channel(self, guild: discord.Guild, text: str) -> None:
+        """Post ``text`` in the staff channel, pinging nobody. If there is no
+        staff channel, or the bot can't post there, it is left out: what it
+        reports has happened already.
+        """
+        channel = self._staff_channel(guild)
+        if channel is None:
+            return
+        if not isinstance(channel, discord.abc.Messageable):
+            # A forum takes posts only as threads of their own.
+            self.logger.warning(
+                f"Can't post in the staff channel {channel.id} of guild {guild.id}: "
+                "it doesn't take messages."
+            )
+            return
+        permissions = channel.permissions_for(guild.me)
+        if not (permissions.send_messages and permissions.embed_links):
+            self.logger.warning(
+                f"Can't post in the staff channel {channel.id} of guild {guild.id}."
+            )
+            return
+        try:
+            await channel.send(
+                embed=discord_common.embed_neutral(text),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as e:
+            self.logger.warning(
+                f'Could not post in the staff channel of guild {guild.id}: {e}'
+            )
 
     @handle.command(brief='Make members who joined before 21 April 2025 trusted')
     async def grandfather(self, ctx: commands.Context) -> None:
@@ -2149,6 +2405,15 @@ def _trusted_refused(problem: discord_common.RoleProblem) -> str:
         return _TRUSTED_ROLE_REFUSED
     return (
         f"I can't give the trusted role: {problem.text}. Ask an admin to fix the role."
+    )
+
+
+def _trusted_not_taken(problem: discord_common.RoleProblem) -> str:
+    """Why the trusted role can't be taken away, with what to do about it."""
+    if problem.kind == 'above':
+        return _TRUSTED_ROLE_NOT_TAKEN
+    return (
+        f"I won't take the trusted role: {problem.text}. Ask an admin to fix the role."
     )
 
 
