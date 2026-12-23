@@ -23,10 +23,9 @@ from discord.ext.commands.view import StringView
 from tle import constants
 from tle.kcpc.bot.admin import (
     ADMIN_GROUP_NAME,
-    TLE_ROLE_FOR_MEMBERS,
     attach_admin_group,
     detach_admin_group,
-    ping_role_problem,
+    pings_only_problem,
     withhold_admin_group,
 )
 from tle.kcpc.bot.checks import NotKcpcAdmin, kcpc_admin_only
@@ -444,7 +443,12 @@ async def test_the_admin_cog_is_the_one_its_extension_adds(bot: commands.Bot) ->
 
 
 # The roles admins may choose to ping. /kcpc role and /notify refuse each role
-# that ping_role_problem finds a problem with (see their tests).
+# that pings_only_problem finds a problem with (see their tests). It is TLE's
+# rule, shared, so KCPC and TLE refuse the same roles.
+
+
+def test_kcpc_uses_tles_pings_only_rule() -> None:
+    assert pings_only_problem is discord_common.pings_only_problem
 
 
 @pytest.fixture
@@ -471,7 +475,7 @@ def make_role(role_id: int = ROLE_ID, name: str = 'Workshops') -> MagicMock:
 
 @pytest.mark.usefixtures('tle_roles')
 def test_a_role_just_for_pings_has_no_problem() -> None:
-    assert ping_role_problem(make_role()) is None
+    assert pings_only_problem(make_role(), detail=True) is None
 
 
 @pytest.mark.usefixtures('tle_roles')
@@ -481,7 +485,7 @@ def test_tles_developer_role_is_not_just_for_pings(
     # Members who gave it to themselves could use the developer commands.
     monkeypatch.setattr(constants, 'TLE_DEVELOPER', ROLE_ID)
 
-    assert ping_role_problem(make_role()) == "it is TLE's developer role"
+    assert pings_only_problem(make_role(), detail=True) == "it is TLE's developer role"
 
 
 @pytest.mark.usefixtures('tle_roles')
@@ -490,8 +494,8 @@ def test_a_staff_role_chosen_in_the_server_is_not_just_for_pings() -> None:
         lambda guild_id: {'moderator': ROLE_ID} if guild_id == GUILD_ID else {}
     )
 
-    assert ping_role_problem(make_role()) == "it is TLE's moderator role"
-    assert ping_role_problem(make_role(OTHER_ROLE_ID)) is None
+    assert pings_only_problem(make_role(), detail=True) == "it is TLE's moderator role"
+    assert pings_only_problem(make_role(OTHER_ROLE_ID), detail=True) is None
 
 
 @pytest.mark.usefixtures('tle_roles')
@@ -501,20 +505,23 @@ def test_the_developer_role_is_matched_by_id_alone(
     monkeypatch.setattr(constants, 'TLE_DEVELOPER', ROLE_ID)
 
     # Another role, named like the developer role's id.
-    assert ping_role_problem(make_role(OTHER_ROLE_ID, name=str(ROLE_ID))) is None
+    assert (
+        pings_only_problem(make_role(OTHER_ROLE_ID, name=str(ROLE_ID)), detail=True)
+        is None
+    )
 
 
 @pytest.mark.usefixtures('tle_roles')
 def test_tles_roles_are_read_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
     role = make_role()
-    assert ping_role_problem(role) is None
+    assert pings_only_problem(role, detail=True) is None
 
     monkeypatch.setattr(constants, 'TLE_DEVELOPER', ROLE_ID)
-    assert ping_role_problem(role) == "it is TLE's developer role"
+    assert pings_only_problem(role, detail=True) == "it is TLE's developer role"
 
     monkeypatch.setattr(constants, 'TLE_DEVELOPER', None)
     monkeypatch.setattr(constants, 'TLE_MODERATOR', ROLE_ID)
-    assert ping_role_problem(role) == "it is TLE's moderator role"
+    assert pings_only_problem(role, detail=True) == "it is TLE's moderator role"
 
 
 @pytest.mark.usefixtures('tle_roles')
@@ -531,15 +538,47 @@ def test_for_members_the_reason_never_says_which_of_tles_roles_it_is(
     role = make_role()
     purpose = setting.removeprefix('TLE_').lower()
 
-    assert ping_role_problem(role) == f"it is TLE's {purpose} role"
-    assert ping_role_problem(role, for_members=True) == TLE_ROLE_FOR_MEMBERS
-    assert TLE_ROLE_FOR_MEMBERS == 'the bot uses it to decide what members may do'
+    assert pings_only_problem(role, detail=True) == f"it is TLE's {purpose} role"
+    assert pings_only_problem(role) == discord_common.TLE_ROLE_FOR_MEMBERS
+    assert (
+        discord_common.TLE_ROLE_FOR_MEMBERS
+        == 'the bot uses it to decide what members may do'
+    )
 
 
 @pytest.mark.usefixtures('tle_roles')
-def test_for_members_the_other_reasons_are_the_same() -> None:
+def test_a_permission_discord_py_cannot_name_still_counts() -> None:
+    # One Discord added after this discord.py: its bit is set, but iterating
+    # the permissions yields no name for it.
+    role = make_role()
+    role.permissions = discord.Permissions(1 << 60)
+    assert [name for name, value in role.permissions if value] == []
+
+    assert pings_only_problem(role) == (
+        'it grants permissions beyond what everyone has'
+    )
+    assert pings_only_problem(role, detail=True) == (
+        'it grants permissions beyond what everyone has'
+    )
+
+
+def test_for_admins_the_reason_names_the_permissions_or_the_channel() -> None:
     role = make_role()
     role.permissions = discord.Permissions(manage_messages=True)
 
-    assert ping_role_problem(role, for_members=True) == 'it grants Manage Messages'
-    assert ping_role_problem(make_role(), for_members=True) is None
+    assert pings_only_problem(role, detail=True) == 'it grants Manage Messages'
+    assert pings_only_problem(role) == (
+        'it grants permissions beyond what everyone has'
+    )
+
+    role = make_role()
+    channel = MagicMock(spec=discord.TextChannel, mention='<#5>')
+    channel.overwrites_for.return_value = discord.PermissionOverwrite(
+        send_messages=True
+    )
+    role.guild.channels = [channel]
+    assert pings_only_problem(role, detail=True) == (
+        'it changes what members can do in <#5>'
+    )
+    assert pings_only_problem(role) == 'some channels set permissions for it'
+    assert pings_only_problem(make_role()) is None

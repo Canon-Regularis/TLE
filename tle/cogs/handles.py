@@ -1928,7 +1928,14 @@ class Handles(commands.Cog):
                 await ctx.send(embed=discord_common.embed_neutral(text))
                 return
             # The role may be one that must not be handed out to whoever asks,
-            # such as a staff role: give_role checks it.
+            # such as a staff role: give_role checks it. A rank's role it
+            # can't tell, as that needs the database.
+            rank = await bot_roles.purpose_problem(role, self.bot.user_db)
+            if rank is not None:
+                raise HandleCogError(
+                    f"I can't give you the role for {pings}: {rank}. Ask an admin "
+                    'to fix the role.'
+                )
             try:
                 await discord_common.give_role(
                     ctx.author,

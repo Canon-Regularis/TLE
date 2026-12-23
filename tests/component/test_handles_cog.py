@@ -1134,6 +1134,43 @@ async def test_role_give_refuses_a_role_the_bot_uses_for_access(
     member.add_roles.assert_not_awaited()
 
 
+async def test_role_give_refuses_a_ping_role_that_is_a_rank_role_too(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+) -> None:
+    # Kept for both, as before /access role refused a role kept for another
+    # purpose. A member who gave it to themselves would keep it: the rank
+    # update only touches members with a linked handle.
+    role = ping_role(ctx.guild)
+    await user_db.set_bot_role(GUILD_ID, 'ping:duel', role.id)
+    await user_db.set_bot_role(GUILD_ID, 'rank:expert', role.id)
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).role.callback(cog, ctx, 'give', 'duel')
+
+    assert str(raised.value) == (
+        "I can't give you the role for duel pings: the bot gives it for rank "
+        'Expert. Ask an admin to fix the role.'
+    )
+    member.add_roles.assert_not_awaited()
+
+
+async def test_role_remove_still_takes_back_a_rank_role(
+    cog: Any, ctx: MagicMock, member: MagicMock, user_db: UserDbConn
+) -> None:
+    role = ping_role(ctx.guild)
+    await user_db.set_bot_role(GUILD_ID, 'ping:duel', role.id)
+    await user_db.set_bot_role(GUILD_ID, 'rank:expert', role.id)
+    member.roles = [role]
+
+    await type(cog).role.callback(cog, ctx, 'remove', 'duel')
+
+    assert member.roles == []
+
+
 async def test_role_remove_takes_the_role_back(
     cog: Any, ctx: MagicMock, member: MagicMock
 ) -> None:

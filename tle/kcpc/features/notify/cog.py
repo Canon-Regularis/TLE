@@ -4,7 +4,9 @@ A feature's posts mention its ping role, which admins set with ``/kcpc role``,
 so the members who have that role get pinged. ``/notify`` gives a member the
 role or takes it away. For that the bot needs the Manage Roles permission, and
 the role must sit below the bot's highest role. The role must also be just for
-pings (see ``ping_role_problem``), since every member may have it.
+pings (see ``pings_only_problem``), and not a Codeforces rank's role, chosen
+for a rank or named after one (``rank_role_problem``), since every member may
+have it. Dropping the role is never refused for being a rank's.
 """
 
 import logging
@@ -14,7 +16,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from tle.kcpc.bot.admin import ping_role_problem
+from tle.kcpc.bot.admin import pings_only_problem
+from tle.kcpc.bot.codeforces_links import rank_role_problem
 from tle.kcpc.bot.cog import KcpcCog
 from tle.kcpc.bot.embeds import info_embed, success_embed
 from tle.kcpc.bot.roles import RoleRefused, give_role
@@ -93,6 +96,8 @@ class KcpcNotify(KcpcCog):
             await _reply(ctx, info_embed(description=_unchanged(spec, role, wanted)))
             return
         _check_manageable(role, member.guild.me)
+        if wanted:
+            await _check_not_a_rank_role(self.bot, role)
         await _set_role(
             member, role, wanted, reason=f'Member used /notify {spec.key} {state}'
         )
@@ -136,7 +141,7 @@ def _check_manageable(role: discord.Role, me: discord.Member) -> None:
             f'{cannot}: Discord or an integration manages it. Ask an admin to '
             'choose another ping role with /kcpc role.'
         )
-    problem = ping_role_problem(role, for_members=True)
+    problem = pings_only_problem(role)
     if problem is not None:
         raise KcpcUserError(
             f"{cannot}: it isn't just for pings ({problem}), and /notify would "
@@ -152,6 +157,21 @@ def _check_manageable(role: discord.Role, me: discord.Member) -> None:
         raise KcpcUserError(
             f'{cannot}: my highest role must be above it. Ask an admin to move my '
             'role above it in Server Settings → Roles.'
+        )
+
+
+async def _check_not_a_rank_role(bot: commands.Bot, role: discord.Role) -> None:
+    """Raise ``KcpcUserError`` if ``role`` is a Codeforces rank's role.
+
+    Only for giving the role: a member who has it may still drop it. An admin
+    may have made the feature's ping role a rank role after choosing it.
+    """
+    problem = await rank_role_problem(bot, role)
+    if problem is not None:
+        raise KcpcUserError(
+            f"I can't give you {role.mention}: {problem}, and members can't give "
+            'themselves a rank. Ask an admin to choose a role just for pings '
+            'with /kcpc role.'
         )
 
 

@@ -21,8 +21,9 @@ tle.util.events, to hear when TLE has saved a contest's rating changes.
 
 There is one exception. tle.kcpc.bot.codeforces_links, KCPC's only way to the
 Codeforces handles in TLE's user database, may also import
-tle.util.handle_linking and tle.util.codeforces_api, and no other KCPC module
-may import tle.util.handle_linking. No KCPC module imports what reaches TLE's
+tle.util.handle_linking, tle.util.codeforces_api and tle.util.bot_roles (which
+role TLE gives for each rank), and no other KCPC module may import
+tle.util.handle_linking or tle.util.bot_roles. No KCPC module imports what reaches TLE's
 user database otherwise, tle.util.db, tle.util.codeforces_common (which holds
 it) or TLE's cogs, and only the bridge uses the database the bot carries, as
 ``bot.user_db``.
@@ -62,6 +63,7 @@ CODEFORCES_LINKS = 'tle.kcpc.bot.codeforces_links'
 HANDLES = 'tle.kcpc.core.handles'
 HANDLE_LINKING = 'tle.util.handle_linking'
 TLE_CODEFORCES = 'tle.util.codeforces_api'
+TLE_BOT_ROLES = 'tle.util.bot_roles'
 TLE_EVENTS = 'tle.util.events'
 # What reaches TLE's user database, besides the bridge's handle linking.
 TLE_USER_DB = ('tle.util.db', 'tle.util.codeforces_common', 'tle.cogs')
@@ -178,6 +180,8 @@ def violation(ref: ImportRef) -> str | None:
         return 'relative imports are not allowed'
     if _under(ref.target, HANDLE_LINKING) and ref.module != CODEFORCES_LINKS:
         return f'only {CODEFORCES_LINKS} may import {HANDLE_LINKING}'
+    if _under(ref.target, TLE_BOT_ROLES) and ref.module != CODEFORCES_LINKS:
+        return f'only {CODEFORCES_LINKS} may import {TLE_BOT_ROLES}'
     if _under(ref.target, *TLE_USER_DB):
         return f"KCPC reaches TLE's user database only through {CODEFORCES_LINKS}"
     if _under(ref.target, TLE_ACCESS):
@@ -204,8 +208,9 @@ _BOT_ALLOWED = (
     'tle.constants',
 )
 # What the bridge to TLE's handle table may import besides: TLE's handle
-# linking, and its Codeforces client to look up the accounts it links.
-_BRIDGE_ALLOWED = (HANDLE_LINKING, TLE_CODEFORCES)
+# linking, its Codeforces client to look up the accounts it links, and which
+# role it gives for each rank, which members must not give themselves.
+_BRIDGE_ALLOWED = (HANDLE_LINKING, TLE_CODEFORCES, TLE_BOT_ROLES)
 _PLATFORM_ALLOWED_FROM_TLE = (
     'tle.kcpc.core',
     'tle.kcpc.platforms',
@@ -340,16 +345,17 @@ def test_no_kcpc_module_breaks_the_layering_rules() -> None:
 def test_only_the_bridge_uses_tles_handle_linking() -> None:
     # KCPC links and reads members' Codeforces handles through
     # tle.kcpc.bot.codeforces_links alone, the one bot module that may use
-    # TLE's handle linking and its Codeforces client.
+    # TLE's handle linking, its Codeforces client and its rank roles.
     refs = list(kcpc_imports())
     handle_linking = {ref.module for ref in refs if _under(ref.target, HANDLE_LINKING)}
+    bot_roles = {ref.module for ref in refs if _under(ref.target, TLE_BOT_ROLES)}
     bot_codeforces = {
         ref.module
         for ref in refs
         if _under(ref.module, 'tle.kcpc.bot') and _under(ref.target, TLE_CODEFORCES)
     }
 
-    assert handle_linking == bot_codeforces == {CODEFORCES_LINKS}
+    assert handle_linking == bot_codeforces == bot_roles == {CODEFORCES_LINKS}
 
 
 def test_only_the_contests_feature_uses_tles_events() -> None:
@@ -557,9 +563,11 @@ def test_tles_discord_common_imports_on_its_own() -> None:
             True,
         ),
         # The bridge to TLE's handle table, and only it, may also use TLE's
-        # handle linking and Codeforces client.
+        # handle linking, Codeforces client and rank roles.
         (CODEFORCES_LINKS, 'from tle.util import codeforces_api as cf', True),
         (CODEFORCES_LINKS, 'from tle.util import handle_linking', True),
+        (CODEFORCES_LINKS, 'from tle.util import bot_roles', True),
+        (CODEFORCES_LINKS, 'import tle.util.bot_roles', True),
         (CODEFORCES_LINKS, 'from tle.util.handle_linking import link_handle', True),
         (CODEFORCES_LINKS, 'import tle.util.codeforces_api', True),
         (CODEFORCES_LINKS, 'from tle.kcpc.core.errors import KcpcUserError', True),
@@ -570,6 +578,8 @@ def test_tles_discord_common_imports_on_its_own() -> None:
         (CODEFORCES_LINKS, f'from {ACCOUNTS}.repo import AccountRepo', False),
         (CODEFORCES_LINKS, 'from tle.kcpc.services import get_services', False),
         ('tle.kcpc.bot.x', 'from tle.util import handle_linking', False),
+        ('tle.kcpc.bot.x', 'from tle.util import bot_roles', False),
+        ('tle.kcpc.bot.admin', 'from tle.util.bot_roles import purpose_problem', False),
         ('tle.kcpc.bot.x', 'from tle.util import codeforces_api', False),
         (
             'tle.kcpc.bot.cog',
@@ -673,6 +683,8 @@ def test_tles_discord_common_imports_on_its_own() -> None:
         (f'{ACCOUNTS}.directory', 'import discord', False),
         (f'{ACCOUNTS}.repo', 'import discord', False),
         (f'{ACCOUNTS}.cog', 'from tle.util import handle_linking', False),
+        (f'{NOTIFY}.cog', 'from tle.util import bot_roles', False),
+        ('tle.kcpc.features.admin.cog', 'import tle.util.bot_roles', False),
         (f'{ACCOUNTS}.service', 'def f():\n    import tle.util.handle_linking', False),
         (f'{ACCOUNTS}.cog', f'from {CONTESTS}.repo import ContestRepo', False),
         (f'{CONTESTS}.cog', f'from {ACCOUNTS}.directory import linked_accounts', False),
@@ -716,6 +728,7 @@ def test_tles_discord_common_imports_on_its_own() -> None:
         ('tle.kcpc.bootstrap', f'from {CONTESTS}.settings import SPEC', True),
         ('tle.kcpc.bootstrap', f'from {PROBLEMS}.settings import SPEC', True),
         ('tle.kcpc.services', 'from tle.util import handle_linking', False),
+        ('tle.kcpc.services', 'from tle.util import bot_roles', False),
         (
             'tle.kcpc.bootstrap',
             'from tle.util.handle_linking import link_handle',

@@ -3,8 +3,9 @@
 TLE keeps each member's Codeforces handle in its user database, and its own
 features (gitgud, duels, rank roles) read them from there. KCPC reads and links
 handles only through this module: it is the one KCPC module that may use TLE's
-``tle.util.handle_linking`` and ``tle.util.codeforces_api``. A handle linked
-here is linked for TLE too, rank role included, as with ``;handle set``.
+``tle.util.handle_linking``, ``tle.util.codeforces_api`` and
+``tle.util.bot_roles``. A handle linked here is linked for TLE too, rank role
+included, as with ``;handle set``.
 """
 
 import asyncio
@@ -16,7 +17,7 @@ import discord
 from discord.ext import commands
 
 from tle.kcpc.core.errors import ExternalServiceError, KcpcDisabledError, KcpcUserError
-from tle.util import codeforces_api as cf, handle_linking, markdown
+from tle.util import bot_roles, codeforces_api as cf, handle_linking, markdown
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,19 @@ async def handle_holder(bot: commands.Bot, guild_id: int, handle: str) -> int | 
     """
     user_id: int | None = await _user_db(bot).get_user_id(handle.strip(), guild_id)
     return user_id
+
+
+async def rank_role_problem(bot: commands.Bot, role: discord.Role) -> str | None:
+    """Why members must not give themselves ``role``, or None: it is a
+    Codeforces rank's role, which TLE's rank update gives or takes away
+    (``bot_roles.purpose_problem``), such as 'the bot gives it for rank
+    Expert'. Members may see the reason.
+
+    Without TLE's database, nothing chosen is known: a rank's roles are those
+    named after it.
+    """
+    user_db = getattr(bot, 'user_db', None)
+    return await bot_roles.purpose_problem(role, user_db)
 
 
 async def rank_role_check(

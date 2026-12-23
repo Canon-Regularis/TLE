@@ -271,17 +271,23 @@ def make_context(
 
 
 def make_channel(
-    guild: MagicMock, permissions: discord.Permissions = POST_PERMISSIONS
+    guild: MagicMock,
+    permissions: discord.Permissions = POST_PERMISSIONS,
+    *,
+    others: discord.Permissions = POST_PERMISSIONS,
 ) -> MagicMock:
-    """A text channel in ``guild`` where the bot has ``permissions``.
+    """A text channel in ``guild`` where the bot has ``permissions``, and
+    anyone else, such as the admin running a command, ``others``.
 
-    By default the bot can post there but not mention everyone, as when an
+    By default both can post there but not mention everyone, as when an
     overwrite denies it that in the channel.
     """
     channel = MagicMock(
         spec=discord.TextChannel, id=CHANNEL_ID, guild=guild, mention=f'<#{CHANNEL_ID}>'
     )
-    channel.permissions_for.return_value = permissions
+    channel.permissions_for.side_effect = lambda member: (
+        permissions if member is guild.me else others
+    )
     guild._channels[CHANNEL_ID] = channel
     return channel
 
@@ -302,7 +308,8 @@ def make_role(
     role.name = name  # not MagicMock(name=...), which names the mock itself
     role.is_default.return_value = default
     role.permissions = permissions or discord.Permissions.none()
-    # What ping_role_problem reads besides the role itself.
+    # What pings_only_problem and rank_role_problem read besides the role
+    # itself (rank_role_problem also reads the server's roles; see rank_role).
     role.guild = MagicMock(spec=discord.Guild, id=GUILD_ID, channels=[])
     role.guild.default_role = MagicMock(
         spec=discord.Role, permissions=discord.Permissions.none()
@@ -780,7 +787,9 @@ async def test_channel_sets_where_a_feature_posts(
     await run(cog, 'channel', ctx, 'workshops', channel)
 
     assert (await guild_settings.get(GUILD_ID, 'workshops')).channel_id == CHANNEL_ID
-    channel.permissions_for.assert_called_once_with(guild.me)
+    channel.permissions_for.assert_any_call(guild.me)
+    # The admin's own permissions there, too.
+    channel.permissions_for.assert_any_call(ctx.author)
     embed = reply(ctx)
     assert embed.colour == discord.Colour(SUCCESS_COLOR)
     assert embed.description == lines(
@@ -791,6 +800,53 @@ async def test_channel_sets_where_a_feature_posts(
         f'Channel: <#{CHANNEL_ID}>',
         'Role: none',
     )
+
+
+@pytest.mark.parametrize(
+    'others',
+    [
+        discord.Permissions.none(),
+        discord.Permissions(view_channel=True),
+        discord.Permissions(send_messages=True),
+    ],
+    ids=['nothing', 'view only', 'send only'],
+)
+async def test_channel_refuses_a_channel_the_admin_cannot_send_in(
+    cog: KcpcAdmin,
+    ctx: MagicMock,
+    guild: MagicMock,
+    guild_settings: GuildSettingsRepo,
+    others: discord.Permissions,
+) -> None:
+    # The bot's posts there ping the feature's role, so an admin must not have
+    # it post where they couldn't post themselves. Checked before the bot's
+    # permissions, which are fine here.
+    channel = make_channel(guild, others=others)
+
+    with pytest.raises(KcpcUserError) as raised:
+        await run(cog, 'channel', ctx, 'workshops', channel)
+
+    assert str(raised.value) == (
+        f"You can't send messages in <#{CHANNEL_ID}>, so you can't have me post "
+        'there. Choose a channel you can post in.'
+    )
+    channel.permissions_for.assert_called_once_with(ctx.author)
+    assert (await guild_settings.get(GUILD_ID, 'workshops')).channel_id is None
+    ctx.send.assert_not_awaited()
+
+
+async def test_channel_accepts_a_channel_the_admin_can_send_in(
+    cog: KcpcAdmin, ctx: MagicMock, guild: MagicMock, guild_settings: GuildSettingsRepo
+) -> None:
+    # Viewing and sending are enough: the admin needn't be able to post embeds
+    # or ping the role, which the bot does.
+    channel = make_channel(
+        guild, others=discord.Permissions(view_channel=True, send_messages=True)
+    )
+
+    await run(cog, 'channel', ctx, 'workshops', channel)
+
+    assert (await guild_settings.get(GUILD_ID, 'workshops')).channel_id == CHANNEL_ID
 
 
 @pytest.mark.parametrize(
@@ -947,6 +1003,82 @@ async def test_role_refuses_a_role_that_is_not_just_for_pings(
     )
     assert (await guild_settings.get(GUILD_ID, 'workshops')).role_id is None
     cast(AsyncMock, ctx.send).assert_not_awaited()
+
+
+def rank_role(bot: MagicMock, *, name: str, stored: dict[str, int]) -> MagicMock:
+    """A role named ``name``, the only role in its server, where TLE's database
+    has ``stored`` as the roles chosen for each purpose.
+    """
+    role = make_role(name=name)
+    role.guild.roles = [role]
+    role.guild.get_role.side_effect = {ROLE_ID: role}.get
+    bot.user_db = MagicMock()
+    bot.user_db.get_bot_roles = AsyncMock(return_value=stored)
+    return role
+
+
+@pytest.mark.parametrize(
+    ('name', 'stored'),
+    [('Blue', {'rank:expert': ROLE_ID}), ('Expert', {})],
+    ids=['stored', 'named'],
+)
+async def test_role_refuses_a_role_the_bot_gives_for_a_rank(
+    cog: KcpcAdmin,
+    bot: MagicMock,
+    ctx: MagicMock,
+    guild_settings: GuildSettingsRepo,
+    name: str,
+    stored: dict[str, int],
+) -> None:
+    # A member who gave themselves a rank's role with /notify would keep it:
+    # the rank update only touches members with a linked handle.
+    role = rank_role(bot, name=name, stored=stored)
+
+    with pytest.raises(KcpcUserError) as raised:
+        await run(cog, 'role', ctx, 'workshops', role)
+
+    assert str(raised.value) == (
+        f"<@&{ROLE_ID}> can't be a ping role: it isn't just for pings (the bot "
+        'gives it for rank Expert), and every member can give themselves a '
+        "feature's ping role with /notify. Choose a pings-only role."
+    )
+    assert (await guild_settings.get(GUILD_ID, 'workshops')).role_id is None
+    bot.user_db.get_bot_roles.assert_awaited_once_with(GUILD_ID)
+    # Checking keeps no choice.
+    bot.user_db.adopt_bot_role.assert_not_called()
+    bot.user_db.set_bot_role.assert_not_called()
+    cast(AsyncMock, ctx.send).assert_not_awaited()
+
+
+async def test_role_without_tles_database_refuses_the_role_named_after_a_rank(
+    cog: KcpcAdmin, bot: MagicMock, ctx: MagicMock, guild_settings: GuildSettingsRepo
+) -> None:
+    # The rank update gives that role even without a database to keep it in.
+    role = make_role(name='Expert')
+    role.guild.roles = [role]
+
+    with pytest.raises(KcpcUserError, match='the bot gives it for rank Expert'):
+        await run(cog, 'role', ctx, 'workshops', role)
+
+    assert (await guild_settings.get(GUILD_ID, 'workshops')).role_id is None
+
+
+async def test_role_refuses_a_role_named_after_a_rank_if_another_is_chosen(
+    cog: KcpcAdmin, bot: MagicMock, ctx: MagicMock, guild_settings: GuildSettingsRepo
+) -> None:
+    # Named Expert, though the server chose another role, which still exists,
+    # for the rank: the rank update takes it from linked members by its name.
+    role = rank_role(bot, name='Expert', stored={'rank:expert': ROLE_ID + 1})
+    chosen = MagicMock(spec=discord.Role, id=ROLE_ID + 1)
+    role.guild.get_role.side_effect = {ROLE_ID: role, ROLE_ID + 1: chosen}.get
+
+    with pytest.raises(KcpcUserError) as raised:
+        await run(cog, 'role', ctx, 'workshops', role)
+
+    assert '(it is named after rank Expert, so the rank update takes it away)' in (
+        str(raised.value)
+    )
+    assert (await guild_settings.get(GUILD_ID, 'workshops')).role_id is None
 
 
 async def test_role_refuses_tles_developer_role(
