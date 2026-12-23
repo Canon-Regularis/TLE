@@ -747,6 +747,19 @@ class Access(commands.Cog):
                 raise AccessCogError(
                     ROLE_TAKEN_TEXT.format(role=role.mention, other=other.label)
                 )
+        if spec in (bot_roles.DUEL, bot_roles.VC):
+            # Members give themselves the ping roles, so not a rank's role,
+            # even one not chosen but named after the rank.
+            rank = await bot_roles.purpose_problem(role, user_db)
+            if rank is not None:
+                problem = discord_common.RoleProblem('staff', rank)
+                raise AccessCogError(
+                    ROLE_REFUSED_TEXT.format(
+                        role=role.mention,
+                        problem=rank,
+                        fix=_role_fix(problem, spec),
+                    )
+                )
         try:
             before: discord.Role | None = await bot_roles.choose_role(
                 guild, spec, user_db, adopt=False, stored=stored
@@ -1310,6 +1323,11 @@ async def _role_lines(guild: discord.Guild, user_db: Any) -> tuple[list[str], in
                 )
             continue
         problem = _role_problem(spec, role, guild.me)
+        if problem is None and spec in (bot_roles.DUEL, bot_roles.VC):
+            # /role give refuses a rank's role, as /access role does.
+            rank = await bot_roles.purpose_problem(role, user_db)
+            if rank is not None:
+                problem = discord_common.RoleProblem('staff', rank)
         if problem is None:
             lines.append(f'{label}: {role.mention}')
             continue

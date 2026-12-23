@@ -18,7 +18,7 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, call
@@ -600,6 +600,128 @@ async def test_remind_off_without_the_role_says_so_whatever_the_role(
 
     assert sent_embed(ctx).description == 'You are not subscribed to contest reminders'
     member.remove_roles.assert_not_awaited()
+
+
+# The roles the bot gives for a Codeforces rank (tle.util.bot_roles), which
+# members must not give themselves: the rank update only touches members with
+# a linked handle, so a rank role a member gave themselves would stay.
+RANK_EXPERT = 'the bot gives it for rank Expert'
+
+
+async def stored_rank_role(
+    guild: MagicMock, roles: dict[int, discord.Role], user_db: UserDbConn
+) -> discord.Role:
+    """A role an admin chose for rank Expert, named otherwise."""
+    role = make_role(guild, OTHER_ROLE_ID, 'Blue')
+    roles[role.id] = role
+    await user_db.set_bot_role(GUILD_ID, 'rank:expert', role.id)
+    return role
+
+
+async def named_rank_role(
+    guild: MagicMock, roles: dict[int, discord.Role], user_db: UserDbConn
+) -> discord.Role:
+    """The one role named after rank Expert, which the bot takes for it until
+    an admin chooses one.
+    """
+    role = make_role(guild, OTHER_ROLE_ID, 'Expert')
+    roles[role.id] = role
+    guild.roles = list(roles.values())
+    return role
+
+
+RANK_ROLES = pytest.mark.parametrize(
+    'make', [stored_rank_role, named_rank_role], ids=['stored', 'named']
+)
+
+
+@RANK_ROLES
+async def test_remind_here_refuses_a_role_the_bot_gives_for_a_rank(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    roles: dict[int, discord.Role],
+    make: Callable[..., Awaitable[discord.Role]],
+) -> None:
+    role = await make(guild, roles, user_db)
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).here.callback(cog, ctx, role, 60)
+
+    assert str(refused.value) == UNSUITABLE_REMINDER_ROLE_TEXT.format(
+        problem=RANK_EXPERT
+    )
+    assert await user_db.get_reminder_settings(GUILD_ID) is None
+    # Checking chose nothing: the role named after the rank isn't kept.
+    stored = {} if make is named_rank_role else {'rank:expert': OTHER_ROLE_ID}
+    assert await user_db.get_bot_roles(GUILD_ID) == stored
+    ctx.send.assert_not_awaited()
+
+
+async def test_remind_here_refuses_a_role_named_after_a_rank_if_several_are(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    roles: dict[int, discord.Role],
+) -> None:
+    # With two roles named Expert, the bot gives neither for the rank, but
+    # the rank update takes both from linked members.
+    role = make_role(guild, OTHER_ROLE_ID, 'Expert')
+    twin = make_role(guild, PINGS_ROLE_ID, 'Expert')
+    roles.update({role.id: role, twin.id: twin})
+    guild.roles = [role, twin]
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).here.callback(cog, ctx, role, 60)
+
+    assert str(refused.value) == UNSUITABLE_REMINDER_ROLE_TEXT.format(
+        problem='it is named after rank Expert, so the rank update takes it away'
+    )
+    assert await user_db.get_reminder_settings(GUILD_ID) is None
+
+
+@RANK_ROLES
+async def test_remind_on_refuses_a_reminder_role_that_became_a_rank_role(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    roles: dict[int, discord.Role],
+    make: Callable[..., Awaitable[discord.Role]],
+) -> None:
+    # An admin made the reminder role a rank's role after choosing it.
+    role = await make(guild, roles, user_db)
+    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]')
+    member = make_member()
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).on.callback(cog, ctx)
+
+    assert str(refused.value) == UNASSIGNABLE_REMINDER_ROLE_TEXT.format(
+        problem=RANK_EXPERT
+    )
+    member.add_roles.assert_not_awaited()
+
+
+@RANK_ROLES
+async def test_remind_off_still_takes_away_a_rank_role(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    roles: dict[int, discord.Role],
+    make: Callable[..., Awaitable[discord.Role]],
+) -> None:
+    # Dropping it only lowers what a member shows, and undoes a self-given rank.
+    role = await make(guild, roles, user_db)
+    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]')
+    member = make_member(role)
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
+
+    await type(cog).off.callback(cog, ctx)
+
+    member.remove_roles.assert_awaited_once_with(role, reason=ANY)
 
 
 # Ranklists

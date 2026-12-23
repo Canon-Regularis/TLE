@@ -20,26 +20,22 @@ commands have it: discord.py never runs the checks of the groups a command is
 in, and the command belongs to the feature's cog, not the admin cog.
 
 A feature's posts mention the ping role an admin chose for it, and /notify
-lets every member give themselves that role or take it away.
-``ping_role_problem`` says why a role must not be used that way.
+lets every member give themselves that role or take it away. TLE's
+``discord_common.pings_only_problem`` and, through the Codeforces bridge,
+``codeforces_links.rank_role_problem`` say why a role must not be used that
+way.
 """
 
 import logging
 from typing import Any
 
-import discord
 from discord.ext import commands
 
-from tle import constants
 from tle.util import discord_common
 
 logger = logging.getLogger(__name__)
 
 ADMIN_GROUP_NAME = 'kcpc'
-# Why a role that is one of TLE's isn't just for pings, in a reason members
-# see: it doesn't say which of TLE's roles it is, as TLE's own self-service
-# role commands don't.
-TLE_ROLE_FOR_MEMBERS = 'the bot uses it to decide what members may do'
 
 
 def attach_admin_group(
@@ -105,62 +101,7 @@ def withhold_admin_group(
     ]
 
 
-def ping_role_problem(role: discord.Role, *, for_members: bool = False) -> str | None:
-    """Why members must not give themselves ``role``, or None if it's just for pings.
-
-    A role just for pings is none of TLE's roles (``tle.constants``, and the
-    staff roles the server chose, read at call time), grants no permission
-    that @everyone lacks, and changes no permissions in any channel. Having
-    any other role changes what a member can do, as a server's member or
-    verified role does. The reason reads like
-    "it is TLE's admin role", for admins. With ``for_members``, for a reason
-    that members see, it doesn't say which of TLE's roles the role is
-    (``TLE_ROLE_FOR_MEMBERS``).
-    """
-    for purpose, configured in _tle_roles(role.guild.id):
-        if _is_role(role, configured):
-            if for_members:
-                return TLE_ROLE_FOR_MEMBERS
-            return f"it is TLE's {purpose} role"
-    everyone = role.guild.default_role.permissions
-    extra = discord.Permissions(role.permissions.value & ~everyone.value)
-    granted = [name for name, value in extra if value]
-    if granted:
-        return f'it grants {permission_names(granted)}'
-    for channel in role.guild.channels:
-        if not channel.overwrites_for(role).is_empty():
-            return f'it changes what members can do in {channel.mention}'
-    return None
-
-
 # Shared with TLE, which names permissions the same way.
 permission_names = discord_common.permission_names
-
-
-def _tle_roles(guild_id: int) -> tuple[tuple[str, str | int], ...]:
-    """What each of TLE's roles in server ``guild_id`` is for, and its name or
-    id: those in .env, then the staff roles the server chose.
-
-    The developer role, an id, is there only when the bot has one.
-    """
-    roles: list[tuple[str, str | int]] = [
-        ('admin', constants.TLE_ADMIN),
-        ('moderator', constants.TLE_MODERATOR),
-        ('trusted', constants.TLE_TRUSTED),
-        ('purgatory', constants.TLE_PURGATORY),
-    ]
-    developer = constants.TLE_DEVELOPER
-    if developer is not None:
-        roles.append(('developer', developer))
-    roles += discord_common.chosen_staff_roles(guild_id).items()
-    return tuple(roles)
-
-
-def _is_role(role: discord.Role, configured: str | int) -> bool:
-    """Whether ``role`` is the one configured by id, or else by name.
-
-    The same rule as TLE's ``discord_common.has_role``.
-    """
-    if isinstance(configured, int):
-        return role.id == configured
-    return role.name == configured
+# Shared with TLE: the one rule for roles members give themselves.
+pings_only_problem = discord_common.pings_only_problem

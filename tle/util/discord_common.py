@@ -332,20 +332,30 @@ def _is_role(role: discord.Role, role_identifier: str | int) -> bool:
     return role.name == role_identifier
 
 
-def _tle_roles(guild_id: int) -> list[str | int]:
-    """TLE's own roles in server ``guild_id``, by name or id, as configured
-    right now: in .env, and those the server chose (``staff_role_setting``).
+def _tle_roles(guild_id: int) -> list[tuple[str, str | int]]:
+    """What each of TLE's own roles in server ``guild_id`` is for, and its
+    name or id, as configured right now: in .env, then the staff roles the
+    server chose (``staff_role_setting``). The developer role, an id, is
+    there only when the bot has one.
     """
-    roles: list[str | int | None] = [
-        constants.TLE_ADMIN,
-        constants.TLE_MODERATOR,
-        constants.TLE_TRUSTED,
-        constants.TLE_PURGATORY,
-        # An id, or None when no developer role is configured.
-        constants.TLE_DEVELOPER,
-        *_chosen_staff_role_ids(guild_id),
+    roles: list[tuple[str, str | int]] = [
+        ('admin', constants.TLE_ADMIN),
+        ('moderator', constants.TLE_MODERATOR),
+        ('trusted', constants.TLE_TRUSTED),
+        ('purgatory', constants.TLE_PURGATORY),
     ]
-    return [role for role in roles if role is not None]
+    if constants.TLE_DEVELOPER is not None:
+        roles.append(('developer', constants.TLE_DEVELOPER))
+    roles += chosen_staff_roles(guild_id).items()
+    return roles
+
+
+def _tle_purpose(role: discord.Role) -> str | None:
+    """What ``role`` is for, if it is one of TLE's own roles, such as 'admin'."""
+    for purpose, configured in _tle_roles(role.guild.id):
+        if _is_role(role, configured):
+            return purpose
+    return None
 
 
 def only_role(guild: discord.Guild, role_identifier: str | int) -> discord.Role | None:
@@ -411,10 +421,6 @@ def chosen_staff_roles(guild_id: int) -> dict[StaffLevel, int]:
         for level in STAFF_LEVELS
         if (role_id := chosen.get(level)) is not None
     }
-
-
-def _chosen_staff_role_ids(guild_id: int) -> list[int]:
-    return list(chosen_staff_roles(guild_id).values())
 
 
 def staff_role_setting(guild_id: int, level: StaffLevel) -> str | int | None:
@@ -614,26 +620,57 @@ def chosen_role_problem(role: discord.Role, me: discord.Member) -> RoleProblem |
     return problem
 
 
+# Why a role isn't just for pings, as members see it: it is one of TLE's own.
+TLE_ROLE_FOR_MEMBERS = 'the bot uses it to decide what members may do'
+
+
+def pings_only_problem(role: discord.Role, *, detail: bool = False) -> str | None:
+    """Why ``role`` isn't just for pings, so members must not give it to
+    themselves, or None if it is.
+
+    The one rule for every role members take themselves, in TLE and KCPC. A
+    role just for pings is none of TLE's own roles (``tle.constants``, and
+    the staff roles the server chose, read now), grants no permission that
+    @everyone lacks, and changes no permissions in any channel: any other
+    role changes what a member can do, as a server's member or verified role
+    does. The reason is a short clause. With ``detail``, for admins, it says
+    which of TLE's roles, which permissions or which channel, such as "it is
+    TLE's admin role"; without, members may see it, so it never says which of
+    TLE's roles the role is.
+
+    Whether the role is a Codeforces rank's, chosen for a rank or named
+    after one, is ``bot_roles.purpose_problem``, which reads the database.
+    """
+    purpose = _tle_purpose(role)
+    if purpose is not None:
+        return f"it is TLE's {purpose} role" if detail else TLE_ROLE_FOR_MEMBERS
+    everyone = role.guild.default_role.permissions
+    extra = discord.Permissions(role.permissions.value & ~everyone.value)
+    # The raw bits decide: discord.py names only the permissions it knows,
+    # and one Discord added since still changes what a member can do.
+    if extra.value:
+        granted = [name for name, value in extra if value]
+        if detail and granted:
+            return f'it grants {permission_names(granted)}'
+        return 'it grants permissions beyond what everyone has'
+    for channel in role.guild.channels:
+        if not channel.overwrites_for(role).is_empty():
+            if detail:
+                return f'it changes what members can do in {channel.mention}'
+            return 'some channels set permissions for it'
+    return None
+
+
 def self_assignable_problem(role: discord.Role, me: discord.Member) -> str | None:
     """Why self-service commands must not hand out ``role``, or None if they may.
 
     ``me`` is the bot in the role's server. The reason is a short clause,
-    e.g. 'everyone has it already'. Refused are @everyone, roles managed by
-    Discord or an integration, roles at or above the bot's highest role, TLE's
-    admin, moderator, trusted, purgatory and developer roles, roles with
-    permissions @everyone lacks, and roles that channels set permissions for.
+    e.g. 'everyone has it already', that members may see. Refused are the
+    roles the bot must not manage (``manageable_problem``: @everyone, managed
+    roles, roles not below the bot's highest, TLE's own) and roles not just
+    for pings (``pings_only_problem``).
     """
-    problem = manageable_problem(role, me)
-    if problem is not None:
-        return problem
-    everyone = role.guild.default_role
-    if role.permissions.value & ~everyone.permissions.value:
-        return 'it grants permissions beyond what everyone has'
-    if any(
-        not channel.overwrites_for(role).is_empty() for channel in role.guild.channels
-    ):
-        return 'some channels set permissions for it'
-    return None
+    return manageable_problem(role, me) or pings_only_problem(role)
 
 
 def self_removable_problem(role: discord.Role, me: discord.Member) -> str | None:
@@ -667,8 +704,8 @@ def manageable_problem(role: discord.Role, me: discord.Member) -> str | None:
         return 'it is managed by Discord or an integration'
     if role >= me.top_role:
         return 'it is not below my highest role'
-    if any(_is_role(role, tle_role) for tle_role in _tle_roles(role.guild.id)):
-        return 'the bot uses it to decide what members may do'
+    if _tle_purpose(role) is not None:
+        return TLE_ROLE_FOR_MEMBERS
     return None
 
 

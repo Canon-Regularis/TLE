@@ -18,8 +18,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from tle.kcpc.bot.admin import permission_names, ping_role_problem
+from tle.kcpc.bot.admin import permission_names, pings_only_problem
 from tle.kcpc.bot.checks import kcpc_admin_only, kcpc_status_only
+from tle.kcpc.bot.codeforces_links import rank_role_problem
 from tle.kcpc.bot.cog import KcpcCog
 from tle.kcpc.bot.embeds import success_embed, to_embed
 from tle.kcpc.bot.publisher import PostChannel, can_ping_role, missing_post_permissions
@@ -195,13 +196,16 @@ class KcpcAdmin(KcpcCog):
     ) -> None:
         """Set the channel a feature posts in, once the bot can post there.
 
-        The reply warns if posts there would not notify the feature's ping role.
+        You must be able to send messages there yourself: the bot's posts there
+        ping the feature's role. The reply warns if posts there would not
+        notify that role.
 
         Examples:
             /kcpc channel workshops #workshops
         """
         guild = _guild(ctx)
         spec = self._feature(feature)
+        _check_author_can_post(channel, ctx.author)
         missing = missing_post_permissions(channel)
         if missing:
             raise KcpcUserError(
@@ -229,9 +233,11 @@ class KcpcAdmin(KcpcCog):
     ) -> None:
         """Set the role a feature's posts mention; without a role, they mention none.
 
-        It must be a role just for pings, as every member can give it to
-        themselves with /notify. The bot must be able to notify it: in the
-        feature's channel once that is set, or server-wide until then.
+        It must be a role just for pings, and not a Codeforces rank's role
+        (chosen for a rank, or named after one, such as Expert), as every
+        member can give it to themselves with /notify. The bot must be able
+        to notify it: in the feature's channel once that is set, or
+        server-wide until then.
 
         Examples:
             /kcpc role workshops role:@Workshops
@@ -243,7 +249,7 @@ class KcpcAdmin(KcpcCog):
         if role is not None:
             current = await guild_settings.get(guild.id, spec.key)
             _check_mentionable(role, guild, _post_channel(guild, current.channel_id))
-            _check_pings_only(role)
+            await _check_pings_only(self.bot, role)
         settings = await guild_settings.update(
             guild.id, spec.key, role_id=None if role is None else role.id
         )
@@ -404,14 +410,37 @@ def _check_mentionable(
         raise KcpcUserError(f"I can't mention {role.mention}. {_MENTION_FIX}.")
 
 
-def _check_pings_only(role: discord.Role) -> None:
+def _check_author_can_post(
+    channel: discord.TextChannel, author: discord.Member | discord.User
+) -> None:
+    """Raise ``KcpcUserError`` unless ``author`` can see ``channel`` and send
+    messages there.
+
+    The bot's posts in a feature's channel ping its role, so an admin must
+    not have the bot post where they couldn't post themselves.
+    """
+    if not isinstance(author, discord.Member):
+        raise commands.NoPrivateMessage()
+    permissions = channel.permissions_for(author)
+    if not (permissions.view_channel and permissions.send_messages):
+        raise KcpcUserError(
+            f"You can't send messages in {channel.mention}, so you can't have me "
+            'post there. Choose a channel you can post in.'
+        )
+
+
+async def _check_pings_only(bot: commands.Bot, role: discord.Role) -> None:
     """Raise ``KcpcUserError`` unless ``role`` is just for pings.
 
     Every member can give themselves a feature's ping role with /notify, so
-    any other role would let them change what they can do (see
-    ``ping_role_problem``).
+    any other role would let them change what they can do
+    (``pings_only_problem``), and a Codeforces rank's role would let them
+    claim a rank (``rank_role_problem``). Admins see which of
+    TLE's roles, permissions or channels it is.
     """
-    problem = ping_role_problem(role)
+    problem = pings_only_problem(role, detail=True) or await rank_role_problem(
+        bot, role
+    )
     if problem is not None:
         raise KcpcUserError(
             f"{role.mention} can't be a ping role: it isn't just for pings "

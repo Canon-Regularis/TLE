@@ -3100,6 +3100,38 @@ async def test_access_role_refuses_one_role_for_two_purposes(
     )
 
 
+@pytest.mark.parametrize('which', ['duel', 'vc'])
+async def test_access_role_refuses_a_ranks_role_for_pings_even_if_only_named(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any, which: str
+) -> None:
+    # Not chosen, but the one role named Expert, which the rank update gives.
+    # Members take ping roles themselves, and would keep a rank's role: the
+    # rank update only touches members with a linked handle.
+    await configure(bot)
+    expert = add_role(guild, 'Expert')
+
+    with pytest.raises(AccessCogError) as refused:
+        await call(bot, admin, 'access role', which, expert)
+
+    assert str(refused.value) == (
+        f"I can't give {expert.mention}: the bot gives it for rank Expert. "
+        f'Choose another with `/access role {which}`.'
+    )
+    # Checking kept nothing either.
+    assert await user_db.get_bot_roles(GUILD_ID) == {}
+
+
+async def test_access_role_accepts_a_role_named_after_a_rank_for_that_rank(
+    bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
+) -> None:
+    await configure(bot)
+    expert = add_role(guild, 'Expert')
+
+    await call(bot, admin, 'access role', 'expert', expert)
+
+    assert await user_db.get_bot_roles(GUILD_ID) == {'rank:expert': expert.id}
+
+
 async def test_access_role_without_a_role_goes_back_to_the_name(
     bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
 ) -> None:
@@ -3178,6 +3210,38 @@ async def test_show_lists_each_role_the_bot_cannot_give_with_its_fix(
         '**Duel pings**: none, as 2 roles are named `Duelist`. Choose one with '
         '`/access role duel`.'
     ) in roles
+
+
+@pytest.mark.parametrize(
+    ('which', 'label'), [('duel', 'Duel pings'), ('vc', 'Virtual contest pings')]
+)
+async def test_show_lists_a_ping_role_that_is_a_ranks_role_with_its_fix(
+    bot: AccessBot,
+    guild: MagicMock,
+    admin: MagicMock,
+    user_db: Any,
+    which: str,
+    label: str,
+) -> None:
+    # The ping role was renamed after a rank once chosen: /role give refuses
+    # it, so /access show says why, and what fixes it.
+    await configure(bot)
+    blue = add_role(guild, 'Blue')
+    pings = add_role(guild, 'Pings')
+    await call(bot, admin, 'access role', 'expert', blue)
+    await call(bot, admin, 'access role', which, pings)
+    pings.name = 'Expert'
+
+    embed = await show(bot, admin)
+
+    roles = fields(embed)['Roles the bot gives'].split('\n')
+    assert (
+        f"**{label}**: {pings.mention}, which I can't give: it is named after "
+        'rank Expert, so the rank update takes it away. Choose another with '
+        f'`/access role {which}`.'
+    ) in roles
+    assert f'**Rank Expert**: {blue.mention}' in roles
+    assert any("can't be given now" in warning for warning in warnings_of(embed))
 
 
 async def test_show_warns_when_the_bot_cannot_manage_roles(

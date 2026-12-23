@@ -85,7 +85,10 @@ REFUSED = (
 EVERYONE = discord.Permissions(
     view_channel=True, send_messages=True, read_message_history=True
 )
-IN_THE_CHANNEL = f'it changes what members can do in <#{CHANNEL_ID}>'
+# Why a role isn't just for pings, as members are told: TLE's wording, which
+# names no permission or channel, as /kcpc role tells admins.
+IN_THE_CHANNEL = 'some channels set permissions for it'
+EXTRA_PERMISSIONS = 'it grants permissions beyond what everyone has'
 # Why one of TLE's roles isn't just for pings, as members are told: not which
 # of them it is, as /kcpc role tells admins.
 TLE_ROLE = 'the bot uses it to decide what members may do'
@@ -384,6 +387,97 @@ async def test_off_takes_the_ping_role_away(
     assert embed.description == TURNED_OFF
 
 
+# A rank's role, which TLE gives by Codeforces rating (tle.util.bot_roles):
+# stored as chosen in TLE's database, or the one role named after the rank.
+RANK_CASES = pytest.mark.parametrize(
+    ('name', 'stored'),
+    [('Workshops', {'rank:expert': ROLE_ID}), ('Expert', {})],
+    ids=['stored', 'named'],
+)
+
+
+def became_a_rank_role(
+    bot: MagicMock, guild: MagicMock, name: str, stored: dict[str, int]
+) -> discord.Role:
+    """The workshops ping role, which has since become rank Expert's role."""
+    role = make_role(guild, ROLE_ID, name=name)
+    guild.roles = list(guild._roles.values())
+    bot.user_db = MagicMock()
+    bot.user_db.get_bot_roles = AsyncMock(return_value=stored)
+    return role
+
+
+@RANK_CASES
+async def test_on_refuses_a_ping_role_that_became_a_rank_role(
+    cog: KcpcNotify,
+    bot: MagicMock,
+    ctx: MagicMock,
+    guild: MagicMock,
+    member: MagicMock,
+    guild_settings: GuildSettingsRepo,
+    name: str,
+    stored: dict[str, int],
+) -> None:
+    # An admin made it a rank's role after choosing it as the ping role. A
+    # member who gave it to themselves would keep it: the rank update only
+    # touches members with a linked handle.
+    became_a_rank_role(bot, guild, name, stored)
+    await guild_settings.update(GUILD_ID, 'workshops', role_id=ROLE_ID)
+
+    with pytest.raises(KcpcUserError) as raised:
+        await run(cog, ctx, 'workshops', 'on')
+
+    assert str(raised.value) == (
+        f"I can't give you <@&{ROLE_ID}>: the bot gives it for rank Expert, and "
+        "members can't give themselves a rank. Ask an admin to choose a role "
+        'just for pings with /kcpc role.'
+    )
+    assert_roles_unchanged(member)
+    bot.user_db.adopt_bot_role.assert_not_called()
+    bot.user_db.set_bot_role.assert_not_called()
+
+
+@RANK_CASES
+async def test_off_still_takes_away_a_ping_role_that_became_a_rank_role(
+    cog: KcpcNotify,
+    bot: MagicMock,
+    ctx: MagicMock,
+    guild: MagicMock,
+    member: MagicMock,
+    guild_settings: GuildSettingsRepo,
+    name: str,
+    stored: dict[str, int],
+) -> None:
+    # Dropping it only lowers what a member shows, and undoes a self-given rank.
+    role = became_a_rank_role(bot, guild, name, stored)
+    await guild_settings.update(GUILD_ID, 'workshops', role_id=ROLE_ID)
+    member.roles = [role]
+
+    await run(cog, ctx, 'workshops', 'off')
+
+    member.remove_roles.assert_awaited_once_with(
+        role, reason='Member used /notify workshops off'
+    )
+
+
+async def test_on_without_tles_database_refuses_the_role_named_after_a_rank(
+    cog: KcpcNotify,
+    ctx: MagicMock,
+    guild: MagicMock,
+    member: MagicMock,
+    guild_settings: GuildSettingsRepo,
+) -> None:
+    # The bot has no user_db: the rank update still gives the named role.
+    make_role(guild, ROLE_ID, name='Expert')
+    guild.roles = list(guild._roles.values())
+    await guild_settings.update(GUILD_ID, 'workshops', role_id=ROLE_ID)
+
+    with pytest.raises(KcpcUserError, match='the bot gives it for rank Expert'):
+        await run(cog, ctx, 'workshops', 'on')
+
+    assert_roles_unchanged(member)
+
+
 async def test_notify_defers_privately_before_changing_roles(
     cog: KcpcNotify, ctx: MagicMock, member: MagicMock, ping_role: discord.Role
 ) -> None:
@@ -553,21 +647,21 @@ async def test_the_bot_must_be_able_to_manage_the_role(
             'Workshops',
             discord.Permissions(administrator=True),
             None,
-            'it grants Administrator',
+            EXTRA_PERMISSIONS,
             id='administrator',
         ),
         pytest.param(
             'Workshops',
             EVERYONE | discord.Permissions(manage_messages=True),
             None,
-            'it grants Manage Messages',
+            EXTRA_PERMISSIONS,
             id='a permission @everyone lacks',
         ),
         pytest.param(
             'Workshops',
             discord.Permissions(kick_members=True, ban_members=True),
             None,
-            'it grants Kick Members, Ban Members',
+            EXTRA_PERMISSIONS,
             id='permissions @everyone lacks',
         ),
         pytest.param(

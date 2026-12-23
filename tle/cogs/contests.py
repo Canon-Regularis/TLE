@@ -83,9 +83,9 @@ REMINDER_ROLE_GONE_TEXT = (
     'reminders up again.'
 )
 # The reminder role is one that members give themselves, so the bot refuses
-# roles that it must not hand out (see discord_common.self_assignable_problem),
-# and takes it away only if that can't raise their rights
-# (self_removable_problem).
+# roles that it must not hand out (see discord_common.self_assignable_problem)
+# and Codeforces ranks' roles (bot_roles.purpose_problem), and
+# takes it away only if that can't raise their rights (self_removable_problem).
 UNSUITABLE_REMINDER_ROLE_TEXT = (
     "That role can't be the reminder role: {problem}. Members give it to "
     'themselves with `/remind on`, so choose a role just for pings.'
@@ -1000,7 +1000,7 @@ class Contests(commands.Cog):
         """
         if isinstance(ctx.channel, discord.Thread):
             raise ContestCogError(discord_common.NOT_IN_A_THREAD_MESSAGE)
-        problem = discord_common.self_assignable_problem(role, ctx.guild.me)
+        problem = await self._self_assignable_problem(role)
         if problem is not None:
             raise ContestCogError(UNSUITABLE_REMINDER_ROLE_TEXT.format(problem=problem))
         if not role.mentionable:
@@ -1083,6 +1083,15 @@ class Contests(commands.Cog):
             raise ContestCogError(REMINDER_ROLE_GONE_TEXT)
         return role
 
+    async def _self_assignable_problem(self, role: discord.Role) -> str | None:
+        """Why members must not give themselves ``role``, or None: the bot
+        must not hand it out, or it is a Codeforces rank's role.
+        """
+        problem = discord_common.self_assignable_problem(role, role.guild.me)
+        if problem is None:
+            problem = await bot_roles.purpose_problem(role, self.bot.user_db)
+        return problem
+
     @remind.command(brief='Get pinged before Codeforces contests')
     async def on(self, ctx: commands.Context) -> None:
         """Give yourself the role that contest reminders ping, so that they ping
@@ -1093,7 +1102,7 @@ class Contests(commands.Cog):
             ;remind on
         """
         role = await self._get_remind_role(ctx.guild)
-        problem = discord_common.self_assignable_problem(role, ctx.guild.me)
+        problem = await self._self_assignable_problem(role)
         if problem is not None:
             raise ContestCogError(
                 UNASSIGNABLE_REMINDER_ROLE_TEXT.format(problem=problem)

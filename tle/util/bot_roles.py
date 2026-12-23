@@ -92,8 +92,12 @@ def _named(guild: discord.Guild, name: str) -> list[discord.Role]:
     return [role for role in guild.roles if role.name == name and role.id != guild.id]
 
 
-async def stored_roles(guild: discord.Guild, user_db: db.UserDbConn) -> dict[str, int]:
+async def stored_roles(
+    guild: discord.Guild, user_db: db.UserDbConn | None
+) -> dict[str, int]:
     """The roles ``guild`` chose, by key; none without a database."""
+    if user_db is None:
+        return {}
     try:
         return await user_db.get_bot_roles(guild.id)
     except db.DatabaseDisabledError:
@@ -103,7 +107,7 @@ async def stored_roles(guild: discord.Guild, user_db: db.UserDbConn) -> dict[str
 async def choose_role(
     guild: discord.Guild,
     spec: RoleSpec,
-    user_db: db.UserDbConn,
+    user_db: db.UserDbConn | None,
     *,
     adopt: bool = True,
     stored: dict[str, int] | None = None,
@@ -112,7 +116,8 @@ async def choose_role(
     one role named after it, which is kept as the choice if ``adopt``.
 
     Raises ``RoleChoiceError`` if no role has the name, or several do.
-    ``stored`` saves reading the choices again.
+    ``stored`` saves reading the choices again. With no ``user_db``, as when
+    KCPC runs without TLE's database, nothing is chosen or kept.
     """
     if stored is None:
         stored = await stored_roles(guild, user_db)
@@ -132,7 +137,7 @@ async def choose_role(
         if other_key != spec.key and other_id == role.id:
             other = next(other for other in SPECS if other.key == other_key)
             raise RoleChoiceError(spec, 'taken', other=other)
-    if not adopt:
+    if not adopt or user_db is None:
         return role
     try:
         if kept_id is None:
@@ -152,7 +157,7 @@ async def choose_role(
 
 
 async def rank_roles(
-    guild: discord.Guild, user_db: db.UserDbConn, *, adopt: bool
+    guild: discord.Guild, user_db: db.UserDbConn | None, *, adopt: bool
 ) -> dict[str, discord.Role | RoleChoiceError]:
     """The role ``guild`` gives for each rank, by title, or why it has none."""
     stored = await stored_roles(guild, user_db)
@@ -165,6 +170,34 @@ async def rank_roles(
         except RoleChoiceError as error:
             roles[title] = error
     return roles
+
+
+async def purpose_problem(
+    role: discord.Role, user_db: db.UserDbConn | None
+) -> str | None:
+    """Why members must not give themselves ``role``, or None: the rank
+    update treats it as a Codeforces rank's role, such as 'the bot gives it
+    for rank Expert'.
+
+    Those are the roles ``handle_linking.update_member_rank_role`` gives or
+    takes away: the one chosen for each rank, read as the rank update would
+    find it (a stored choice, or else the one role named after the rank) but
+    without keeping anything (``adopt=False``), and any role named after a
+    rank, which it takes from linked members. The rank update only touches
+    members with a linked handle, so such a role a member gave themselves
+    would stay, and linked members would lose it at every update. The reason
+    names a rank, never a staff role, so members may see it. With
+    ``discord_common.pings_only_problem``, the check for every role members
+    take themselves.
+    """
+    roles = await rank_roles(role.guild, user_db, adopt=False)
+    for title, chosen in roles.items():
+        if not isinstance(chosen, RoleChoiceError) and chosen.id == role.id:
+            return f'the bot gives it for {RANK_SPECS[title].label}'
+    spec = RANK_SPECS.get(role.name)
+    if spec is not None:
+        return f'it is named after {spec.label}, so the rank update takes it away'
+    return None
 
 
 def rank_mention(roles: dict[str, discord.Role | RoleChoiceError], title: str) -> str:
