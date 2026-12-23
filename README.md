@@ -56,10 +56,15 @@ everything.
   wrong with any, with the fix.
 - **Ping roles.** `/role` gives or takes the duel and virtual contest ping
   roles. Create them just for pings: no permission beyond @everyone's, below
-  the bot's highest role, and no channel overwrites, or `/role` refuses
-  them. The same goes for the contest reminder role that
+  the bot's highest role, no channel overwrites, and not a rank's role (the
+  one chosen for a rank, or any role named after a rank, such as Expert,
+  which the rank update takes from linked members), or `/access role` and
+  `/role give` refuse them: a member who gave themselves a rank's role would
+  keep it, as the rank update only touches members with a linked handle. The same goes for the contest reminder role that
   `;remind here` sets: it refuses any other, and `/remind on` refuses a
-  stored role that has become unsuitable. `/remind off` refuses only a role
+  stored role that has become unsuitable. KCPC's ping roles (`/kcpc role`,
+  `/notify`) follow the same rule. Taking a role away (`/role remove`,
+  `/remind off`, `/notify … off`) works on a rank's role. `/remind off` refuses only a role
   whose removal could raise a member's rights, such as one of TLE's roles or
   one that a channel denies permissions. Reminders ping that role and nobody
   else. A reminder that Discord didn't take, after a server error or a
@@ -253,7 +258,7 @@ you use it.
 
 ```text
 /kcpc show                            every feature's settings in this server
-/kcpc channel workshops #workshops    where a feature posts (checks the bot can)
+/kcpc channel workshops #workshops    where a feature posts (checks the bot, and you, can)
 /kcpc role workshops role:@Workshops  a pings-only role its posts mention (optional)
 /kcpc enable workshops                turn it on (/kcpc disable turns it off)
 /kcpc status                          post counts and recent skips (the bot owner also sees jobs)
@@ -316,8 +321,14 @@ the bot needs the Manage Roles permission, and its highest role must be above
 the ping role (Server Settings → Roles). As any member can have it, the ping
 role must be just for pings, and `/notify` refuses any other: a role with a
 permission that @everyone lacks, one that changes what members can do in a
-channel (such as a member or verified role), or one of TLE's roles (admin,
-moderator, trusted, purgatory or developer).
+channel (such as a member or verified role), one of TLE's roles (admin,
+moderator, trusted, purgatory or developer), or a Codeforces rank's role
+(the one the bot gives for a rank, or any role named after one). TLE's self-service roles follow the same rule. `/kcpc role`
+tells admins which of these it is; `/notify` tells members less. `/notify …
+off` still takes away a role that has since become a rank's.
+
+`/kcpc channel` needs you to be able to see the channel and send messages in
+it: the bot's posts there ping the feature's role.
 
 #### Contest reminders
 
