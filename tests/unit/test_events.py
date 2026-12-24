@@ -7,6 +7,7 @@ import asyncio
 
 import pytest
 
+from tle.util import codeforces_api as cf
 from tle.util.events import (
     ContestListRefresh,
     Event,
@@ -408,3 +409,23 @@ class TestListenerRuns:
         await asyncio.wait_for(lst.idle(), 5)
         assert lst._runs == set()
         assert 'Exception in listener `test`.' in caplog.text
+
+
+class TestListenerCodeforcesCalls:
+    async def test_a_listener_run_waits_as_background_work(self):
+        # Even for an event that a command dispatched: the run outlives it.
+        counted = []
+
+        async def handler(event):
+            counted.append(cf._from_a_command())
+
+        lst = Listener('test', ContestListRefresh, handler)
+
+        async def command():
+            cf.calls_from_command()
+            lst.trigger(ContestListRefresh([1]))
+            # Still running: the run would count as the command's otherwise.
+            await lst.idle()
+
+        await asyncio.create_task(command())
+        assert counted == [False]

@@ -344,6 +344,90 @@ async def test_undo_cooldown_gives_back_the_use_the_cooldown_counted() -> None:
         await heavy.prepare(ctx)
 
 
+# Once at a time in a server
+
+
+def server_context(guild_id: int, member_id: int) -> commands.Context[commands.Bot]:
+    guild = MagicMock(spec=discord.Guild, id=guild_id)
+    author = MagicMock(spec=discord.Member, id=member_id)
+    message = MagicMock(spec=discord.Message, guild=guild, author=author)
+    return commands.Context(
+        message=message,
+        bot=MagicMock(spec=commands.Bot),
+        view=StringView(''),
+        prefix=';',
+    )
+
+
+async def test_once_at_a_time_in_server_refuses_a_second_use_in_the_server() -> None:
+    @commands.command()
+    @discord_common.once_at_a_time_in_server()
+    async def heavy(ctx: commands.Context[Any]) -> None:
+        pass
+
+    limit = heavy._max_concurrency
+    assert limit is not None
+    running = server_context(GUILD_ID, MEMBER_ID)
+    await limit.acquire(running)
+
+    with pytest.raises(commands.MaxConcurrencyReached) as refused:
+        await limit.acquire(server_context(GUILD_ID, MEMBER_ID + 1))
+    await limit.acquire(server_context(GUILD_ID + 1, MEMBER_ID))  # another server
+
+    assert (refused.value.number, refused.value.per) == (1, commands.BucketType.guild)
+    # Once it ends, the next can run.
+    await limit.release(running.message)
+    await limit.acquire(server_context(GUILD_ID, MEMBER_ID + 1))
+
+
+async def test_a_refused_use_giving_its_place_back_lets_nothing_through() -> None:
+    # A hybrid command's slash form gives its place back once it ends, even
+    # when it was refused (discord.py 2.7): with discord.py's own limit, each
+    # refusal let the next use run alongside the one running.
+    limit = discord_common._OnceInServer(1, per=commands.BucketType.guild, wait=False)
+    running = server_context(GUILD_ID, MEMBER_ID)
+    await limit.acquire(running)
+
+    for member_id in (MEMBER_ID + 1, MEMBER_ID + 2):
+        refused = server_context(GUILD_ID, member_id)
+        with pytest.raises(commands.MaxConcurrencyReached):
+            await limit.acquire(refused)
+        await limit.release(refused.message)
+
+
+async def test_a_place_given_back_twice_is_given_back_once() -> None:
+    # A use that fails once it has its place, such as on its cooldown, gives
+    # it back by its context, then, on slash, again by its message.
+    limit = discord_common._OnceInServer(1, per=commands.BucketType.guild, wait=False)
+    failed = server_context(GUILD_ID, MEMBER_ID)
+    await limit.acquire(failed)
+    await limit.release(failed)
+    # Meanwhile another use starts.
+    running = server_context(GUILD_ID, MEMBER_ID + 1)
+    await limit.acquire(running)
+    await limit.release(failed.message)
+
+    with pytest.raises(commands.MaxConcurrencyReached):
+        await limit.acquire(server_context(GUILD_ID, MEMBER_ID + 2))
+
+
+def test_once_at_a_time_in_server_survives_copying_the_command() -> None:
+    # Put under the command's decorator, as on ;vc and the plots, the limit is
+    # the function's, and every copy of the command shares it, as a cooldown.
+    # Put above, discord.py copies the limit with the command: the copy must
+    # still give back only a place it gave.
+    limit = discord_common._OnceInServer(1, per=commands.BucketType.guild, wait=False)
+
+    copied = limit.copy()
+
+    assert type(copied) is discord_common._OnceInServer
+    assert (copied.number, copied.per, copied.wait) == (
+        1,
+        commands.BucketType.guild,
+        False,
+    )
+
+
 @pytest.mark.parametrize(('low', 'high'), [(1, 1000), (0, 5)])
 def test_a_number_out_of_range_gets_the_range_it_must_be_in(
     low: int, high: int

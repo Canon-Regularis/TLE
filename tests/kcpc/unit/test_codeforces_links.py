@@ -447,6 +447,25 @@ class TestLink:
         assert excinfo.value.__cause__ is error
         assert await linked_handle(bot, GUILD_ID, MEMBER_ID) is None
 
+    async def test_a_busy_queue_says_so(
+        self,
+        bot: MagicMock,
+        guild: MagicMock,
+        member: MagicMock,
+        user_info: AsyncMock,
+    ) -> None:
+        # TLE refused the command's request: too many wait ahead of it.
+        user_info.side_effect = cf.CodeforcesBusyError()
+
+        with pytest.raises(ExternalServiceError) as excinfo:
+            await link(bot, guild, member, HANDLE)
+
+        assert (
+            str(excinfo.value)
+            == 'Codeforces is busy with other requests. Try again in a minute.'
+        )
+        assert await linked_handle(bot, GUILD_ID, MEMBER_ID) is None
+
 
 class TestWithoutTlesDatabase:
     @pytest.fixture

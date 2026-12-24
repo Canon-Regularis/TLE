@@ -673,6 +673,8 @@ class Codeforces(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
+    # One at a time in a server: each asks Codeforces about up to 25 handles.
+    @discord_common.once_at_a_time_in_server()
     async def vc(self, ctx: commands.Context, *args: str) -> None:
         """Suggest past contests that none of you has tried, for a virtual contest.
 

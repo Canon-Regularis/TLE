@@ -12,7 +12,7 @@ The contexts are real, for prefix and slash invocations of a real hybrid group.
 
 import logging
 from typing import Any, cast
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, call
 
 import discord
 import pytest
@@ -670,3 +670,26 @@ async def test_kcpc_logs_an_alert_it_could_not_send(
     assert logged(caplog, KCPC_LOGGER) == [
         (logging.WARNING, f'Could not reply to the error in command clist: {failure}')
     ]
+
+
+@pytest.mark.parametrize('slash', [False, True], ids=['prefix', 'slash'])
+@pytest.mark.parametrize(
+    ('error', 'given_back'),
+    [
+        (cf.CodeforcesBusyError(), True),
+        (cf.CodeforcesApiError('Codeforces is down.'), False),
+    ],
+    ids=['busy', 'down'],
+)
+async def test_codeforces_being_busy_gives_back_the_command_s_use(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, given_back: bool, slash: bool
+) -> None:
+    # Codeforces wasn't asked, and the reply says to try again in a minute.
+    undone = MagicMock()
+    monkeypatch.setattr(discord_common, 'undo_cooldown', undone)
+    ctx = make_context(slash=slash)
+
+    await bot_error_handler(ctx, error)
+
+    assert sent(ctx) == (str(error), {'ephemeral': True})
+    assert undone.call_args_list == ([call(ctx)] if given_back else [])

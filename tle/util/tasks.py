@@ -374,6 +374,9 @@ class Task:
         self._last_error = describe_error(error)
 
     async def _task(self) -> None:
+        # Background work, even when a command started the task: it waits its
+        # turn for Codeforces however long the queue.
+        cf.calls_in_background()
         assert self._waiter is not None
         arg = None
         if self._waiter.run_first:

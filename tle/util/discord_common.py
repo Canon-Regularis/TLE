@@ -794,6 +794,57 @@ def send_error_if(*error_cls: type[Exception]) -> Callable[..., Any]:
     return decorator
 
 
+class _OnceInServer(commands.MaxConcurrency):
+    """discord.py's max_concurrency, once at a time in a server, that gives
+    back only a place it gave.
+
+    The slash form of a hybrid command gives its place back after it ends,
+    even when it was refused, or already gave it back (discord.py 2.7): each
+    refusal would then let another run alongside the one running. Places are
+    kept by the message, which every give-back names.
+    """
+
+    __slots__ = ('_holding',)
+
+    def __init__(self, number: int, *, per: commands.BucketType, wait: bool) -> None:
+        super().__init__(number, per=per, wait=wait)
+        self._holding: set[int] = set()
+
+    @staticmethod
+    def _holder(message: Any) -> int:
+        """What holds a place: the message, whether given or its context."""
+        return id(message.message if isinstance(message, commands.Context) else message)
+
+    async def acquire(self, message: Any) -> None:
+        await super().acquire(message)
+        self._holding.add(self._holder(message))
+
+    async def release(self, message: Any) -> None:
+        holder = self._holder(message)
+        if holder not in self._holding:
+            return
+        self._holding.discard(holder)
+        await super().release(message)
+
+
+def once_at_a_time_in_server() -> Callable[[Any], Any]:
+    """A command decorator: the command runs once at a time in each server.
+    One used meanwhile is refused with ``commands.MaxConcurrencyReached``,
+    before its cooldown counts, and bot_error_handler answers it with
+    ALREADY_RUNNING_MESSAGE.
+    """
+
+    def decorator(func: Any) -> Any:
+        limit = _OnceInServer(1, per=commands.BucketType.guild, wait=False)
+        if isinstance(func, commands.Command):
+            func._max_concurrency = limit
+        else:
+            func.__commands_max_concurrency__ = limit
+        return func
+
+    return decorator
+
+
 def undo_cooldown(ctx: commands.Context[Any]) -> None:
     """Give back the use of ``ctx``'s command that its cooldown counted.
 
@@ -927,6 +978,10 @@ async def bot_error_handler(ctx: commands.Context, exception: Exception) -> None
     elif isinstance(exception, commands.UserInputError):
         await _reply(ctx, input_error_text(exception))
     elif isinstance(exception, cf.CodeforcesApiError):
+        if isinstance(exception, cf.CodeforcesBusyError):
+            # Codeforces wasn't asked: the member may try again in a minute,
+            # as it says, whatever the command's cooldown.
+            undo_cooldown(ctx)
         await _reply(ctx, exception)
     elif isinstance(exception, commands.CommandNotFound):
         logger.debug('Ignoring unknown command %r', ctx.invoked_with)

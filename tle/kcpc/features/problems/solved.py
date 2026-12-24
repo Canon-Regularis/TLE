@@ -157,6 +157,9 @@ class SolvedProblems:
 
     async def _fetch_codeforces(self, handle: str) -> SolvedSet | None:
         """Ask Codeforces what ``handle`` solved, and keep the answer."""
+        # Background work, though a command started it: its callers stop
+        # waiting, and later ones share its answer.
+        codeforces.requests_wait_their_turn()
         asked_at = self._clock.now()
         try:
             # Through the module, so that tests can stand in for TLE's client.

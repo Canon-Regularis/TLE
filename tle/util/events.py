@@ -174,6 +174,9 @@ class Listener:
             await asyncio.wait(set(self._runs))
 
     async def _trigger(self, event: Event) -> None:
+        # Background work, even for an event a command dispatched: it waits
+        # its turn for Codeforces however long the queue.
+        cf.calls_in_background()
         try:
             if self.lock:
                 async with self.lock:

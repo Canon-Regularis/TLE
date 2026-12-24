@@ -1,4 +1,3 @@
-import asyncio
 import datetime
 import functools
 import itertools
@@ -175,10 +174,12 @@ async def submissions_following_renames(
 async def get_visited_contests(handles: list[str]) -> set[int]:
     """Returns a set of contest ids of contests that any of the given handles
     has at least one non-CE submission.
+
+    The handles are asked about one after another, not all at once: each call
+    then waits about a second for its turn, and a command's many calls aren't
+    refused as a queue of their own making (see cf.CodeforcesBusyError).
     """
-    user_submissions = await asyncio.gather(
-        *(cf.user.status(handle=handle) for handle in handles)
-    )
+    user_submissions = [await cf.user.status(handle=handle) for handle in handles]
     problem_to_contests = cf_cache.problemset_cache.problem_to_contests
 
     contest_ids = []

@@ -1220,3 +1220,28 @@ class TestStatus:
 
         assert not first.running
         assert not later.running
+
+
+class TestTaskCodeforcesCalls:
+    async def test_a_task_started_by_a_command_waits_as_background_work(self):
+        # Such as one a command starts: its runs outlive the command.
+        counted = []
+        ran = asyncio.Event()
+
+        async def func(arg):
+            counted.append(cf._from_a_command())
+            ran.set()
+
+        t = Task('test', func, Waiter.fixed_delay(60, run_first=False))
+
+        async def command():
+            cf.calls_from_command()
+            t.start()
+            # Still running: the run would count as the command's otherwise.
+            await asyncio.wait_for(ran.wait(), 5)
+
+        try:
+            await asyncio.create_task(command())
+        finally:
+            await t.stop()
+        assert counted == [False]

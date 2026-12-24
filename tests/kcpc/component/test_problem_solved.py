@@ -254,6 +254,30 @@ class TestCodeforces:
     ) -> None:
         assert await solved.codeforces('kcpc_nobody') is None
 
+    async def test_the_shared_request_waits_its_turn_even_for_a_command(
+        self,
+        solved: SolvedProblems,
+        user_status: FakeUserStatus,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # /randproblem stops waiting, and later callers share the answer: a
+        # refusal for TLE's long queue would leave Codeforces alone for a while.
+        counted: list[bool] = []
+        status = user_status.status
+
+        async def counting(**kwargs: object) -> list[cf.Submission]:
+            counted.append(cf._from_a_command())
+            return await status(**kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(cf.user, 'status', counting)
+
+        async def command() -> object:
+            cf.calls_from_command()
+            return await solved.codeforces('kcpc_nobody')
+
+        assert await asyncio.create_task(command()) is None
+        assert counted == [False]
+
     async def test_each_handle_is_kept_whatever_its_case_for_a_while(
         self, solved: SolvedProblems, user_status: FakeUserStatus, clock: FakeClock
     ) -> None:

@@ -281,6 +281,37 @@ def test_gudgitters_can_be_used_once_every_20_seconds_by_each_member(
     assert command._buckets.type is commands.BucketType.user
 
 
+def test_handle_unmagic_can_be_used_once_a_minute_by_each_member(
+    cog: Any, handles: ModuleType
+) -> None:
+    # Each use asks Codeforces, through the queue that all commands share.
+    command = cog.unmagic
+    now = dt.datetime(2026, 10, 1, 12, 0, tzinfo=dt.timezone.utc)
+    # Members of their own: every copy of the command shares its cooldown.
+    first, second = 1_400_000_000_000_000_901, 1_400_000_000_000_000_902
+
+    def use(author_id: int) -> None:
+        message = MagicMock(
+            spec=discord.Message,
+            author=SimpleNamespace(id=author_id),
+            edited_at=None,
+            created_at=now,
+        )
+        ctx: commands.Context[Any] = commands.Context(
+            message=message, bot=cog.bot, view=StringView(''), prefix=';'
+        )
+        command._prepare_cooldowns(ctx)
+
+    use(first)
+    with pytest.raises(commands.CommandOnCooldown) as raised:
+        use(first)
+    use(second)  # another member isn't held back
+
+    assert handles.UNMAGIC_COOLDOWN_SECONDS == 60
+    assert raised.value.retry_after == pytest.approx(60)
+    assert raised.value.type is commands.BucketType.user
+
+
 # Slow commands type first, so that a slash command answers in time
 
 
@@ -324,6 +355,7 @@ async def test_handle_unmagic_without_a_linked_handle_says_so(
     record_typing(ctx, steps)
     resolve = step(steps, 'request', {})
     monkeypatch.setattr(cf, 'resolve_redirects', resolve)
+    ctx.command = MagicMock(spec=commands.Command)
 
     with pytest.raises(handles.HandleCogError) as raised:
         await type(cog).unmagic.callback(cog, ctx)
@@ -331,8 +363,10 @@ async def test_handle_unmagic_without_a_linked_handle_says_so(
     assert str(raised.value) == (
         "You haven't linked a Codeforces handle, so there is none to update."
     )
-    # It used to ask Codeforces about the handle None.
+    # It used to ask Codeforces about the handle None. Nothing was asked, so
+    # its cooldown is given back.
     assert steps == []
+    ctx.command.reset_cooldown.assert_called_once_with(ctx)
 
 
 async def test_handle_unmagic_all_types_while_it_asks_codeforces(
@@ -385,6 +419,34 @@ async def test_roleupdate_now_types_while_it_asks_codeforces(
     assert replies(ctx) == [
         'Updated the rank role of every member with a linked handle.'
     ]
+
+
+@pytest.mark.parametrize('name', ['now', 'unmagic_all'])
+async def test_staff_commands_for_every_member_wait_their_turn(
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    # Refused part way for Codeforces' long queue, some members would be left
+    # as they were.
+    await link(user_db)
+    counted: list[bool] = []
+
+    async def info(**kwargs: Any) -> list[cf.User]:
+        counted.append(cf._from_a_command())
+        return [codeforces_user()]
+
+    monkeypatch.setattr(cf.user, 'info', info)
+
+    async def command() -> bool:
+        cf.calls_from_command()
+        await getattr(type(cog), name).callback(cog, ctx)
+        return cf._from_a_command()
+
+    assert await asyncio.create_task(command()) is True
+    assert counted and not any(counted)
 
 
 async def test_roleupdate_now_updates_the_others_and_says_which_it_could_not(
@@ -3447,6 +3509,48 @@ async def test_roleupdate_publish_of_a_contest_finds_a_renamed_member(
     await type(cog).publish.callback(cog, ctx, str(CONTEST_ID))
 
     assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == 'NewName'
+    _, ranks, _ = ctx.send.await_args.kwargs['embeds']
+    assert ranks.description.startswith(f'<@{MEMBER_ID}> [NewName]')
+
+
+@pytest.mark.usefixtures('contest')
+async def test_roleupdate_publish_looks_up_renamed_members_in_their_turn(
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    make_rating_change: Callable[..., cf.RatingChange],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Refused for a long queue, the lookup would be logged and the renamed
+    # members left out of the post; the rating changes still count as the
+    # command's, so a long queue then refuses the command itself.
+    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'OldName')
+    codeforces = CodeforcesUsers({'OldName': 1650}, renamed={'OldName': 'NewName'})
+    counted: dict[str, list[bool]] = {'changes': [], 'renames': []}
+
+    async def info(**kwargs: Any) -> list[cf.User]:
+        counted['renames'].append(cf._from_a_command())
+        return await codeforces.info(**kwargs)
+
+    change = make_rating_change(
+        contestId=CONTEST_ID, handle='NewName', oldRating=1550, newRating=1650
+    )
+
+    async def rating_changes(**kwargs: Any) -> list[cf.RatingChange]:
+        counted['changes'].append(cf._from_a_command())
+        return [change]
+
+    monkeypatch.setattr(cf.user, 'info', info)
+    monkeypatch.setattr(cf.contest, 'ratingChanges', rating_changes)
+
+    async def command() -> bool:
+        cf.calls_from_command()
+        await type(cog).publish.callback(cog, ctx, str(CONTEST_ID))
+        return cf._from_a_command()
+
+    assert await asyncio.create_task(command()) is True
+    assert counted['changes'] == [True]
+    assert counted['renames'] and not any(counted['renames'])
     _, ranks, _ = ctx.send.await_args.kwargs['embeds']
     assert ranks.description.startswith(f'<@{MEMBER_ID}> [NewName]')
 

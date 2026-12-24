@@ -775,6 +775,8 @@ class Contests(commands.Cog):
         after the send of ``after`` (the one replaced, if it was being sent)
         and only if that failed.
         """
+        # Background work, though a command may have planned it.
+        cf.calls_in_background()
         _, _, start_time, before_secs, _ = key
         try:
             if after is not None:
@@ -1848,6 +1850,9 @@ class Contests(commands.Cog):
 
     async def _run_signup(self, signup: _SignUp) -> None:
         """Start ``signup``'s contest once the sign-up time has passed."""
+        # Background work, though ;ratedvc started it: it waits its turn for
+        # Codeforces however long the queue, as nobody waits for an answer.
+        cf.calls_in_background()
         await asyncio.sleep(_RATED_VC_SIGNUP_TIME)
         try:
             await self._start_rated_vc(signup)

@@ -680,6 +680,90 @@ class TestDuel:
         rc = await user_db.cancel_duel(duel_id, Duel.DECLINED)
         assert rc == 1
 
+    async def _pending(self, user_db, make_problem, challenger=1, challengee=2):
+        return await user_db.create_duel(
+            challenger,
+            challengee,
+            1000.0,
+            make_problem(name='Duel Problem', contestId=1, index='A'),
+            DuelType.OFFICIAL,
+            guild_id=None,
+            challenger_handle=None,
+            challengee_handle=None,
+        )
+
+    async def _finish_time(self, user_db, duel_id):
+        row = await user_db.database.fetchone(
+            'SELECT finish_time FROM duel WHERE id = ?', (duel_id,)
+        )
+        return row.finish_time
+
+    async def test_cancel_duel_keeps_when_the_challenge_ended(
+        self, user_db, make_problem
+    ):
+        given = await self._pending(user_db, make_problem)
+        await user_db.cancel_duel(given, Duel.EXPIRED, 5000.0)
+        assert await self._finish_time(user_db, given) == 5000.0
+
+        before = time.time()
+        now = await self._pending(user_db, make_problem)
+        await user_db.cancel_duel(now, Duel.WITHDRAWN)
+        assert before <= await self._finish_time(user_db, now) <= time.time()
+
+    async def test_cancel_duel_leaves_a_duel_no_longer_pending(
+        self, user_db, make_problem
+    ):
+        duel_id = await self._pending(user_db, make_problem)
+        await user_db.start_duel(duel_id, 2000.0)
+
+        assert await user_db.cancel_duel(duel_id, Duel.DECLINED, 5000.0) == 0
+        assert await self._finish_time(user_db, duel_id) is None
+
+    @pytest.mark.parametrize('status', [Duel.DECLINED, Duel.WITHDRAWN, Duel.EXPIRED])
+    async def test_last_unaccepted_challenge_is_the_latest_that_ended(
+        self, user_db, make_problem, status
+    ):
+        for ended in (3000.0, 4000.0):
+            duel_id = await self._pending(user_db, make_problem)
+            await user_db.cancel_duel(duel_id, status, ended)
+
+        assert await user_db.last_unaccepted_challenge(1, 2) == 4000.0
+
+    async def test_last_unaccepted_challenge_is_of_one_challenger_and_member(
+        self, user_db, make_problem
+    ):
+        # The other way round, and with another member, don't count.
+        back = await self._pending(user_db, make_problem, 2, 1)
+        await user_db.cancel_duel(back, Duel.DECLINED, 4000.0)
+        other = await self._pending(user_db, make_problem, 1, 3)
+        await user_db.cancel_duel(other, Duel.WITHDRAWN, 4000.0)
+
+        assert await user_db.last_unaccepted_challenge(1, 2) is None
+
+    async def test_last_unaccepted_challenge_leaves_out_accepted_ones(
+        self, user_db, make_problem
+    ):
+        pending = await self._pending(user_db, make_problem)
+        # Pending, then ongoing, then finished, with a finish time: none count.
+        assert await user_db.last_unaccepted_challenge(1, 2) is None
+        await user_db.start_duel(pending, 2000.0)
+        assert await user_db.last_unaccepted_challenge(1, 2) is None
+        await user_db.complete_duel(
+            pending, Winner.CHALLENGER, 3000.0, dtype=DuelType.UNOFFICIAL
+        )
+        assert await user_db.last_unaccepted_challenge(1, 2) is None
+
+    async def test_last_unaccepted_challenge_leaves_out_those_without_a_time(
+        self, user_db, make_problem
+    ):
+        # As challenges ended before cancel_duel kept the time.
+        duel_id = await self._pending(user_db, make_problem)
+        await user_db.database.execute(
+            'UPDATE duel SET status = ? WHERE id = ?', (Duel.WITHDRAWN, duel_id)
+        )
+
+        assert await user_db.last_unaccepted_challenge(1, 2) is None
+
     async def test_complete_duel_challenger_wins(self, user_db, make_problem):
         await user_db.register_duelist(1)
         await user_db.register_duelist(2)

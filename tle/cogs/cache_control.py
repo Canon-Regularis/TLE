@@ -7,7 +7,11 @@ from discord import app_commands
 from discord.ext import commands
 
 # codeforces_common first: it brings the cache in, which imports it back.
-from tle.util import codeforces_common, discord_common  # noqa: F401
+from tle.util import (  # noqa: F401
+    codeforces_api as cf,
+    codeforces_common,
+    discord_common,
+)
 from tle.util.cache import CacheError
 
 # The replies when the contest given isn't one that the commands can fetch.
@@ -48,11 +52,17 @@ def problemsets_failed_text(contest_ids: list[int]) -> str:
 def timed_command(
     coro: Callable[..., Coroutine[Any, Any, None]],
 ) -> Callable[..., Coroutine[Any, Any, None]]:
+    """A cache command, timed. Its requests to Codeforces wait their turn: it is
+    the owner's, and refused part way, it would leave contests out, or count
+    them as failed when Codeforces wasn't asked.
+    """
+
     @functools.wraps(coro)
     async def wrapper(cog: commands.Cog, ctx: commands.Context, *args: Any) -> None:
         await ctx.send('Running...')
         begin = time.time()
-        await coro(cog, ctx, *args)
+        with cf.waiting_its_turn():
+            await coro(cog, ctx, *args)
         elapsed = time.time() - begin
         await ctx.send(f'Completed in {elapsed:.2f} seconds')
 

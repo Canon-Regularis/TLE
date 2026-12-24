@@ -256,7 +256,10 @@ async def maybe_add_trusted_role(
         # o1 released sept 12 2024
         cutoff_timestamp = dt.datetime(2024, 9, 11, tzinfo=dt.timezone.utc).timestamp()
         try:
-            rating_changes = await cf.user.rating(handle=handle)
+            # It waits its turn, even in a command: a refusal would skip the
+            # trusted role, and nothing asks again before the next rank update.
+            with cf.waiting_its_turn():
+                rating_changes = await cf.user.rating(handle=handle)
         except cf.HandleNotFoundError:
             # User rating info not found via API, ignore for trusted check
             log.info(

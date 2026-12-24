@@ -1013,3 +1013,59 @@ async def test_visualrank_matches_handles_whatever_their_case(
 
     assert scatter.call_args.args[0] == [1, 2]
     assert [each.args[0] for each in annotate.call_args_list] == ['Carol']
+
+
+# The heaviest plots run one at a time in a server
+
+HEAVY_PLOTS = ['cfdistrib', 'centile', 'country', 'visualrank']
+OTHER_GUILD_ID = 1_100_000_000_000_000_002
+# Members of their own: the plots' cooldowns are shared by every copy.
+FIRST_ID, SECOND_ID, ELSEWHERE_ID = (1_400_000_000_000_000_010 + n for n in range(3))
+
+
+def server_context(
+    bot: GraphsBot, author_id: int, guild_id: int, typed: str
+) -> commands.Context[Any]:
+    """``prefix_context``, in the server ``guild_id``."""
+    ctx = prefix_context(bot, author_id, typed)
+    ctx.message.guild = MagicMock(spec=discord.Guild, id=guild_id)
+    return ctx
+
+
+@pytest.mark.parametrize('name', PLOTS)
+async def test_the_heaviest_plots_run_one_at_a_time_in_each_server(
+    bot: GraphsBot, name: str
+) -> None:
+    # Each reads every cached rating, a contest's rating changes or every
+    # member's handle, and draws on the event loop.
+    command = bot.get_command(f'plot {name}')
+    assert command is not None
+    typed = ARGUMENTS.get(name, '')
+    running = server_context(bot, FIRST_ID, GUILD_ID, typed)
+    second = server_context(bot, SECOND_ID, GUILD_ID, typed)
+    elsewhere = server_context(bot, ELSEWHERE_ID, OTHER_GUILD_ID, typed)
+    # Prepared, as discord.py does before running it: it holds its place.
+    with contextlib.suppress(commands.UserInputError):
+        await command.prepare(running)
+    try:
+        if name in HEAVY_PLOTS:
+            with pytest.raises(commands.MaxConcurrencyReached) as refused:
+                await command.prepare(second)
+            assert refused.value.per is commands.BucketType.guild
+            # A slash command gives its place back even when refused: that
+            # must not let the next one run alongside.
+            assert command._max_concurrency is not None
+            await command._max_concurrency.release(second.message)
+            with pytest.raises(commands.MaxConcurrencyReached):
+                await command.prepare(second)
+        else:
+            with contextlib.suppress(commands.UserInputError):
+                await command.prepare(second)
+        # Another server isn't held back.
+        with contextlib.suppress(commands.UserInputError):
+            await command.prepare(elsewhere)
+    finally:
+        # Given back, as discord.py does once each ends.
+        if command._max_concurrency is not None:
+            for ctx in (running, elsewhere):
+                await command._max_concurrency.release(ctx.message)
