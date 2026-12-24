@@ -74,6 +74,30 @@ class GraphCogError(commands.CommandError):
     pass
 
 
+# The bounds of the numbers that plots take in their arguments: beyond them,
+# the dates or sizes they work out no longer fit.
+MAX_PHASE_DAYS = 10000
+MAX_BIN_SIZE = 1000
+MAX_POINT_SIZE = 100
+# The most rated contests cfdistrib may ask a user to have taken.
+MAX_CONTEST_CUTOFF = 1000
+
+
+def _whole_number(arg: str, prefix: str, low: int, high: int) -> int:
+    """The number that ``arg``, ``prefix`` and then decimal digits, gives;
+    refused unless it is from ``low`` to ``high``.
+    """
+    value = arg[len(prefix) :]
+    # isdigit would also take such as '²', which int() refuses.
+    if value.isdecimal() and len(value) <= len(str(high)):
+        number = int(value)
+        if low <= number <= high:
+            return number
+    raise cf_common.ParamParseError(
+        f'{markdown.code(arg)}: give a whole number from {low} to {high}.'
+    )
+
+
 def nice_sub_type(types: list[str]) -> list[str]:
     nice_map = {
         'CONTESTANT': 'Contest: {}',
@@ -489,7 +513,7 @@ class Graphs(commands.Cog):
             solved = unsolved = True
 
         (handle,) = await cf_common.resolve_handles(
-            ctx, self.converter, remaining or (ctx.author,)
+            ctx, self.converter, remaining or (ctx.author,), maxcnt=1
         )
         ratingchanges = await cf.user.rating(handle=handle)
         if not ratingchanges:
@@ -650,7 +674,7 @@ class Graphs(commands.Cog):
         """Plot how many problems you have solved over time; name up to 5
         handles to plot theirs instead. It takes the filters that /help plot
         lists, and `phase_days=7` to make each bar at least 7 days long rather
-        than 1.
+        than 1, up to 10000.
 
         Examples:
             ;plot hist
@@ -663,12 +687,10 @@ class Graphs(commands.Cog):
         handle_list: list[str] = []
         for arg in remaining:
             if arg[0:11] == 'phase_days=':
-                phase_days = int(arg[11:])
+                phase_days = _whole_number(arg, 'phase_days=', 1, MAX_PHASE_DAYS)
             else:
                 handle_list.append(arg)
 
-        if phase_days < 1:
-            raise GraphCogError('Invalid parameters')
         phase_time = dt.timedelta(days=phase_days)
 
         handles = await cf_common.resolve_handles(
@@ -841,7 +863,7 @@ class Graphs(commands.Cog):
         instead. A line shows the moving average of the ratings of your practice
         problems, over 10 problems. It takes the filters that /help plot lists,
         and any of these:
-        - `b=20`: average over 20 problems instead
+        - `b=20`: average over 20 problems instead, up to 1000
         - `s=5`: make the points bigger, from 1 to 100; 3 by default
         - `+nolegend`: leave the legend out
 
@@ -857,16 +879,13 @@ class Graphs(commands.Cog):
         handle, bin_size, point_size = None, 10, 3
         for arg in remaining:
             if arg[0:2] == 'b=':
-                bin_size = int(arg[2:])
+                bin_size = _whole_number(arg, 'b=', 1, MAX_BIN_SIZE)
             elif arg[0:2] == 's=':
-                point_size = int(arg[2:])
+                point_size = _whole_number(arg, 's=', 1, MAX_POINT_SIZE)
             else:
                 if handle:
                     raise GraphCogError('Only one handle allowed.')
                 handle = arg
-
-        if bin_size < 1 or point_size < 1 or point_size > 100:
-            raise GraphCogError('Invalid parameters')
 
         (handle,) = await cf_common.resolve_handles(
             ctx, self.converter, (handle or ctx.author,)
@@ -1050,7 +1069,9 @@ class Graphs(commands.Cog):
             'Which users count: active (a rated contest in the last 90 days) or '
             'all; active if left out'
         ),
-        contest_cutoff='The fewest rated contests a user needs to count; 5 if left out',
+        contest_cutoff=(
+            'The fewest rated contests a user needs to count, up to 1000; 5 if left out'
+        ),
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
     @discord_common.once_at_a_time_in_server()
@@ -1059,7 +1080,7 @@ class Graphs(commands.Cog):
         ctx: commands.Context,
         mode: str = 'log',
         activity: str = 'active',
-        contest_cutoff: int = 5,
+        contest_cutoff: commands.Range[int, 0, MAX_CONTEST_CUTOFF] = 5,
     ) -> None:
         """Plot the rating distribution of Codeforces users: by default, those
         with at least 5 rated contests and one in the last 90 days, with the
@@ -1296,6 +1317,10 @@ class Graphs(commands.Cog):
             ;plot country
             ;plot country Poland "United Kingdom"
         """
+        # An empty argument says nothing, and a country given twice is one.
+        countries = tuple(
+            dict.fromkeys(country.title() for country in countries if country)
+        )
         max_countries = 8
         if len(countries) > max_countries:
             raise GraphCogError(f'At most {max_countries} countries may be specified.')
@@ -1533,7 +1558,8 @@ class Graphs(commands.Cog):
         and any of these:
         - `+median`: plot the median time instead of the average
         - `+scatter`: plot each solve too
-        - `s=5`: make the points of each solve bigger; 3 by default
+        - `s=5`: make the points of each solve bigger, from 1 to 100; 3 by
+          default
 
         Examples:
             ;plot speed
@@ -1555,7 +1581,7 @@ class Graphs(commands.Cog):
         point_size = 3
         for arg in remaining:
             if arg[0:2] == 's=':
-                point_size = int(arg[2:])
+                point_size = _whole_number(arg, 's=', 1, MAX_POINT_SIZE)
             else:
                 handle_list.append(arg)
 
@@ -1625,7 +1651,8 @@ class Graphs(commands.Cog):
 
             max_time = max(max_time, max(ys, default=0))
             plt.plot(xs, ys)
-            if add_scatter:
+            # Filters that leave no solve leave nothing to scatter.
+            if add_scatter and scatter_points:
                 plt.scatter(*zip(*scatter_points, strict=False), s=point_size)
 
         labels = [gc.StrWrap(handle) for handle in handles]

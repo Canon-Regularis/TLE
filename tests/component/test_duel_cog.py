@@ -924,7 +924,6 @@ async def stored_duels(user_db: UserDbConn) -> list[tuple[str, DuelType]]:
         ('²',),  # a superscript 2
         ('１６００',),  # 1600 in fullwidth digits
         (' 1600',),
-        ('',),
         ('greedy',),
         ('1600', '1700'),
         ('+dp', '1600', 'greedy'),
@@ -953,6 +952,48 @@ async def test_a_challenge_with_anything_but_a_rating_and_tags_is_refused(
     assert await stored_duels(user_db) == []
     # It cost nothing, so it doesn't hold the member back.
     ctx.command.reset_cooldown.assert_called_once_with(ctx)
+
+
+@pytest.mark.parametrize('tag', ['+', '~'])
+async def test_a_challenge_with_an_empty_tag_is_answered_and_costs_no_wait(
+    cog: Dueling,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    offer: Callable[..., CountingProblemCache],
+    status: AsyncMock,
+    resolve_handles: AsyncMock,
+    tag: str,
+) -> None:
+    offer(800, 1600)
+    ctx = make_ctx(members[ALICE])
+
+    with pytest.raises(cf_common.ParamParseError) as refused:
+        await challenge_bob(cog, ctx, '+dp', tag)
+    await cog.cog_command_error(ctx, refused.value)
+
+    # Answered by the cog, not left to the bot's handler, which would log it.
+    assert getattr(refused.value, 'handled', False)
+    assert ctx.send.await_args.kwargs['embed'].description == (
+        'Problem tag cannot be empty.'
+    )
+    resolve_handles.assert_not_awaited()
+    status.assert_not_awaited()
+    assert await stored_duels(user_db) == []
+    ctx.command.reset_cooldown.assert_called_once_with(ctx)
+
+
+async def test_a_challenge_skips_an_empty_argument(
+    cog: Dueling,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    offer: Callable[..., CountingProblemCache],
+) -> None:
+    offer(800, 1600)
+    ctx = make_ctx(members[ALICE])
+
+    await challenge_bob(cog, ctx, '', '1600', '')
+
+    assert [name for name, _ in await stored_duels(user_db)] == ['P1600']
 
 
 @pytest.mark.parametrize('rating', [800, 900, 3400, 3500])

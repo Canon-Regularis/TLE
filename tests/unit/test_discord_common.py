@@ -1645,3 +1645,35 @@ class TestElsewhereRefusal:
             bot, self.THERE, self.HERE, 'It', user_id=self.LEFT
         ) == (r'It was given in **The \*Far\* Club**. Use the command there.')
         assert await discord_common.origin_works(bot, self.THERE, self.LEFT) is True
+
+
+# A member typed as "": discord.py's lookup raises ValueError
+
+
+@pytest.mark.parametrize(
+    ('converter', 'original', 'empty'),
+    [
+        (commands.MemberConverter, ValueError('Cannot pass empty query string.'), True),
+        (commands.MemberConverter, RuntimeError('the gateway'), False),
+        (commands.UserConverter, ValueError('Cannot pass empty query string.'), False),
+        (
+            commands.MemberConverter(),
+            ValueError('Cannot pass empty query string.'),
+            False,
+        ),
+    ],
+    ids=['an empty name', 'another failure', 'another converter', 'an instance'],
+)
+def test_only_an_empty_member_name_is_answered_as_one(
+    converter: Any, original: Exception, empty: bool
+) -> None:
+    # Another failure of the lookup is unexpected, and logged.
+    error = commands.ConversionError(converter, original)
+
+    assert discord_common._empty_member_name(error) is empty
+
+
+def test_an_empty_member_name_is_answered_with_what_was_typed() -> None:
+    assert discord_common.EMPTY_MEMBER_MESSAGE == (
+        'Name a member: give their name, mention or ID, not `""`.'
+    )

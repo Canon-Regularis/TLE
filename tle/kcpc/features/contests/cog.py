@@ -121,6 +121,8 @@ _MAX_NAME_LENGTH = 100
 _MAX_ID_DIGITS = 18
 _SHORTEST = timedelta(minutes=1)
 _LONGEST = timedelta(days=7)
+# The furthest ahead a contest may start.
+_FURTHEST_START = timedelta(days=10 * 366)
 
 _NOTHING_UPCOMING = 'No contests are coming up. Check back soon!'
 _NOTHING_LIVE = (
@@ -842,13 +844,22 @@ class KcpcContests(KcpcCog):
         return f'Last synced: {", ".join(synced)}' if synced else None
 
     def _future_start(self, text: str) -> datetime:
-        """A start that an admin typed in club time; it must be in the future."""
+        """A start that an admin typed in club time; it must be in the future,
+        and within ``_FURTHEST_START``, so that its end and reminders stay
+        within the dates Python can hold.
+        """
         services = self.services
         start = parse_local_datetime(text, services.settings.tz)
-        if start <= services.clock.now():
+        now = services.clock.now()
+        if start <= now:
             raise KcpcUserError(
                 f'{markdown.escape(text.strip())} has passed. Give a time in the '
                 f'future, in club time ({services.settings.kcpc_timezone}).'
+            )
+        if start > now + _FURTHEST_START:
+            raise KcpcUserError(
+                f'{markdown.escape(text.strip())} is more than 10 years away. '
+                'Give a start within the next 10 years.'
             )
         return start
 

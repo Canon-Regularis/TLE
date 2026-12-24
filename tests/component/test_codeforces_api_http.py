@@ -571,6 +571,40 @@ class TestRefusals:
         assert posted(logs) == []
         assert 'Handle gone_0000 not found, dropping it.' in lines(logs, logging.INFO)
 
+    @pytest.mark.parametrize(
+        'handles',
+        [
+            ['tourist;Petr'],
+            ['petr', 'a;b'],
+            ['tourist', '???'],
+            ['\N{SLIGHTLY SMILING FACE}'],
+            ['tourist,petr'],
+            ['tourist petr'],
+            ['tourist\N{LATIN SMALL LETTER E WITH ACUTE}'],
+            [''],
+        ],
+    )
+    async def test_a_handle_codeforces_would_change_is_refused_without_asking(
+        self, codeforces: FakeCodeforces, handles: list[str]
+    ) -> None:
+        # Codeforces splits it at ';' and drops any other character that no
+        # handle has: it would answer for more users, fewer, or others.
+        with pytest.raises(cf.HandleInvalidError) as refused:
+            await cf.user.info(handles=handles)
+
+        expected = f'{cf.markdown.code(handles[-1])} is not a valid Codeforces handle'
+        assert str(refused.value) == expected
+        assert codeforces.requests == []
+
+    async def test_each_character_a_handle_may_have_is_taken(
+        self, codeforces: FakeCodeforces
+    ) -> None:
+        codeforces.script(answer(fixture('user_info.json')))
+
+        await cf.user.info(handles=['Az09_.-'])
+
+        assert [seen.form['handles'] for seen in codeforces.requests] == [['Az09_.-']]
+
     async def test_an_answer_that_does_not_match_the_handles_asked_for_raises(
         self, codeforces: FakeCodeforces
     ) -> None:

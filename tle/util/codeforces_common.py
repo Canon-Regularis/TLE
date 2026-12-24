@@ -251,7 +251,12 @@ class HandleIsVjudgeError(ResolveHandleError):
 
 
 class FilterError(commands.CommandError):
-    pass
+    """An argument a command can't use, refused as it is read, before
+    Codeforces is asked anything: the use its cooldown counted is given back
+    (see ``discord_common.send_error_if``).
+    """
+
+    costs_no_wait = True
 
 
 class ParamParseError(FilterError):
@@ -361,6 +366,10 @@ async def resolve_handle_pairs(
         if isinstance(name, str) and not name.startswith('!'):
             pairs.append((name, name))
             continue
+        if name == '!':
+            # It names nobody; looked up, the empty name is an error of
+            # discord.py's own, not a member not found.
+            raise FindMemberFailedError(name)
         member = (
             await _find_member(ctx, converter, name[1:])
             if isinstance(name, str)
@@ -419,10 +428,16 @@ async def members_to_handles(
 def filter_flags(
     args: Iterable[str], params: list[str]
 ) -> tuple[list[bool], list[str]]:
+    """Which of ``params`` are among ``args``, and the other arguments.
+
+    An empty argument says nothing, so it is in neither.
+    """
     args = list(args)
     flags = [False] * len(params)
     rest = []
     for arg in args:
+        if not arg:
+            continue
         try:
             flags[params.index(arg)] = True
         except ValueError:
@@ -432,6 +447,22 @@ def filter_flags(
 
 def negate_flags(*args: bool) -> list[bool]:
     return [not x for x in args]
+
+
+# The lowest and highest ratings that Codeforces gives a problem, in hundreds.
+MIN_PROBLEM_RATING = 800
+MAX_PROBLEM_RATING = 3500
+# Every problem rating, by its text.
+PROBLEM_RATINGS = {
+    str(rating): rating
+    for rating in range(MIN_PROBLEM_RATING, MAX_PROBLEM_RATING + 1, 100)
+}
+# The first year a date argument may give: Codeforces began long after, and
+# some platforms' mktime refuses earlier years.
+_FIRST_DATE_YEAR = 1970
+# The most digits a rating argument may have, so that a plot's axes and ranges
+# stay within what floats hold.
+_RATING_ARGUMENT_DIGITS = 4
 
 
 def parse_date(arg: str) -> float:
@@ -444,21 +475,60 @@ def parse_date(arg: str) -> float:
             fmt = '%Y'
         else:
             raise ValueError
-        return time.mktime(datetime.datetime.strptime(arg, fmt).timetuple())
-    except ValueError:
+        date = datetime.datetime.strptime(arg, fmt)
+        if date.year < _FIRST_DATE_YEAR:
+            raise ValueError
+        try:
+            return time.mktime(date.timetuple())
+        except OverflowError:
+            # On Windows, mktime refuses years after about 3000, and a time
+            # before the epoch, as 1 January 1970 is east of UTC.
+            if date.year == _FIRST_DATE_YEAR:
+                return 0.0
+            raise
+    except (ValueError, OverflowError):
         raise ParamParseError(f'{markdown.code(arg)} is an invalid date argument')
 
 
 def parse_tags(args: Iterable[str], *, prefix: str) -> list[str]:
-    tags = [x[1:] for x in args if x[0] == prefix]
-    return tags
+    """The tags among ``args`` that begin with ``prefix``, without it.
+
+    An empty argument says nothing and is skipped; ``prefix`` alone is refused.
+    A tag given twice counts once.
+    """
+    tags = []
+    for arg in args:
+        if not arg.startswith(prefix):
+            continue
+        if arg == prefix:
+            raise ParamParseError('Problem tag cannot be empty.')
+        tags.append(arg[len(prefix) :])
+    return list(dict.fromkeys(tags))
 
 
 def parse_rating(args: Iterable[str], default_value: int | None = None) -> int | None:
+    """The problem rating among ``args``: the first made of decimal digits
+    alone, which must be a rating Codeforces gives problems.
+    """
     for arg in args:
-        if arg.isdigit():
-            return int(arg)
+        # isdigit would also take such as '²', which int() refuses.
+        if not arg.isdecimal():
+            continue
+        if arg not in PROBLEM_RATINGS:
+            raise ParamParseError(
+                'Give a rating that is a multiple of 100 from'
+                f' {MIN_PROBLEM_RATING} to {MAX_PROBLEM_RATING}.'
+            )
+        return PROBLEM_RATINGS[arg]
     return default_value
+
+
+def _parse_rating_bound(arg: str) -> int:
+    """The rating that ``arg``, an ``r>=`` or ``r<=`` argument, gives."""
+    value = arg[3:]
+    if not (value.isdecimal() and len(value) <= _RATING_ARGUMENT_DIGITS):
+        raise ParamParseError(f'{markdown.code(arg)} is an invalid rating argument')
+    return int(value)
 
 
 # Canonical implementation lives in codeforces_api, next to the User type.
@@ -483,7 +553,9 @@ class SubFilter:
         rest = []
 
         for arg in args:
-            if arg == '+team':
+            if not arg:
+                continue  # an empty argument says nothing
+            elif arg == '+team':
                 self.team = True
             elif arg == '+contest':
                 self.types.append('CONTESTANT')
@@ -510,14 +582,11 @@ class SubFilter:
             elif arg[0:3] == 'd>=':
                 self.dlo = max(self.dlo, parse_date(arg[3:]))
             elif arg[0:3] in ['r<=', 'r>=']:
-                if len(arg) < 4:
-                    raise ParamParseError(
-                        f'{markdown.code(arg)} is an invalid rating argument'
-                    )
-                elif arg[1] == '>':
-                    self.rlo = max(self.rlo, int(arg[3:]))
+                rating = _parse_rating_bound(arg)
+                if arg[1] == '>':
+                    self.rlo = max(self.rlo, rating)
                 else:
-                    self.rhi = min(self.rhi, int(arg[3:]))
+                    self.rhi = min(self.rhi, rating)
                 self.rated = True
             else:
                 rest.append(arg)

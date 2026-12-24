@@ -1345,6 +1345,10 @@ def test_a_message_is_given_by_its_link_or_its_id(text: str) -> None:
     assert starboard.message_id_in(text, GUILD_ID) == MESSAGE_ID
 
 
+def test_the_largest_id_discord_gives_is_taken() -> None:
+    assert starboard.message_id_in(str(2**63 - 1), GUILD_ID) == 2**63 - 1
+
+
 @pytest.mark.parametrize(
     ('text', 'refusal'),
     [
@@ -1358,6 +1362,15 @@ def test_a_message_is_given_by_its_link_or_its_id(text: str) -> None:
             starboard.BAD_MESSAGE_TEXT,
         ),
         (LINK.replace(str(GUILD_ID), str(GUILD_ID + 1)), starboard.OTHER_SERVER_TEXT),
+        (str(2**63), starboard.BAD_MESSAGE_TEXT),
+        ('9' * 20, starboard.BAD_MESSAGE_TEXT),
+        (f'{LINK[: -len(str(MESSAGE_ID))]}{2**63}', starboard.BAD_MESSAGE_TEXT),
+        (f'{LINK[: -len(str(MESSAGE_ID))]}{"9" * 40}', starboard.BAD_MESSAGE_TEXT),
+        (
+            f'https://discord.com/channels/{"1" * 4400}/1/{MESSAGE_ID}',
+            starboard.BAD_MESSAGE_TEXT,
+        ),
+        (f'{LINK[: -len(str(MESSAGE_ID))]}{"1" * 4400}', starboard.BAD_MESSAGE_TEXT),
     ],
     ids=[
         'empty',
@@ -1367,6 +1380,12 @@ def test_a_message_is_given_by_its_link_or_its_id(text: str) -> None:
         'another site',
         'a direct message',
         'another server',
+        'an ID past what Discord gives',
+        '20 nines',
+        'a link past what Discord gives',
+        'a link of 40 digits',
+        'a server of more digits than int() reads',
+        'a message of more digits than int() reads',
     ],
 )
 def test_anything_else_is_refused_with_how_to_give_it(text: str, refusal: str) -> None:

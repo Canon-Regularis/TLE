@@ -333,6 +333,24 @@ async def test_handle_set_types_while_it_asks_codeforces(
     assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
 
 
+async def test_handle_set_refuses_a_handle_codeforces_would_change(
+    cog: Any,
+    ctx: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codeforces would drop the characters and answer with no user.
+    asked = AsyncMock()
+    monkeypatch.setattr(cf, '_query_api', asked)
+
+    with pytest.raises(cf.HandleInvalidError):
+        await type(cog).set.callback(cog, ctx, member, '???')
+
+    asked.assert_not_awaited()
+    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) is None
+
+
 async def test_handle_unmagic_types_while_it_asks_codeforces(
     cog: Any, ctx: MagicMock, user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -555,6 +573,23 @@ async def test_a_member_named_wrongly_is_answered_privately(
     ctx.send.assert_awaited_once()
     assert ctx.send.await_args.kwargs['ephemeral'] is True
     assert replies(ctx) == ['Unable to convert `nobody` to a server member']
+
+
+async def test_handle_remove_of_the_whole_server_is_refused(
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # +server names every handle linked here: three, where one is unlinked.
+    monkeypatch.setattr(cf_common, 'user_db', user_db)
+    for member_id in (MEMBER_ID, OTHER_MEMBER_ID, THIRD_MEMBER_ID):
+        await user_db.set_handle(member_id, GUILD_ID, f'handle_{member_id}')
+
+    with pytest.raises(cf_common.HandleCountOutOfBoundsError):
+        await type(cog).remove.callback(cog, ctx, '+server')
+
+    assert len(await user_db.get_handles_for_guild(GUILD_ID)) == 3
 
 
 async def test_updatestatus_says_how_many_members_it_marked(
@@ -3385,6 +3420,47 @@ async def test_handle_list_shows_members_whose_account_is_not_cached(
     assert title == 'Handles of server members'
     assert embed.description.index('Another_Coder') < embed.description.index(HANDLE)
     assert embed.description.count('N/A') == 2
+
+
+async def test_handle_list_names_each_country_once_and_cuts_a_long_list(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Each page's message repeats the title, and Discord takes 2000 characters.
+    await link(user_db)
+    await user_db.cache_cf_user(codeforces_user()._replace(country='Peru'))
+    paginate = AsyncMock()
+    monkeypatch.setattr(handles.paginator, 'paginate', paginate)
+    countries = ['Peru'] * 250 + [f'Land{n:03}' for n in range(300)]
+
+    await type(cog).list.callback(cog, ctx, *countries)
+
+    [(title, _)] = paginate.await_args.args[1]
+    assert title.startswith('Handles of server members from `Peru`, `Land000`, ')
+    assert title.count('`Peru`') == 1
+    assert title.endswith(', …')
+    assert len(title) <= len('Handles of server members from ') + 1000
+
+
+async def test_handle_list_skips_an_empty_argument(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await link(user_db)
+    await user_db.cache_cf_user(codeforces_user()._replace(country='Peru'))
+    paginate = AsyncMock()
+    monkeypatch.setattr(handles.paginator, 'paginate', paginate)
+
+    await type(cog).list.callback(cog, ctx, '')
+
+    [(title, _)] = paginate.await_args.args[1]
+    assert title == 'Handles of server members'
 
 
 async def test_a_server_that_only_posts_saves_renamed_handles_before_the_post(

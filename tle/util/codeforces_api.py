@@ -4,6 +4,7 @@ import contextvars
 import functools
 import itertools
 import logging
+import re
 import time
 from asyncio import current_task
 from collections import defaultdict, deque
@@ -914,10 +915,21 @@ def user_info_chunkify(handles: Iterable[str]) -> Iterator[list[str]]:
         yield chunk
 
 
+# What a Codeforces handle is made of. Codeforces drops any other character
+# from a handle it is asked about, and splits the list at ';'.
+_HANDLE = re.compile(r'[A-Za-z0-9_.-]+')
+
+
 class user:
     @staticmethod
     async def info(*, handles: Sequence[str]) -> list[User]:
         """Returns a list of user info."""
+        for handle in handles:
+            # Otherwise Codeforces would answer for fewer users than were
+            # asked about (a handle left empty), more (split at ';'), or
+            # another user (with the other characters dropped).
+            if _HANDLE.fullmatch(handle) is None:
+                raise HandleInvalidError('handles: not a Codeforces handle', handle)
         chunks = list(user_info_chunkify(handles))
         if len(chunks) > 1:
             logger.warning(
