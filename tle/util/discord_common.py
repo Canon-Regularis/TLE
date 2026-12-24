@@ -775,7 +775,8 @@ def send_error_if(*error_cls: type[Exception]) -> Callable[..., Any]:
 
     Decorated methods answer the error privately in an alert embed when the
     error is an instance of one of the specified errors, otherwise the wrapped
-    function is invoked.
+    function is invoked. An error whose ``costs_no_wait`` is true, such as a
+    refused argument, also gives back the use the command's cooldown counted.
     """
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -785,6 +786,10 @@ def send_error_if(*error_cls: type[Exception]) -> Callable[..., Any]:
                 # First, so that bot_error_handler never adds a second reply,
                 # even if this one fails.
                 error.handled = True
+                if getattr(error, 'costs_no_wait', False):
+                    # Refused before Codeforces was asked: a mistyped argument
+                    # shouldn't hold the member back.
+                    undo_cooldown(ctx)
                 await _reply(ctx, error)
             else:
                 await func(cog, ctx, error)
@@ -920,6 +925,21 @@ _NOT_FOUND = (
 _SHOWN_ARGUMENT = 50
 
 
+EMPTY_MEMBER_MESSAGE = 'Name a member: give their name, mention or ID, not `""`.'
+
+
+def _empty_member_name(error: Exception) -> bool:
+    """Whether ``error`` is discord.py's, as it looked a member up by an
+    empty name, typed as ``""``: Discord refuses to search for one.
+    """
+    return (
+        isinstance(error, commands.ConversionError)
+        and isinstance(error.converter, type)
+        and issubclass(error.converter, commands.MemberConverter)
+        and isinstance(error.original, ValueError)
+    )
+
+
 def input_error_text(error: commands.UserInputError) -> str:
     """What to tell the member about ``error``, a mistake in what they typed."""
     if (
@@ -977,6 +997,8 @@ async def bot_error_handler(ctx: commands.Context, exception: Exception) -> None
             await _reply(ctx, ALREADY_RUNNING_MESSAGE)
     elif isinstance(exception, commands.UserInputError):
         await _reply(ctx, input_error_text(exception))
+    elif _empty_member_name(exception):
+        await _reply(ctx, EMPTY_MEMBER_MESSAGE)
     elif isinstance(exception, cf.CodeforcesApiError):
         if isinstance(exception, cf.CodeforcesBusyError):
             # Codeforces wasn't asked: the member may try again in a minute,

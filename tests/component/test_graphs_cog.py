@@ -40,7 +40,7 @@ from tle.cogs.graphs import (
     GraphCogError,
     Graphs,
 )
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, codeforces_common as cf_common
 from tle.util.cache import ContestNotFound
 from tle.util.db.user_db_conn import UserDbConn
 
@@ -575,6 +575,51 @@ async def test_the_plot_by_country_counts_the_members_of_each_country(
     assert embed.title == 'Distribution of server members by country'
 
 
+async def test_the_plot_by_country_skips_an_empty_argument(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    events: list[str],
+    user_db: UserDbConn,
+    make_user: Callable[..., Any],
+    posted: AsyncMock,
+) -> None:
+    await link(user_db, make_user, MEMBER_ID, 'alice', country='Poland')
+    ctx = make_context(bot, guild, 'plot country', events, slash=False)
+
+    await Graphs.country.callback(cog, ctx, '', *[''] * 8)
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == 'Distribution of server members by country'
+
+
+async def test_the_plot_by_country_counts_a_country_given_twice_once(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    events: list[str],
+    user_db: UserDbConn,
+    make_user: Callable[..., Any],
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await link(user_db, make_user, MEMBER_ID, 'alice', country='Poland')
+    ctx = make_context(bot, guild, 'plot country', events, slash=False)
+    drawn: list[list[str]] = []
+    swarmplot = graphs.sns.swarmplot
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        drawn.append(list(kwargs['order']))
+        return swarmplot(*args, **kwargs)
+
+    monkeypatch.setattr(graphs.sns, 'swarmplot', record)
+
+    await Graphs.country.callback(cog, ctx, *['Poland'] * 8, 'poland')
+
+    assert drawn == [['Poland']]
+    plot_sent(posted)
+
+
 # The plot of extremes, from the problems the bot has
 
 # The rated contests of the handle plotted: the bot has the problems of
@@ -1069,3 +1114,31 @@ async def test_the_heaviest_plots_run_one_at_a_time_in_each_server(
         if command._max_concurrency is not None:
             for ctx in (running, elsewhere):
                 await command._max_concurrency.release(ctx.message)
+
+
+# Numbers the plots take in their arguments.
+
+
+@pytest.mark.parametrize(
+    ('arg', 'number'),
+    [('s=1', 1), ('s=100', 100), ('s=٣', 3), ('b=050', 50)],
+)
+def test_a_whole_number_in_range_is_taken(arg: str, number: int) -> None:
+    assert graphs._whole_number(arg, arg[:2], 1, 100) == number
+
+
+@pytest.mark.parametrize('arg', ['s=0', 's=101', 's=', 's=x', 's=²', 's=-1', 's=1.0'])
+def test_any_other_number_is_refused_as_an_argument(arg: str) -> None:
+    with pytest.raises(cf_common.ParamParseError) as refused:
+        graphs._whole_number(arg, 's=', 1, 100)
+
+    assert str(refused.value) == f'`{arg}`: give a whole number from 1 to 100.'
+
+
+def test_the_bounds_are_those_the_help_gives() -> None:
+    assert (
+        graphs.MAX_PHASE_DAYS,
+        graphs.MAX_BIN_SIZE,
+        graphs.MAX_POINT_SIZE,
+        graphs.MAX_CONTEST_CUTOFF,
+    ) == (10000, 1000, 100, 1000)

@@ -267,6 +267,25 @@ def _make_profile_embed(
     return embed
 
 
+# The most characters of countries that handle list names in its title, which
+# each page's message repeats: Discord takes 2000 at most.
+_COUNTRIES_TEXT_LIMIT = 1000
+
+
+def _countries_text(countries: list[str]) -> str:
+    """``countries``, each once, as handle list's title names them, cut with
+    an ellipsis to ``_COUNTRIES_TEXT_LIMIT``.
+    """
+    shown: list[str] = []
+    for country in dict.fromkeys(countries):
+        text = markdown.code(country)
+        if len(', '.join([*shown, text, '…'])) > _COUNTRIES_TEXT_LIMIT:
+            shown.append('…')
+            break
+        shown.append(text)
+    return ', '.join(shown)
+
+
 def _make_pages(
     users: list[tuple[discord.Member, str, int | None]], title: str
 ) -> list[tuple[str, discord.Embed]]:
@@ -1245,7 +1264,10 @@ class Handles(commands.Cog):
             ;handle remove tourist
             ;handle remove !alice
         """
-        (handle,) = await cf_common.resolve_handles(ctx, self.converter, [handle])
+        # One handle: +server would name every handle linked here.
+        (handle,) = await cf_common.resolve_handles(
+            ctx, self.converter, [handle], maxcnt=1
+        )
         user_id = await self.bot.user_db.get_user_id(handle, ctx.guild.id)
         if user_id is None:
             raise HandleCogError(
@@ -1467,7 +1489,8 @@ class Handles(commands.Cog):
             ;handle list Croatia Slovenia
             ;handle list "United Kingdom"
         """
-        country_list = [country.title() for country in countries]
+        # An empty argument says nothing.
+        country_list = [country.title() for country in countries if country]
         res = await self.bot.user_db.get_cf_users_for_guild(ctx.guild.id)
         users = [
             (ctx.guild.get_member(user_id), cf_user.handle, cf_user.rating)
@@ -1494,7 +1517,7 @@ class Handles(commands.Cog):
         )  # Sorting by (-rating, handle)
         title = 'Handles of server members'
         if country_list:
-            title += ' from ' + ', '.join(markdown.code(c) for c in country_list)
+            title += ' from ' + _countries_text(country_list)
         pages = _make_pages(users, title)
         await paginator.paginate(
             ctx.channel,

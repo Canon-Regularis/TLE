@@ -36,9 +36,11 @@ _POST_PERMISSIONS = ('view_channel', 'send_messages', 'embed_links')
 # A message's link, as Discord's Copy Message Link gives it.
 _MESSAGE_LINK = re.compile(
     r'<?https?://(?:(?:www|ptb|canary)\.)?discord(?:app)?\.com/channels/'
-    r'(\d+)/(\d+)/(\d+)/?(?:[?#]\S*)?>?'
+    r'(\d{1,20})/(\d{1,20})/(\d{1,20})/?(?:[?#]\S*)?>?'
 )
 _MESSAGE_ID = re.compile(r'\d{15,20}')
+# The largest ID Discord gives, and SQLite holds.
+_MAX_MESSAGE_ID = 2**63 - 1
 _CUSTOM_EMOJI = re.compile(r'<a?:\w{2,32}:\d{15,20}>')
 # What joins and changes the symbols of a Unicode emoji: a joiner, variation
 # selectors and the keycap.
@@ -164,13 +166,17 @@ def message_id_in(text: str, guild_id: int) -> int:
     """
     text = text.strip()
     if _MESSAGE_ID.fullmatch(text):
-        return int(text)
-    link = _MESSAGE_LINK.fullmatch(text)
-    if link is None:
+        message_id = int(text)
+    else:
+        link = _MESSAGE_LINK.fullmatch(text)
+        if link is None:
+            raise StarboardCogError(BAD_MESSAGE_TEXT)
+        if int(link[1]) != guild_id:
+            raise StarboardCogError(OTHER_SERVER_TEXT)
+        message_id = int(link[3])
+    if message_id > _MAX_MESSAGE_ID:
         raise StarboardCogError(BAD_MESSAGE_TEXT)
-    if int(link[1]) != guild_id:
-        raise StarboardCogError(OTHER_SERVER_TEXT)
-    return int(link[3])
+    return message_id
 
 
 def _missing(channel: Any, member: Any, names: tuple[str, ...]) -> list[str]:

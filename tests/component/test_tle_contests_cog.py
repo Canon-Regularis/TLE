@@ -402,6 +402,42 @@ async def test_remind_here_sets_reminders_up_in_this_channel(
     )
 
 
+@pytest.mark.parametrize(
+    'before',
+    [(), (0,), (60, -5), (contests.MAX_REMINDER_MINUTES + 1,), (10, int('9' * 400))],
+)
+async def test_remind_here_refuses_a_time_it_cannot_post_at(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+    before: tuple[int, ...],
+) -> None:
+    # A time of hundreds of digits overflowed the float that schedules it.
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).here.callback(cog, ctx, pings_role, *before)
+
+    assert str(refused.value) == (
+        'Give one or more times to post reminders, each a number of minutes '
+        'from 1 to 43200 (30 days).'
+    )
+    assert await user_db.get_reminder_settings(GUILD_ID) is None
+
+
+async def test_remind_here_takes_a_reminder_30_days_before(
+    cog: Contests, user_db: UserDbConn, guild: MagicMock, pings_role: discord.Role
+) -> None:
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    await type(cog).here.callback(cog, ctx, pings_role, 1, 43200)
+
+    settings = await user_db.get_reminder_settings(GUILD_ID)
+    assert settings is not None
+    assert json.loads(settings[2]) == [43200, 1]
+
+
 async def test_remind_here_refuses_a_thread(
     cog: Contests, user_db: UserDbConn, guild: MagicMock, pings_role: discord.Role
 ) -> None:

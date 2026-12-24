@@ -188,6 +188,11 @@ RATED_VC_JUDGING_TEXT = 'Some submissions are still being judged.'
 _PARTY_MARKS = {'VIRTUAL': '#', rl.UNLISTED: '*'}
 
 
+# The furthest before a contest that a reminder goes: 30 days, in minutes.
+# Much more would not fit the float that schedules it.
+MAX_REMINDER_MINUTES = 30 * 24 * 60
+
+
 class ContestCogError(commands.CommandError):
     pass
 
@@ -1010,10 +1015,12 @@ class Contests(commands.Cog):
                 "Reminders can't ping that role. Allow anyone to mention it "
                 '(Server Settings → Roles), then try again.'
             )
-        if not before or any(before_mins <= 0 for before_mins in before):
+        if not before or any(
+            not 0 < before_mins <= MAX_REMINDER_MINUTES for before_mins in before
+        ):
             raise ContestCogError(
                 'Give one or more times to post reminders, each a number of '
-                'minutes above 0.'
+                f'minutes from 1 to {MAX_REMINDER_MINUTES} (30 days).'
             )
         before_sorted = sorted(before, reverse=True)
         await self.bot.user_db.set_reminder_settings(

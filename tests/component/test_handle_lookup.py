@@ -16,7 +16,7 @@ import discord
 import pytest
 from discord.ext import commands
 
-from tle.cogs.codeforces import Codeforces, CodeforcesCogError
+from tle.cogs.codeforces import Codeforces
 from tle.cogs.duel import Dueling
 from tle.cogs.graphs import Graphs
 from tle.util import codeforces_api as cf, codeforces_common as cf_common
@@ -383,6 +383,16 @@ async def test_a_name_that_nobody_has_is_refused(resolve: Resolve) -> None:
         await resolve('!Nobody')
 
 
+async def test_a_lone_exclamation_mark_names_nobody(
+    resolve: Resolve, state: MagicMock
+) -> None:
+    # Looked up, the empty name would be discord.py's own ValueError.
+    with pytest.raises(FindMemberFailedError, match='`!`'):
+        await resolve('!')
+
+    state.query_members.assert_not_awaited()
+
+
 async def test_a_member_without_a_handle_is_refused(
     resolve: Resolve, guild: discord.Guild
 ) -> None:
@@ -622,6 +632,10 @@ def teamrate(
             [(3500, 1)],
         ),
         (('tourist', '+peak'), 'tourist', [(3800, 1)]),
+        # The most a player counts.
+        (('tourist*1000',), 'tourist*1000', [(3500, 1000)]),
+        # An empty argument says nothing.
+        (('tourist', ''), 'tourist', [(3500, 1)]),
     ],
 )
 async def test_each_multiplier_goes_with_its_own_player(
@@ -666,14 +680,16 @@ async def test_a_multiplier_of_the_server_s_handles_goes_with_the_others(
         ('tourist*-1', 'How can you have nonpositive members in team?'),
         # A space before the *.
         ('*2', 'Name a player before each *.'),
-        ('', 'Name a player before each *.'),
         ('!*2', 'Name a player before each *.'),
+        ('tourist*1001', 'Count a player at most 1000 times.'),
+        ('tourist*' + '9' * 309, 'Count a player at most 1000 times.'),
     ],
 )
 async def test_a_bad_multiplier_is_refused_before_codeforces_is_asked(
     teamrate: Resolve, asked: list[str], arg: str, refusal: str
 ) -> None:
-    with pytest.raises(CodeforcesCogError) as refused:
+    # As an argument it can't use, which costs no wait.
+    with pytest.raises(cf_common.ParamParseError) as refused:
         await teamrate('Petr', arg)
 
     assert str(refused.value) == refusal

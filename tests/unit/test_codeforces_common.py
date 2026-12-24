@@ -114,6 +114,41 @@ class TestParseDate:
         with pytest.raises(ParamParseError):
             parse_date('12345')
 
+    @pytest.mark.parametrize('arg', ['1970', '011970', '01011970'])
+    def test_1970_is_taken(self, arg):
+        try:
+            midnight = time.mktime((1970, 1, 1, 0, 0, 0, 0, 1, -1))
+        except OverflowError:  # before the epoch, east of UTC, on Windows
+            midnight = 0.0
+        assert parse_date(arg) == midnight
+
+    @pytest.mark.parametrize('arg', ['1969', '01011969', '0001'])
+    def test_a_year_before_1970_is_refused(self, arg):
+        # Long before Codeforces, and refused by mktime on some platforms.
+        with pytest.raises(ParamParseError, match='invalid date argument'):
+            parse_date(arg)
+
+    def test_a_date_mktime_refuses_is_refused(self, monkeypatch):
+        # As Windows' mktime refuses years after about 3000.
+        def refuse(_):
+            raise OverflowError('mktime argument out of range')
+
+        monkeypatch.setattr(codeforces_common, 'time', SimpleNamespace(mktime=refuse))
+
+        with pytest.raises(ParamParseError, match='invalid date argument'):
+            parse_date('9999')
+
+    @pytest.mark.parametrize('arg', ['1970', '011970', '01011970'])
+    def test_1970_is_taken_where_mktime_refuses_its_first_hour(self, arg, monkeypatch):
+        # Windows' mktime refuses a time before the epoch, as midnight on
+        # 1 January 1970 is east of UTC.
+        def refuse(_):
+            raise OverflowError('mktime argument out of range')
+
+        monkeypatch.setattr(codeforces_common, 'time', SimpleNamespace(mktime=refuse))
+
+        assert parse_date(arg) == 0.0
+
 
 class TestParseTags:
     def test_basic(self):
@@ -128,6 +163,21 @@ class TestParseTags:
         tags = parse_tags(['~dp', '~math', '+greedy'], prefix='~')
         assert tags == ['dp', 'math']
 
+    def test_an_empty_argument_is_skipped(self):
+        assert parse_tags(['', '+dp', ''], prefix='+') == ['dp']
+
+    def test_a_tag_given_twice_counts_once(self):
+        assert parse_tags(['+dp', '+math', '+dp'], prefix='+') == ['dp', 'math']
+
+    @pytest.mark.parametrize('prefix', ['+', '~'])
+    def test_the_prefix_alone_is_refused(self, prefix):
+        with pytest.raises(ParamParseError, match='Problem tag cannot be empty.'):
+            parse_tags(['+dp', prefix], prefix=prefix)
+
+    @pytest.mark.parametrize(('prefix', 'other'), [('+', '~'), ('~', '+')])
+    def test_the_other_prefix_alone_is_left_to_its_own_parse(self, prefix, other):
+        assert parse_tags([other, f'{prefix}dp'], prefix=prefix) == ['dp']
+
 
 class TestParseRating:
     def test_found(self):
@@ -138,6 +188,28 @@ class TestParseRating:
 
     def test_default(self):
         assert parse_rating(['dp'], default_value=800) == 800
+
+    @pytest.mark.parametrize('arg', ['²', '①', '', '-1600', '1600.0'])
+    def test_what_is_not_decimal_digits_alone_is_skipped(self, arg):
+        # isdigit would take '²' and '①', which int() refuses.
+        assert parse_rating([arg], default_value=1200) == 1200
+
+    @pytest.mark.parametrize('arg', ['99999', '1850', '5', '700', '3600', '01600'])
+    def test_a_rating_codeforces_gives_no_problem_is_refused(self, arg):
+        with pytest.raises(ParamParseError) as refused:
+            parse_rating(['+dp', arg])
+
+        assert str(refused.value) == (
+            'Give a rating that is a multiple of 100 from 800 to 3500.'
+        )
+
+    @pytest.mark.parametrize(('arg', 'rating'), [('800', 800), ('3500', 3500)])
+    def test_the_lowest_and_highest_problem_ratings_are_taken(self, arg, rating):
+        assert parse_rating([arg]) == rating
+
+    @pytest.mark.parametrize('args', [['1600', '1800'], ['1600', '99999']])
+    def test_the_first_rating_is_taken_and_the_rest_left(self, args):
+        assert parse_rating(args) == 1600
 
 
 class TestFilterFlags:
@@ -152,6 +224,11 @@ class TestFilterFlags:
         flags, rest = filter_flags(['dp', 'math'], ['+practice'])
         assert flags == [False]
         assert rest == ['dp', 'math']
+
+    def test_an_empty_argument_is_in_neither(self):
+        flags, rest = filter_flags(['', '+practice', 'dp', ''], ['+practice'])
+        assert flags == [True]
+        assert rest == ['dp']
 
 
 class TestNegateFlags:
@@ -307,6 +384,40 @@ class TestSubFilterParse:
         sf = SubFilter()
         with pytest.raises(ParamParseError):
             sf.parse(['~'])
+
+    @pytest.mark.parametrize(
+        'arg',
+        [
+            'r>=abc',
+            'r<=abc',
+            'r>=²',
+            'r<=①',
+            'r<=',
+            'r>=',
+            'r>=-5',
+            'r>= 5',
+            'r>=1.5',
+            'r>=12345',
+        ],
+    )
+    def test_a_rating_argument_other_than_up_to_4_digits_is_refused(self, arg):
+        with pytest.raises(ParamParseError) as refused:
+            SubFilter().parse([arg])
+
+        assert 'is an invalid rating argument' in str(refused.value)
+
+    def test_a_rating_argument_of_4_digits_is_taken(self):
+        sf = SubFilter()
+        sf.parse(['r>=0', 'r<=9999'])
+        assert (sf.rlo, sf.rhi) == (500, 3800)  # the defaults are tighter
+        sf.parse(['r>=1000', 'r<=3500'])
+        assert (sf.rlo, sf.rhi) == (1000, 3500)
+
+    def test_an_empty_argument_is_skipped(self):
+        sf = SubFilter()
+        rest = sf.parse(['', '+dp', 'tourist'])
+        assert sf.tags == ['dp']
+        assert rest == ['tourist']
 
     def test_mixed(self):
         sf = SubFilter()

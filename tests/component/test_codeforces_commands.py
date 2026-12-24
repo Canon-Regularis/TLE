@@ -13,6 +13,8 @@ answers without a request.
 """
 
 import asyncio
+import functools
+import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -29,7 +31,12 @@ from tle import constants
 from tle.__main__ import TLEBot
 from tle.access.settings import GuildAccess
 from tle.cogs.contests import RATED_VC_NAMES_TEXT, RATED_VC_NOTHING_TO_LEAVE_TEXT
-from tle.util import codeforces_api as cf, codeforces_common as cf_common
+from tle.util import (
+    codeforces_api as cf,
+    codeforces_common as cf_common,
+    discord_common,
+    markdown,
+)
 from tle.util.cache import ContestNotFound, RanklistNotMonitored
 from tle.util.codeforces_api import (
     Contest,
@@ -762,3 +769,296 @@ async def test_gitlog_shows_the_problem_of_each_challenge_s_contest(
     description = posted.await_args.kwargs['embed'].description
     assert f'[Game]({second.url})' in description
     assert '[2100]' in description
+
+
+# Arguments a command can't use: answered to the member, as they are read and
+# before Codeforces is asked, so the use costs no wait. Nothing reaches the
+# log, whose errors the logging cog posts in the log channel.
+
+
+def errors_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def codeforces_user(handle: str, rating: int = RATING) -> User:
+    return User(
+        handle=handle,
+        firstName=None,
+        lastName=None,
+        country=None,
+        city=None,
+        organization=None,
+        contribution=0,
+        rating=rating,
+        maxRating=rating,
+        lastOnlineTimeSeconds=0,
+        registrationTimeSeconds=0,
+        friendOfCount=0,
+        titlePhoto='https://example.com/photo.jpg',
+    )
+
+
+RATING_RULE = 'Give a rating that is a multiple of 100 from 800 to 3500.'
+EMPTY_TAG = 'Problem tag cannot be empty.'
+
+
+@pytest.mark.parametrize(
+    ('typed', 'refusal'),
+    [
+        (';gimme +', EMPTY_TAG),
+        (';gimme ~', EMPTY_TAG),
+        (';gimme 1850', RATING_RULE),
+        (';gimme 99999', RATING_RULE),
+        (';mashup ~', EMPTY_TAG),
+        (';stalk r>=abc', '`r>=abc` is an invalid rating argument'),
+        (';stalk d>=1969', '`1969` is an invalid date argument'),
+        (';plot solved r>=²', '`r>=²` is an invalid rating argument'),
+        (';plot solved +', EMPTY_TAG),
+        (
+            ';plot hist phase_days=x',
+            '`phase_days=x`: give a whole number from 1 to 10000.',
+        ),
+        (
+            ';plot hist phase_days=1000000000',
+            '`phase_days=1000000000`: give a whole number from 1 to 10000.',
+        ),
+        (';plot scatter b=x', '`b=x`: give a whole number from 1 to 1000.'),
+        (';plot scatter s=', '`s=`: give a whole number from 1 to 100.'),
+        (';plot speed s=²', '`s=²`: give a whole number from 1 to 100.'),
+        (';plot speed s=1000', '`s=1000`: give a whole number from 1 to 100.'),
+        (';plot speed s=101', '`s=101`: give a whole number from 1 to 100.'),
+        (';plot scatter s=0', '`s=0`: give a whole number from 1 to 100.'),
+        (';plot scatter b=0', '`b=0`: give a whole number from 1 to 1000.'),
+        (';plot scatter b=1001', '`b=1001`: give a whole number from 1 to 1000.'),
+        (
+            ';plot hist phase_days=0',
+            '`phase_days=0`: give a whole number from 1 to 10000.',
+        ),
+        (
+            ';plot hist phase_days=10001',
+            '`phase_days=10001`: give a whole number from 1 to 10000.',
+        ),
+        (';teamrate tourist*1001', 'Count a player at most 1000 times.'),
+        (';teamrate tourist*x', "Can't multiply by non-integer"),
+    ],
+)
+async def test_an_argument_a_command_cannot_use_is_answered_and_costs_no_wait(
+    bot: TLEBot,
+    guild: MagicMock,
+    codeforces: AsyncMock,
+    posted: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+    typed: str,
+    refusal: str,
+) -> None:
+    member = make_member(guild, MEMBER_ID)
+
+    await use_prefix(bot, member, BOT_CHANNEL_ID, typed)
+    await use_prefix(bot, member, BOT_CHANNEL_ID, typed)
+
+    assert texts(posted) == [refusal, refusal]
+    codeforces.assert_not_awaited()
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ('name', 'ignored'),
+    [
+        ('gimme', '""'),
+        ('gimme', '²'),  # no rating, as isdigit would have it
+        ('mashup', '""'),
+        ('vc', '""'),
+        ('fullsolve', '""'),
+        ('stalk', '""'),
+    ],
+)
+async def test_an_empty_or_odd_argument_is_ignored(
+    bot: TLEBot,
+    guild: MagicMock,
+    codeforces: AsyncMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    ignored: str,
+) -> None:
+    monkeypatch.setattr(
+        cf.user, 'info', AsyncMock(return_value=[codeforces_user(HANDLE)])
+    )
+    bot.cf_cache.problemset_cache.get_problem_counts = AsyncMock(return_value={})
+
+    # Each by a member of their own, whom no cooldown holds back.
+    await use_prefix(bot, make_member(guild, MEMBER_ID), BOT_CHANNEL_ID, f';{name}')
+    await use_prefix(
+        bot, make_member(guild, OTHER_ID), BOT_CHANNEL_ID, f';{name} {ignored}'
+    )
+
+    without, ignoring = texts(posted)
+    assert ignoring == without
+    # Not taken for a handle either.
+    for call in cf_common.resolve_handles.await_args_list:  # type: ignore[attr-defined]
+        assert '' not in list(call.args[2])
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ('typed', 'refusal'),
+    [
+        (';stalk !', 'Unable to convert `!` to a server member'),
+        (';plot rating !', 'Unable to convert `!` to a server member'),
+        (';plot extreme tourist Petr', 'Number of handles must be between 1 and 1'),
+        (
+            ';plot cfdistrib log active 9223372036854775808',
+            'Give a number from 0 to 1000.',
+        ),
+        (';teamrate tourist*' + '9' * 309, 'Count a player at most 1000 times.'),
+    ],
+)
+async def test_a_name_or_number_a_command_cannot_use_is_answered(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    typed: str,
+    refusal: str,
+) -> None:
+    asked = AsyncMock()
+    for name in ('status', 'rating', 'info'):
+        monkeypatch.setattr(cf.user, name, asked)
+
+    await use_prefix(bot, make_member(guild, MEMBER_ID), BOT_CHANNEL_ID, typed)
+
+    assert texts(posted) == [refusal]
+    asked.assert_not_awaited()
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize('handle', ['???', '\N{SLIGHTLY SMILING FACE}', 'a,b'])
+async def test_teamrate_refuses_a_handle_codeforces_would_change(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    handle: str,
+) -> None:
+    # Codeforces would drop the characters and answer for fewer users.
+    asked = AsyncMock()
+    monkeypatch.setattr(cf, '_query_api', asked)
+
+    await use_prefix(
+        bot,
+        make_member(guild, MEMBER_ID),
+        BOT_CHANNEL_ID,
+        f';teamrate tourist {handle}',
+    )
+
+    assert texts(posted) == [f'`{handle}` is not a valid Codeforces handle']
+    asked.assert_not_awaited()
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize(
+    'typed', [';duel challenge ""', ';plot howgud ""', ';handle get ""', ';vcrating ""']
+)
+async def test_an_empty_member_name_is_answered(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+    typed: str,
+) -> None:
+    # discord.py asks Discord for the members of that name, and Discord's
+    # library refuses to search for an empty one with ValueError.
+    guild.get_member_named.return_value = None
+    guild.query_members = functools.partial(discord.Guild.query_members, guild)
+
+    await use_prefix(bot, make_member(guild, MEMBER_ID), BOT_CHANNEL_ID, typed)
+
+    assert texts(posted) == [discord_common.EMPTY_MEMBER_MESSAGE]
+    assert errors_logged(caplog) == []
+
+
+async def test_gimme_names_each_matched_tag_once(
+    bot: TLEBot,
+    guild: MagicMock,
+    codeforces: AsyncMock,
+    posted: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Typed tags that match the same tag of the problem, many times over,
+    # made the field longer than Discord takes.
+    bot.cf_cache.problem_cache.problems = [
+        PROBLEM._replace(tags=['math', 'data structures'])
+    ]
+    typed = ' '.join(['+a'] * 200 + ['+ma', '+mat', '+dat'])
+
+    await use_prefix(
+        bot, make_member(guild, MEMBER_ID), BOT_CHANNEL_ID, f';gimme {typed}'
+    )
+
+    [field] = [
+        field
+        for field in posted.await_args.kwargs['embed'].fields
+        if field.name == 'Matched tags'
+    ]
+    assert sorted(field.value.split(', ')) == ['data structures', 'math']
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ('backslash_at', 'kept'),
+    # Escaped, the title's 255th character is the backslash before an _,
+    # which must not be left to escape the ellipsis; or the _ it escapes,
+    # which keeps it.
+    [(254, 254), (253, 255)],
+)
+async def test_teamrate_cuts_a_long_title_to_what_discord_takes(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    backslash_at: int,
+    kept: int,
+) -> None:
+    handles = [f'contestant_number_{n:02}' for n in range(30)]
+    while markdown.escape(', '.join(handles))[backslash_at] != '\\':
+        handles[0] = 'x' + handles[0]
+
+    async def info(handles: list[str]) -> list[User]:
+        return [codeforces_user(handle) for handle in handles]
+
+    monkeypatch.setattr(cf.user, 'info', info)
+
+    await use_prefix(
+        bot,
+        make_member(guild, MEMBER_ID),
+        BOT_CHANNEL_ID,
+        ';teamrate ' + ' '.join(handles),
+    )
+
+    title = posted.await_args.kwargs['embed'].title
+    assert title == markdown.escape(', '.join(handles))[:kept] + '…'
+    assert len(title) <= 256
+    assert errors_logged(caplog) == []
+
+
+async def test_plot_speed_scatter_with_no_solve_draws_the_plot(
+    bot: TLEBot,
+    guild: MagicMock,
+    codeforces: AsyncMock,
+    posted: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # +practice leaves no solve whose time can be worked out.
+    await use_prefix(
+        bot,
+        make_member(guild, MEMBER_ID),
+        BOT_CHANNEL_ID,
+        ';plot speed +scatter +practice',
+    )
+
+    assert 'file' in posted.await_args.kwargs
+    assert errors_logged(caplog) == []

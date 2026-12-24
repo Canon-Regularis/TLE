@@ -47,14 +47,11 @@ _NOT_PENDING = 'This challenge was already accepted, declined, withdrawn or expi
 _DUEL_RATING_DELTA = -400
 _DUEL_NO_DRAW_TIME = 10 * 60
 _ELO_CONSTANT = 60
-# The lowest and highest ratings that Codeforces gives a problem, in hundreds.
-_MIN_PROBLEM_RATING = 800
-_MAX_PROBLEM_RATING = 3500
-# Every rating that a challenge accepts, by its text.
-_PROBLEM_RATINGS = {
-    str(rating): rating
-    for rating in range(_MIN_PROBLEM_RATING, _MAX_PROBLEM_RATING + 1, 100)
-}
+# The lowest and highest ratings that Codeforces gives a problem, and every
+# rating that a challenge accepts, by its text: the rule ;gimme follows too.
+_MIN_PROBLEM_RATING = cf_common.MIN_PROBLEM_RATING
+_MAX_PROBLEM_RATING = cf_common.MAX_PROBLEM_RATING
+_PROBLEM_RATINGS = cf_common.PROBLEM_RATINGS
 # The most duels that duel recent lists.
 _RECENT_DUELS = 7
 
@@ -98,7 +95,8 @@ def _parse_challenge_rating(args: Iterable[str]) -> int | None:
 
     Raises ``DuelCogError`` for anything else that isn't a tag.
     """
-    words = [arg for arg in args if not arg.startswith(('+', '~'))]
+    # An empty argument says nothing.
+    words = [arg for arg in args if arg and not arg.startswith(('+', '~'))]
     if not words:
         return None
     if len(words) > 1 or words[0] not in _PROBLEM_RATINGS:
@@ -669,6 +667,7 @@ class Dueling(commands.Cog):
         except DuelCogError:
             discord_common.undo_cooldown(ctx)
             raise
+        # A refused tag gives the use back too, as a FilterError.
         tags = cf_common.parse_tags(args, prefix='+')
         bantags = cf_common.parse_tags(args, prefix='~')
 
@@ -1610,7 +1609,9 @@ class Dueling(commands.Cog):
         discord_common.set_author_footer(embed, ctx.author)
         await ctx.send(embed=embed, file=discord_file)
 
-    @discord_common.send_error_if(DuelCogError, cf_common.ResolveHandleError)
+    @discord_common.send_error_if(
+        DuelCogError, cf_common.ResolveHandleError, cf_common.FilterError
+    )
     async def cog_command_error(
         self, ctx: commands.Context, error: commands.CommandError
     ) -> None:

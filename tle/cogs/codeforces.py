@@ -20,6 +20,10 @@ from tle.util.db.user_db_conn import ActiveChallenge, Gitgud
 _GITGUD_NO_SKIP_TIME = 3 * 60 * 60
 _GITGUD_SCORE_DISTRIB = (2, 3, 5, 8, 12, 17, 23)
 _GITGUD_MAX_ABS_DELTA_VALUE = 300
+# The most times teamrate counts one player: far more would overflow a float.
+_TEAMRATE_MAX_COUNT = 1000
+# The most characters Discord allows in an embed's title.
+_EMBED_TITLE_LIMIT = 256
 
 
 class CodeforcesCogError(commands.CommandError):
@@ -189,9 +193,10 @@ class Codeforces(commands.Cog):
     async def gimme(self, ctx: commands.Context, *args: str) -> None:
         """Get a random Codeforces problem you haven't solved, at your rating.
 
-        Add a rating, such as 1800, for a problem of that rating instead. Add
-        tags with `+` to ask for them, or with `~` to rule them out: part of a
-        tag's name is enough, such as `+binary` for binary search.
+        Add a rating, a multiple of 100 from 800 to 3500 such as 1800, for a
+        problem of that rating instead. Add tags with `+` to ask for them, or
+        with `~` to rule them out: part of a tag's name is enough, such as
+        `+binary` for binary search.
 
         Examples:
             ;gimme
@@ -238,7 +243,9 @@ class Codeforces(commands.Cog):
         embed = discord.Embed(title=title, url=problem.url, description=desc)
         embed.add_field(name='Rating', value=problem.rating)
         if tags:
-            tagslist = markdown.escape(', '.join(problem.get_matched_tags(tags)))
+            # Each of the problem's tags once, however many typed tags match it.
+            matched = dict.fromkeys(problem.get_matched_tags(tags))
+            tagslist = markdown.escape(', '.join(matched))
             embed.add_field(name='Matched tags', value=tagslist)
         await ctx.send(f'Recommended problem for {markdown.code(handle)}', embed=embed)
 
@@ -338,7 +345,7 @@ class Codeforces(commands.Cog):
             ;mashup
             ;mashup tourist !alice +greedy ~math
         """
-        names = [arg for arg in args if arg[0] not in '+~']
+        names = [arg for arg in args if arg and not arg.startswith(('+', '~'))]
         tags = cf_common.parse_tags(args, prefix='+')
         bantags = cf_common.parse_tags(args, prefix='~')
 
@@ -688,8 +695,8 @@ class Codeforces(commands.Cog):
             ;vc
             ;vc tourist !alice +global
         """
-        markers = [x for x in args if x[0] == '+']
-        names = [x for x in args if x[0] != '+']
+        markers = [x for x in args if x.startswith('+')]
+        names = [x for x in args if x and not x.startswith('+')]
         handles = await cf_common.resolve_handles(
             ctx, self.converter, names or (ctx.author,), maxcnt=25
         )
@@ -768,7 +775,7 @@ class Codeforces(commands.Cog):
             ;fullsolve +edu
         """
         (handle,) = await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
-        tags = [x for x in args if x[0] == '+']
+        tags = [x for x in args if x.startswith('+')]
 
         problem_to_contests = self.bot.cf_cache.problemset_cache.problem_to_contests
         contests = [
@@ -870,9 +877,10 @@ class Codeforces(commands.Cog):
         """Work out a team's rating from its members' ratings.
 
         Give their Codeforces handles, or members' names after `!`; without any,
-        it rates you alone. Add `*2` after a handle to count it twice, `+peak` to
-        use everyone's highest rating, or `+server` to rate everyone in this
-        server who has linked a handle. Unrated players don't count.
+        it rates you alone. Add `*2` after a handle to count it twice (up to
+        `*1000`), `+peak` to use everyone's highest rating, or `+server` to
+        rate everyone in this server who has linked a handle. Unrated players
+        don't count.
 
         Examples:
             ;teamrate tourist Petr
@@ -898,18 +906,24 @@ class Codeforces(commands.Cog):
             team: list[tuple[str | discord.abc.User, int]] = []
             for player in players:
                 name, times, multiplier = player.partition('*')
+                # Refused as arguments it can't use: before Codeforces is
+                # asked, so they cost no wait.
                 if name in ('', '!'):
-                    raise CodeforcesCogError('Name a player before each *.')
+                    raise cf_common.ParamParseError('Name a player before each *.')
                 # Case matters in members' names, but not in Codeforces handles.
                 if not name.startswith('!'):
                     name = name.lower()
                 try:
                     count = int(multiplier) if times else 1
                 except ValueError:
-                    raise CodeforcesCogError("Can't multiply by non-integer")
+                    raise cf_common.ParamParseError("Can't multiply by non-integer")
                 if count <= 0:
-                    raise CodeforcesCogError(
+                    raise cf_common.ParamParseError(
                         'How can you have nonpositive members in team?'
+                    )
+                if count > _TEAMRATE_MAX_COUNT:
+                    raise cf_common.ParamParseError(
+                        f'Count a player at most {_TEAMRATE_MAX_COUNT} times.'
                     )
                 team.append((name, count))
             team = team or [(ctx.author, 1)]
@@ -949,8 +963,13 @@ class Codeforces(commands.Cog):
         left = -100.0
         right = 10000.0
         teamRating = Codeforces.composeRatings(left, right, ratings)
+        title = markdown.escape(user_str)
+        if len(title) > _EMBED_TITLE_LIMIT:
+            # Discord refuses a longer title. A backslash cut from what it
+            # escaped would escape the ellipsis instead.
+            title = title[: _EMBED_TITLE_LIMIT - 1].rstrip('\\') + '…'
         embed = discord.Embed(
-            title=markdown.escape(user_str),
+            title=title,
             description=teamRating,
             color=cf.rating2rank(teamRating).color_embed,
         )

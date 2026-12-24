@@ -1083,6 +1083,20 @@ async def test_a_link_that_is_no_web_address_is_refused(
         ),
         ('Club contest', ' 2026-10-17 ', DATE_AND_TIME),
         ('   ', '2026-10-17 10:00', 'Give the contest a name.'),
+        (
+            # A minute past NOW + 10 * 366 days, 13:00 BST.
+            'Club contest',
+            '2036-10-08 13:01',
+            '2036-10-08 13:01 is more than 10 years away. Give a start within '
+            'the next 10 years.',
+        ),
+        (
+            # Its end would be past the last date Python holds.
+            'Club contest',
+            '9999-12-31 23:00',
+            '9999-12-31 23:00 is more than 10 years away. Give a start within '
+            'the next 10 years.',
+        ),
     ],
 )
 async def test_a_contest_needs_a_name_and_a_start_to_come(
@@ -1098,6 +1112,20 @@ async def test_a_contest_needs_a_name_and_a_start_to_come(
 
     assert str(raised.value) == error
     assert await repo.upcoming(NOW, platforms=['manual'], limit=1) == []
+
+
+async def test_a_contest_may_start_up_to_10_years_away(
+    bot: KcpcBot, guild: MagicMock, repo: ContestRepo
+) -> None:
+    ctx = make_context(
+        bot, guild, make_member(manage_guild=True), args='Far "2036-10-08 13:00" 2h'
+    )
+
+    await invoke(bot, 'kcpc contests add', ctx)
+
+    assert reply(ctx, ephemeral=True).colour == discord.Colour(SUCCESS_COLOR)
+    stored = await only(repo, 'manual')
+    assert stored.start == NOW + 3660 * DAY
 
 
 @pytest.mark.parametrize(
