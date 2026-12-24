@@ -40,6 +40,18 @@ everything.
   command doesn't count, nor does one refused before it asks Codeforces
   anything, such as `/gitgud` while you have a challenge, `;ratedvc` outside
   its channel or `;ranklist` of a contest the bot doesn't know.
+- **Arguments.** An argument a command can't use is answered with the
+  reason. A refused filter, tag, rating or number doesn't count towards the
+  cooldown, as Codeforces wasn't asked. An empty argument (`""`) is skipped,
+  except where a command needs a member, which it names nobody as, and a tag
+  or country given twice counts once. `;gimme` takes a
+  rating that is a multiple of 100 from 800 to 3500, as `;duel challenge`
+  does; the filters `r>=` and `r<=` take a rating of up to 4 digits, and the
+  date filters a year from 1970. In the plots, `phase_days=` takes 1 to
+  10000, `b=` 1 to 1000 and `s=` 1 to 100, and `/plot cfdistrib`'s contest
+  count 0 to 1000. `;teamrate` counts a player at most 1000 times (`*1000`), and
+  `;remind here` posts a reminder from 1 to 43200 minutes (30 days) before a
+  contest.
 - **One at a time.** `;vc` and the heaviest plots, `/plot cfdistrib`,
   `;plot centile`, `;plot country` and `;plot visualrank`, each run one at a
   time in a server: used while it runs, one says it is already running.
