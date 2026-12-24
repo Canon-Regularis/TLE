@@ -1,8 +1,11 @@
 import asyncio
+import contextlib
+import contextvars
 import functools
 import itertools
 import logging
 import time
+from asyncio import current_task
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -360,6 +363,17 @@ class ClientError(CodeforcesApiError):
         super().__init__('Error connecting to Codeforces API')
 
 
+class CodeforcesBusyError(CodeforcesApiError):
+    """A command's call refused because too many calls wait ahead of it: see
+    ``cf_ratelimit``. Codeforces wasn't asked, so it is no outage.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            'Codeforces is busy with other requests. Try again in a minute.'
+        )
+
+
 class BadAnswer(Exception):
     """An answer that is retried, as the cause of a ``ClientError``: one that
     isn't a JSON object, a 200 without a result, or a server error. Its
@@ -416,6 +430,19 @@ class RatingChangesUnavailableError(TrueApiError):
 
 _session: aiohttp.ClientSession | None = None
 _CALL_SPACING_SECONDS = 1  # read on each call by cf_ratelimit; tests set it to 0
+# A command's call that would wait longer than this for its turn is refused
+# with CodeforcesBusyError, so that members can't make the queue grow without
+# end. Background work keeps waiting.
+_COMMAND_WAIT_LIMIT_SECONDS = 15
+# The task of the command whose calls these are, or None for background work:
+# set by the bot's before-invoke hook. A task copies it when created, so the
+# calls a command makes through gather count as the command's. They count only
+# while the command's task runs, so work it starts outlives it as background
+# work; work it starts but doesn't wait for, even meanwhile, calls
+# calls_in_background first.
+_from_command: 'contextvars.ContextVar[asyncio.Task[Any] | None]' = (
+    contextvars.ContextVar('cf_from_command', default=None)
+)
 # Standings and user.ratedList are megabytes: a whole request may take five
 # minutes, but half a minute without a connection, or a minute without a byte,
 # means Codeforces stopped answering.
@@ -605,6 +632,40 @@ class _Outage:
 _outage = _Outage()  # tests replace it, with a clock of their own
 
 
+def calls_from_command() -> None:
+    """Count the Codeforces calls of this task, and of the tasks it starts, as
+    a command's while this task runs: one that would wait more than
+    _COMMAND_WAIT_LIMIT_SECONDS is refused.
+    """
+    _from_command.set(current_task())
+
+
+def calls_in_background() -> None:
+    """Count this task's Codeforces calls from here on as background work,
+    which waits its turn however long that takes. Called first by work that a
+    command may start but doesn't wait for.
+    """
+    _from_command.set(None)
+
+
+@contextlib.contextmanager
+def waiting_its_turn() -> Iterator[None]:
+    """Count the calls made within as background work, even in a command: for
+    a call that nothing would make again if it were refused.
+    """
+    token = _from_command.set(None)
+    try:
+        yield
+    finally:
+        _from_command.reset(token)
+
+
+def _from_a_command() -> bool:
+    """Whether this call counts as a command's: see _from_command."""
+    command = _from_command.get()
+    return command is not None and not command.done()
+
+
 def cf_ratelimit(f: Callable[..., Any]) -> Callable[..., Any]:
     tries = 3
     per_second = 1
@@ -619,6 +680,10 @@ def cf_ratelimit(f: Callable[..., Any]) -> Callable[..., Any]:
             # Next valid slot is _CALL_SPACING_SECONDS after the
             # `per_second`th last request
             next_valid = max(now, _CALL_SPACING_SECONDS + last[0])
+            # Refused before taking a place, so a refusal adds no wait.
+            if _from_a_command() and next_valid - now > _COMMAND_WAIT_LIMIT_SECONDS:
+                logger.info(f'CF API {path} refused to a command: the queue is long')
+                raise CodeforcesBusyError()
             last.append(next_valid)
             last.popleft()
 

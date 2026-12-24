@@ -120,6 +120,12 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     ('get_duels', lambda db: db.get_duels(1), DUEL_INDEX, None),
     (
+        'last_unaccepted_challenge',
+        lambda db: db.last_unaccepted_challenge(1, 2),
+        DUEL_INDEX,
+        None,
+    ),
+    (
         'get_duel_wins',
         lambda db: db.get_duel_wins(1),
         DUEL_INDEX,

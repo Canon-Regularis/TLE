@@ -1,12 +1,18 @@
-"""Tests for tle.__main__.main: how the bot stops when a database can't open."""
+"""Tests for tle.__main__: how the bot stops when a database can't open, and
+how it counts a command's Codeforces calls."""
 
+import asyncio
 import logging
 from types import SimpleNamespace
 
+import discord
 import pytest
+from discord.ext import commands
 
 from tle import __main__ as tle_main
+from tle.config import Settings
 from tle.kcpc.core.errors import MigrationError
+from tle.util import codeforces_api as cf
 
 NEWER = (
     'The database data/db/user.db has schema version 3, newer than this code '
@@ -91,3 +97,26 @@ def test_the_bot_ends_the_process_if_it_fails_to_close(
 
     [options] = made
     assert options['exit_on_failed_close'] is True
+
+
+async def test_the_bot_counts_a_command_s_codeforces_calls_as_a_command_s() -> None:
+    # Then a call that would wait long for Codeforces is refused, rather than
+    # held while members queue more.
+    bot = tle_main.TLEBot(
+        nodb=True,
+        settings=Settings(),
+        command_prefix=';',
+        intents=discord.Intents.none(),
+    )
+
+    @commands.command()
+    async def ask(ctx: commands.Context) -> None:
+        pass
+
+    async def run() -> bool:
+        assert not cf._from_a_command()
+        # As discord.py's prepare runs them, for prefix and slash alike.
+        await ask.call_before_hooks(SimpleNamespace(bot=bot))  # type: ignore[arg-type]
+        return cf._from_a_command()
+
+    assert await asyncio.create_task(run()) is True

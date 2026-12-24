@@ -5193,3 +5193,65 @@ async def test_the_reminder_problems_of_a_server_left_out_are_forgotten(
 
     assert reported
     assert GUILD_ID not in cog._reminder_problems
+
+
+# Work a command starts but doesn't wait for waits for Codeforces as
+# background work does, however long the queue
+
+
+async def from_a_command(work: Callable[[], Awaitable[Any]]) -> Any:
+    """``work``, done in a task counted as a command's, as the bot's
+    before-invoke hook counts it.
+    """
+
+    async def command() -> Any:
+        cf.calls_from_command()
+        return await work()
+
+    return await asyncio.create_task(command())
+
+
+async def test_a_sign_up_started_by_ratedvc_waits_as_background_work(
+    cog: Contests,
+    guild: MagicMock,
+    visited: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(contests, '_RATED_VC_SIGNUP_TIME', 0)
+    counted: list[bool] = []
+
+    async def start(signup: _SignUp) -> None:
+        counted.append(cf._from_a_command())
+
+    monkeypatch.setattr(cog, '_start_rated_vc', start)
+
+    async def ratedvc() -> None:
+        signup, _ = await open_signup(cog, guild)
+        assert signup.task is not None
+        # Still running: the sign-up would count as the command's otherwise.
+        await asyncio.wait_for(signup.task, 5)
+
+    await from_a_command(ratedvc)
+
+    assert counted == [False]
+
+
+async def test_a_reminder_planned_by_a_command_waits_as_background_work(
+    cog: Contests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted: list[bool] = []
+
+    async def send(*args: Any) -> bool:
+        counted.append(cf._from_a_command())
+        return True
+
+    monkeypatch.setattr(cog, '_send_reminder_until_start', send)
+
+    async def plan() -> bool:
+        key = (GUILD_ID, BOT_CHANNEL_ID, START, 60, ())
+        return await asyncio.create_task(
+            cog._send_reminder(GUILD_ID, key, [], due=True)
+        )
+
+    assert await from_a_command(plan) is True
+    assert counted == [False]

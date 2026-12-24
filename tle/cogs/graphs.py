@@ -40,7 +40,8 @@ CONTEST_ACTIVE_TIME_CUTOFF = 90 * 24 * 60 * 60  # 90 days
 # How often a member can use each plot, in seconds: drawing a plot is slow,
 # and most plots ask Codeforces for data first. A use counts only once the
 # plot's arguments are parsed (cooldown_after_parsing), so that a mistyped
-# plot costs no wait.
+# plot costs no wait. The heaviest (cfdistrib, centile, country, visualrank)
+# also run one at a time in a server (discord_common.once_at_a_time_in_server).
 PLOT_COOLDOWN_SECONDS = 20
 
 # The replies to plots of a server that has nothing to plot yet.
@@ -1052,6 +1053,7 @@ class Graphs(commands.Cog):
         contest_cutoff='The fewest rated contests a user needs to count; 5 if left out',
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
+    @discord_common.once_at_a_time_in_server()
     async def cfdistrib(
         self,
         ctx: commands.Context,
@@ -1097,6 +1099,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
+    @discord_common.once_at_a_time_in_server()
     async def centile(self, ctx: commands.Context, *args: str) -> None:
         """Plot the percentile of each Codeforces rating: the percentage of
         rated users below it. It marks you, or up to 50 handles you name. Add
@@ -1283,6 +1286,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
+    @discord_common.once_at_a_time_in_server()
     async def country(self, ctx: commands.Context, *countries: str) -> None:
         """Plot how many of this server's members come from each country, as the
         Codeforces profiles they linked say. Name up to 8 countries to plot the
@@ -1400,6 +1404,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
+    @discord_common.once_at_a_time_in_server()
     async def visualrank(
         self, ctx: commands.Context, contest_id: int, *args: str
     ) -> None:

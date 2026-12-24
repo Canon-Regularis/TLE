@@ -6,6 +6,7 @@ check has let the command run, with a real context whose replies are
 recorded. The caches are mocked.
 """
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -368,3 +369,46 @@ async def test_problems_before_the_contest_list_says_why_it_did_nothing(
     assert refused.value.handled  # type: ignore[attr-defined]
     send: AsyncMock = ctx.send  # type: ignore[assignment]
     assert send.await_args.kwargs['embed'].description == text
+
+
+@pytest.mark.parametrize(
+    ('name', 'argument', 'fetch'),
+    [
+        ('contests', None, 'contest_cache.reload_now'),
+        ('problems', None, 'problem_cache.reload_now'),
+        ('ratingchanges', 'missing', 'rating_changes_cache.fetch_missing_contests'),
+        ('ratingchanges', 'all', 'rating_changes_cache.fetch_all_contests'),
+        ('problemsets', 'all', 'problemset_cache.update_for_all'),
+    ],
+)
+async def test_each_command_s_requests_wait_their_turn(
+    cog: CacheControl,
+    bot: MagicMock,
+    ctx: commands.Context[Any],
+    name: str,
+    argument: str | None,
+    fetch: str,
+) -> None:
+    # Refused for Codeforces' long queue, ;cache problemsets all counted each
+    # contest left as failed, and skipped it for a day; ;cache ratingchanges
+    # said Done with most contests not asked.
+    cache_name, method = fetch.split('.')
+    cache = getattr(bot.cf_cache, cache_name)
+    counted: list[bool] = []
+    answer = await getattr(cache, method)() if method != 'reload_now' else None
+
+    async def fetching(*args: Any) -> Any:
+        counted.append(cf._from_a_command())
+        return answer
+
+    setattr(cache, method, fetching)
+    arguments = () if argument is None else (argument,)
+
+    async def command() -> bool:
+        cf.calls_from_command()
+        await callback(name)(cog, ctx, *arguments)
+        return cf._from_a_command()
+
+    # Its calls count as a command's again once it has fetched.
+    assert await asyncio.create_task(command()) is True
+    assert counted == [False]

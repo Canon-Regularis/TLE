@@ -2735,3 +2735,197 @@ async def test_staff_of_the_server_a_duel_was_given_in_invalidate_it(
     await type(cog)._invalidate.callback(cog, ctx, members[ALICE])
 
     assert await status_of(user_db, duelid) is Duel.INVALID
+
+
+# A challenge that wasn't accepted holds its challenger back from the same member
+
+
+async def end_unaccepted(
+    bot: DuelBot,
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    how: str,
+) -> None:
+    """Have Alice's challenge to Bob end without being accepted, ``how``."""
+    if how in ('decline_button', 'withdraw_button'):
+        member = members[BOB] if how == 'decline_button' else members[ALICE]
+        await press(bot, user_db, problem, how, member)
+        return
+    duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.PENDING)
+    if how in ('decline', 'withdraw'):
+        member = members[BOB] if how == 'decline' else members[ALICE]
+        await getattr(type(cog), how).callback(cog, make_ctx(member))
+    elif how == 'expired':
+        cog._time_expiry(duelid, time.time(), None)
+        await cog._expiries[duelid].task
+    else:  # expired 5 minutes before the bot came back
+        await user_db.database.execute(
+            'UPDATE duel SET expires_at = ? WHERE id = ?', (time.time() - 300, duelid)
+        )
+        restarted = Dueling(bot)
+        await restarted.cog_load()
+        await restarted.cog_unload()
+
+
+UNACCEPTED = [
+    'decline',
+    'withdraw',
+    'decline_button',
+    'withdraw_button',
+    'expired',
+    'expired while down',
+]
+
+
+@pytest.mark.parametrize('how', UNACCEPTED)
+async def test_a_challenger_waits_to_challenge_the_same_member_again(
+    bot: DuelBot,
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    resolve_handles: AsyncMock,
+    how: str,
+) -> None:
+    # Challenge, withdraw and challenge again pinged Bob every 20 seconds.
+    await end_unaccepted(bot, cog, user_db, problem, members, how)
+    ctx = make_ctx(members[ALICE])
+
+    with pytest.raises(DuelCogError) as refused:
+        await challenge_bob(cog, ctx)
+
+    # By name: the refusal pings nobody. Codeforces isn't asked, so the
+    # challenge's cooldown is given back. A challenge that expired while the
+    # bot was down ended when its time ran out.
+    left = '5 minutes' if how == 'expired while down' else '10 minutes'
+    assert str(refused.value) == f'You can challenge bob again in {left}.'
+    status.assert_not_awaited()
+    ctx.send.assert_not_awaited()
+    assert await user_db.check_duel_challenge(ALICE) is None
+    ctx.command.reset_cooldown.assert_called_once_with(ctx)
+
+
+async def test_the_wait_names_the_member_as_text(
+    bot: DuelBot,
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    resolve_handles: AsyncMock,
+) -> None:
+    await end_unaccepted(bot, cog, user_db, problem, members, 'withdraw')
+    members[BOB].display_name = '*bob*'
+
+    with pytest.raises(DuelCogError) as refused:
+        await challenge_bob(cog, make_ctx(members[ALICE]))
+
+    assert str(refused.value) == (r'You can challenge \*bob\* again in 10 minutes.')
+
+
+@pytest.mark.parametrize(
+    ('ago', 'shown'),
+    [
+        (0, '10 minutes'),
+        (61, '9 minutes'),  # 8 minutes 59 seconds, rounded up
+        (100, '9 minutes'),  # 8 minutes 20 seconds: up, not to the nearest
+        (540, '1 minute'),
+        (570, '30 seconds'),
+        (599.5, '1 second'),
+    ],
+)
+async def test_the_wait_left_is_rounded_up(
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    resolve_handles: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    ago: float,
+    shown: str,
+) -> None:
+    now = time.time()
+    duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.PENDING)
+    await user_db.cancel_duel(duelid, Duel.WITHDRAWN, now - ago)
+    monkeypatch.setattr(duel, 'time', SimpleNamespace(time=lambda: now))
+
+    with pytest.raises(DuelCogError) as refused:
+        await challenge_bob(cog, make_ctx(members[ALICE]))
+
+    assert str(refused.value) == f'You can challenge bob again in {shown}.'
+
+
+async def test_after_the_wait_the_same_member_can_be_challenged(
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    offer: Callable[..., CountingProblemCache],
+) -> None:
+    offer(2500)
+    duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.PENDING)
+    await user_db.cancel_duel(
+        duelid, Duel.WITHDRAWN, time.time() - duel._RECHALLENGE_WAIT - 1
+    )
+
+    await challenge_bob(cog, make_ctx(members[ALICE]), '2500')
+
+    assert await user_db.check_duel_withdraw(ALICE) is not None
+
+
+async def test_the_wait_holds_back_only_the_challenger_from_that_member(
+    bot: DuelBot,
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    offer: Callable[..., CountingProblemCache],
+) -> None:
+    offer(2500)
+    await end_unaccepted(bot, cog, user_db, problem, members, 'decline')
+
+    # Alice can challenge another member...
+    carol = members[CAROL]
+    await type(cog).challenge.callback(cog, make_ctx(members[ALICE]), carol, '2500')
+    # ...and Bob, who declined, can challenge Alice once she is free.
+    await type(cog).withdraw.callback(cog, make_ctx(members[ALICE]))
+    await type(cog).challenge.callback(
+        cog, make_ctx(members[BOB]), members[ALICE], '2500'
+    )
+
+    challenge = await user_db.check_duel_withdraw(BOB)
+    assert challenge is not None
+    assert int(challenge.challengee) == ALICE
+
+
+async def test_a_challenge_s_timer_counts_as_background_work(
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The timer that duel challenge starts outlives it.
+    duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.PENDING)
+    counted: list[bool] = []
+    cancel = user_db.cancel_duel
+
+    async def cancel_duel(*args: Any) -> int:
+        counted.append(cf._from_a_command())
+        return await cancel(*args)
+
+    monkeypatch.setattr(user_db, 'cancel_duel', cancel_duel)
+
+    async def command() -> None:
+        cf.calls_from_command()
+        cog._time_expiry(duelid, time.time(), None)
+        # Still running: the timer would count as the command's otherwise.
+        await cog._expiries[duelid].task
+
+    await asyncio.create_task(command())
+
+    assert counted == [False]

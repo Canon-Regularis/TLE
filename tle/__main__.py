@@ -105,6 +105,14 @@ def warn_of_unusable_developer_role() -> None:
         )
 
 
+async def _count_calls_as_command(ctx: commands.Context) -> None:
+    """The bot's before-invoke hook, run for prefix and slash commands alike
+    in the command's own task: its Codeforces calls, and those it makes
+    through gather, count as a command's (see cf.calls_from_command).
+    """
+    cf.calls_from_command()
+
+
 class TLEBot(commands.Bot):
     """The bot: TLE's cogs, KCPC's features, and the access rules over them.
 
@@ -156,6 +164,8 @@ class TLEBot(commands.Bot):
         self.oauth_state_store: Any = None
         self.access = AccessService(self, allowed_guilds=settings.allowed_guild_ids)
         self.add_check(self.access.check)
+        # A command's Codeforces calls are refused once the queue is long.
+        self.before_invoke(_count_calls_as_command)
         self.add_listener(discord_common.bot_error_handler, name='on_command_error')
         self._started = False
         self._presence_task: asyncio.Task[None] | None = None

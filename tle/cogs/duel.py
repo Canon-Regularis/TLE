@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import random
 import time
 from collections import defaultdict, namedtuple
@@ -36,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 _DUEL_INVALIDATE_TIME = 2 * 60
 _DUEL_EXPIRY_TIME = DUEL_EXPIRY_TIME
+# After a challenge was declined, withdrawn or expired, its challenger waits
+# this long to challenge the same member again, so that nobody is pinged by
+# challenge after challenge. The other member can challenge back at once.
+_RECHALLENGE_WAIT = 10 * 60
 # How long after a challenge is accepted its duel starts, in seconds.
 _DUEL_START_DELAY = 15
 _NOT_PENDING = 'This challenge was already accepted, declined, withdrawn or expired.'
@@ -387,7 +392,9 @@ class Dueling(commands.Cog):
         now = time.time()
         for duel in pending:
             if duel.expires_at is None or duel.expires_at <= now:
-                await self.bot.user_db.cancel_duel(duel.id, Duel.EXPIRED)
+                # It ended when its time ran out, while the bot was down.
+                ended = now if duel.expires_at is None else duel.expires_at
+                await self.bot.user_db.cancel_duel(duel.id, Duel.EXPIRED, ended)
             else:
                 self._time_expiry(duel.id, duel.expires_at, None)
 
@@ -420,6 +427,8 @@ class Dueling(commands.Cog):
         return expiry.notice
 
     async def _expire(self, duelid: int, expires_at: float, notice: _Notice) -> None:
+        # Background work, though duel challenge started it.
+        cf.calls_in_background()
         await asyncio.sleep(max(0.0, expires_at - time.time()))
         try:
             # Nothing, if it was accepted, declined or withdrawn meanwhile.
@@ -685,6 +694,19 @@ class Dueling(commands.Cog):
             raise DuelCogError(f'{ctx.author.mention}, you are currently in a duel!')
         if await self.bot.user_db.check_duel_challenge(challengee_id):
             raise DuelCogError(f'{opponent.mention} is currently in a duel!')
+        ended = await self.bot.user_db.last_unaccepted_challenge(
+            challenger_id, challengee_id
+        )
+        if ended is not None and (wait := ended + _RECHALLENGE_WAIT - time.time()) > 0:
+            # By name, not mention: the wait is there so they aren't pinged.
+            name = markdown.escape(opponent.display_name)
+            # Rounded up, to the minute once it is a minute or more.
+            shown = math.ceil(wait) if wait < 60 else math.ceil(wait / 60) * 60
+            discord_common.undo_cooldown(ctx)  # Codeforces wasn't asked
+            raise DuelCogError(
+                f'You can challenge {name} again in'
+                f' {cf_common.pretty_time_format(shown)}.'
+            )
 
         # Only now, so that a refused challenge asks Codeforces nothing.
         submissions = [await cf.user.status(handle=handle) for handle in handles]

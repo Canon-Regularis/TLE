@@ -3,6 +3,7 @@
 We skip anything that depends on discord globals, bot state, or discord.ext.commands.
 """
 
+import asyncio
 import json
 import logging
 import time
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from tle import constants
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, codeforces_common
 from tle.util.codeforces_common import (
     ParamParseError,
     SubFilter,
@@ -443,3 +444,33 @@ class TestSubmissionsFollowingRenames:
         with pytest.raises(cf.HandleNotFoundError):
             await submissions_following_renames(handle)
         assert asked == [handle]
+
+
+class TestGetVisitedContests:
+    async def test_the_handles_are_asked_about_one_after_another(self, monkeypatch):
+        # All at once, ;vc's 25 handles queued 25 seconds before Codeforces:
+        # its own later calls were then refused as waiting too long.
+        asked = []
+        in_flight = 0
+        most = 0
+
+        async def status(*, handle):
+            nonlocal in_flight, most
+            in_flight += 1
+            most = max(most, in_flight)
+            await asyncio.sleep(0)
+            asked.append(handle)
+            in_flight -= 1
+            return []
+
+        monkeypatch.setattr(cf.user, 'status', status)
+        monkeypatch.setattr(
+            codeforces_common,
+            'cf_cache',
+            SimpleNamespace(problemset_cache=SimpleNamespace(problem_to_contests={})),
+        )
+        handles = [f'user{n}' for n in range(25)]
+
+        assert await codeforces_common.get_visited_contests(handles) == set()
+        assert asked == handles
+        assert most == 1

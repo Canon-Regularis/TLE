@@ -92,6 +92,8 @@ _TRUSTED_ROLE_NOT_TAKEN = (
 # The most members someone who isn't a moderator or admin may make trusted
 # with ;handle refer in 24 hours (db.REFERRAL_WINDOW), in each server.
 _REFERRALS_PER_DAY = 3
+# How often a member can use ;handle unmagic, in seconds.
+UNMAGIC_COOLDOWN_SECONDS = 60
 # How many referred members a page of ;handle referrals lists.
 _REFERRALS_PER_PAGE = 15
 
@@ -1261,6 +1263,8 @@ class Handles(commands.Cog):
         await ctx.send(embed=embed)
 
     @handle.command(brief='Update your handle after you change it on Codeforces')
+    # Each use asks Codeforces; a handle changes about once a year.
+    @commands.cooldown(1, UNMAGIC_COOLDOWN_SECONDS, commands.BucketType.user)
     async def unmagic(self, ctx: commands.Context) -> None:
         """Update your linked handle after you change it on Codeforces.
 
@@ -1274,6 +1278,7 @@ class Handles(commands.Cog):
         member = ctx.author
         handle = await self.bot.user_db.get_handle(member.id, ctx.guild.id)
         if handle is None:
+            discord_common.undo_cooldown(ctx)  # Codeforces wasn't asked
             raise HandleCogError(
                 "You haven't linked a Codeforces handle, so there is none to update."
             )
@@ -1293,8 +1298,11 @@ class Handles(commands.Cog):
             ;handle unmagic_all
         """
         pairs = await self.bot.user_db.get_handles_for_guild(ctx.guild.id)
+        # A moderator's, for every member, so its requests to Codeforces wait
+        # their turn.
         async with ctx.typing():
-            await self._unmagic_handles(ctx, pairs)
+            with cf.waiting_its_turn():
+                await self._unmagic_handles(ctx, pairs)
 
     @handle.command(
         brief='Preview what unmagic would do for the handles you give',
@@ -1738,8 +1746,11 @@ class Handles(commands.Cog):
             /roleupdate now
             ;roleupdate now
         """
+        # An admin's, and refused part way, some members would be left as they
+        # were, so its requests to Codeforces wait their turn.
         async with ctx.typing():
-            report = await self._update_ranks_all(ctx.guild)
+            with cf.waiting_its_turn():
+                report = await self._update_ranks_all(ctx.guild)
         if not report.total:
             raise HandleCogError(
                 'No member of this server has linked a Codeforces handle.'
@@ -1883,9 +1894,12 @@ class Handles(commands.Cog):
 
         change_by_handle = {change.handle: change for change in changes}
         # Members renamed since they linked are matched by their new handle.
-        await self._save_renames_before_post(
-            ctx.guild, contest.id, change_by_handle, only_if_posted=False
-        )
+        # With the rating changes in hand, the lookup waits its turn: refused
+        # for a long queue, it would be logged and leave them out of the post.
+        with cf.waiting_its_turn():
+            await self._save_renames_before_post(
+                ctx.guild, contest.id, change_by_handle, only_if_posted=False
+            )
         rankup_embeds = await self._make_rankup_embeds(
             ctx.guild, contest, change_by_handle
         )

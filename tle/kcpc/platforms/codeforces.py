@@ -71,6 +71,15 @@ _HANDLE = re.compile(r'[A-Za-z0-9_.-]+')
 _ACCEPTED = 'OK'  # the verdict of a submission that passed every test
 
 
+def _failure_text(exc: BaseException) -> str:
+    """What to tell the member when asking Codeforces failed. A call refused
+    because too many wait ahead of it says so: see cf.CodeforcesBusyError.
+    """
+    if isinstance(exc, cf.CodeforcesBusyError):
+        return str(exc)
+    return _NOT_RESPONDING
+
+
 @dataclass(frozen=True)
 class CodeforcesContest:
     """A Codeforces contest that is yet to start or still running.
@@ -256,7 +265,7 @@ async def _user_info(handles: list[str]) -> list[CodeforcesUser]:
     except cf.HandleNotFoundError:
         raise
     except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
-        raise ExternalServiceError(_SERVICE, _NOT_RESPONDING) from exc
+        raise ExternalServiceError(_SERVICE, _failure_text(exc)) from exc
     return [_codeforces_user(user) for user in users]
 
 
@@ -376,8 +385,17 @@ async def fetch_problems() -> list[CodeforcesProblem]:
         problems, statistics = await cf.problemset.problems()
         contests = await cf.contest.to_list(gym=False)
     except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
-        raise ExternalServiceError(_SERVICE, _NOT_RESPONDING) from exc
+        raise ExternalServiceError(_SERVICE, _failure_text(exc)) from exc
     return problem_catalog(problems, statistics, contests)
+
+
+def requests_wait_their_turn() -> None:
+    """Count this task's requests to Codeforces from here on as background
+    work: they wait their turn in TLE's queue, however long, rather than be
+    refused to a command as Codeforces being busy. For work that a command
+    starts but doesn't wait for, as a fetch that later callers share.
+    """
+    cf.calls_in_background()
 
 
 async def fetch_solved(handle: str) -> SolvedProblems | None:
@@ -398,7 +416,7 @@ async def fetch_solved(handle: str) -> SolvedProblems | None:
         logger.debug('Codeforces has no user %s', handle)
         return None
     except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
-        raise ExternalServiceError(_SERVICE, _NOT_RESPONDING) from exc
+        raise ExternalServiceError(_SERVICE, _failure_text(exc)) from exc
     solved = [sub.problem for sub in submissions if sub.verdict == _ACCEPTED]
     named = frozenset(
         (

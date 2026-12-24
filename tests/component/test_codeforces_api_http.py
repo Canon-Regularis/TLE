@@ -889,6 +889,195 @@ class TestCallSpacing:
         assert outage.told == [('failed', 'contest.list', 'TimeoutError()')]
 
 
+# --- How long a command's call may wait ---
+
+
+class StandingTime:
+    """Epoch seconds that never move: cf_ratelimit's sleeps are noted and end
+    at once, so each call takes the next place in the queue, and the queue
+    grows a second a call.
+    """
+
+    def __init__(self) -> None:
+        self.sleeps: list[float] = []
+
+    def time(self) -> float:
+        return T0
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+
+async def as_command(call: Awaitable[Any]) -> Any:
+    """``call``, made in a task of its own counted as a command's, as the bot's
+    before-invoke hook counts it.
+    """
+
+    async def run() -> Any:
+        cf.calls_from_command()
+        return await call
+
+    return await asyncio.create_task(run())
+
+
+class TestCommandWaitLimit:
+    """A command's call that would wait more than 15 seconds is refused."""
+
+    @pytest.fixture
+    def standing(self, monkeypatch: pytest.MonkeyPatch) -> StandingTime:
+        fake = StandingTime()
+        monkeypatch.setattr(cf, 'time', SimpleNamespace(time=fake.time))
+        monkeypatch.setattr(cf, 'asyncio', SimpleNamespace(sleep=fake.sleep))
+        return fake
+
+    @pytest.fixture
+    def limited(self) -> Callable[[str], Awaitable[str]]:
+        async def query(path: str) -> str:
+            return path
+
+        wrapped: Callable[[str], Awaitable[str]] = cf.cf_ratelimit(query)
+        return wrapped
+
+    @staticmethod
+    async def queue(limited: Callable[[str], Awaitable[str]], seconds: int) -> None:
+        """Background calls that leave the next call ``seconds`` to wait."""
+        for _ in range(seconds):
+            await limited('user.status')
+
+    async def test_a_command_s_call_is_refused_over_15_seconds_of_queue(
+        self,
+        standing: StandingTime,
+        limited: Callable[[str], Awaitable[str]],
+        outage: Outage,
+        logs: pytest.LogCaptureFixture,
+    ) -> None:
+        await self.queue(limited, 16)
+
+        with pytest.raises(cf.CodeforcesBusyError) as refused:
+            await as_command(limited('user.info'))
+
+        assert str(refused.value) == (
+            'Codeforces is busy with other requests. Try again in a minute.'
+        )
+        # It took no place: the next call waits as it would have.
+        await limited('user.status')
+        assert standing.sleeps[-1] == 16
+        # Codeforces wasn't asked, so it is no outage.
+        assert outage.told == []
+        assert lines(logs, logging.INFO) == [
+            'CF API user.info refused to a command: the queue is long'
+        ]
+
+    async def test_a_command_s_call_waits_up_to_15_seconds(
+        self, standing: StandingTime, limited: Callable[[str], Awaitable[str]]
+    ) -> None:
+        await self.queue(limited, 15)
+
+        assert await as_command(limited('user.info')) == 'user.info'
+        assert standing.sleeps[-1] == 15
+
+    async def test_a_background_call_waits_however_long_the_queue(
+        self, standing: StandingTime, limited: Callable[[str], Awaitable[str]]
+    ) -> None:
+        await self.queue(limited, 40)
+
+        assert await limited('user.info') == 'user.info'
+        assert standing.sleeps[-1] == 40
+
+    async def test_work_a_command_starts_waits_as_background_work(
+        self, standing: StandingTime, limited: Callable[[str], Awaitable[str]]
+    ) -> None:
+        await self.queue(limited, 20)
+
+        async def started() -> str:
+            # A task copies the command's flag when created.
+            cf.calls_in_background()
+            return await limited('user.info')
+
+        async def command() -> str:
+            cf.calls_from_command()
+            return await asyncio.create_task(started())
+
+        assert await asyncio.create_task(command()) == 'user.info'
+        assert standing.sleeps[-1] == 20
+
+    async def test_a_task_a_command_starts_counts_as_the_command_s(
+        self, standing: StandingTime, limited: Callable[[str], Awaitable[str]]
+    ) -> None:
+        # So the calls a command makes through gather are limited too, and
+        # work it doesn't wait for must call calls_in_background.
+        await self.queue(limited, 16)
+
+        async def command() -> list[Any]:
+            cf.calls_from_command()
+            return await asyncio.gather(
+                limited('user.info'), limited('user.info'), return_exceptions=True
+            )
+
+        results = await asyncio.create_task(command())
+        assert [type(result) for result in results] == [cf.CodeforcesBusyError] * 2
+
+    async def test_work_a_command_started_waits_once_the_command_ended(
+        self, standing: StandingTime, limited: Callable[[str], Awaitable[str]]
+    ) -> None:
+        # Such as a scheduler's job a command started: it outlives the command.
+        await self.queue(limited, 20)
+        go = asyncio.Event()
+
+        async def started() -> str:
+            await go.wait()
+            return await limited('user.info')
+
+        async def command() -> 'asyncio.Task[str]':
+            cf.calls_from_command()
+            return asyncio.create_task(started())
+
+        work = await asyncio.create_task(command())
+        go.set()
+
+        assert await work == 'user.info'
+        assert standing.sleeps[-1] == 20
+
+    async def test_a_call_waiting_its_turn_in_a_command_waits(
+        self, standing: StandingTime, limited: Callable[[str], Awaitable[str]]
+    ) -> None:
+        await self.queue(limited, 20)
+
+        async def command() -> tuple[str, bool]:
+            cf.calls_from_command()
+            with cf.waiting_its_turn():
+                answer = await limited('user.info')
+            # Then its calls count as the command's again.
+            return answer, cf._from_a_command()
+
+        assert await asyncio.create_task(command()) == ('user.info', True)
+        assert standing.sleeps[-1] == 20
+
+    async def test_the_limit_is_checked_on_every_try(
+        self, standing: StandingTime, outage: Outage
+    ) -> None:
+        failing = False
+        tries = 0
+
+        async def query(path: str) -> str:
+            nonlocal tries
+            if failing:
+                tries += 1
+                raise cf.ClientError() from asyncio.TimeoutError()
+            return path
+
+        limited = cf.cf_ratelimit(query)
+        await self.queue(limited, 14)
+        failing = True
+
+        # Its first try waits 14 seconds and its second 15; a third would
+        # wait 16, so it is refused rather than tried.
+        with pytest.raises(cf.CodeforcesBusyError):
+            await as_command(limited('user.info'))
+        assert tries == 2
+        assert standing.sleeps[-2:] == [14, 15]
+
+
 # --- The outage tracker ---
 
 

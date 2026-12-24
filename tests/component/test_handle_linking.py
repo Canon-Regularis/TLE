@@ -550,6 +550,28 @@ class TestMaybeAddTrustedRole:
             roles['Trusted'], reason=TRUSTED_REASON
         )
 
+    async def test_the_check_waits_its_turn_even_in_a_command(
+        self,
+        user_db: UserDbConn,
+        linked_member: MagicMock,
+        rating_history: AsyncMock,
+    ) -> None:
+        # Refused for Codeforces' long queue, the role would be skipped, and
+        # nothing asks again before the next rank update.
+        counted: list[bool] = []
+        rating_history.side_effect = (
+            lambda **_: counted.append(cf._from_a_command()) or []
+        )
+
+        async def command() -> bool:
+            cf.calls_from_command()
+            await handle_linking.maybe_add_trusted_role(linked_member, user_db=user_db)
+            # The command's own calls still count as its own afterwards.
+            return cf._from_a_command()
+
+        assert await asyncio.create_task(command()) is True
+        assert counted == [False]
+
     @pytest.mark.parametrize(
         'change',
         [

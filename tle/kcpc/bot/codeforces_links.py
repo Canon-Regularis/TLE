@@ -26,6 +26,15 @@ _LINK_REASON = 'Codeforces handle verified with /link'
 _NOT_RESPONDING = 'Codeforces is not responding right now. Please try again later.'
 
 
+def _failure_text(exc: BaseException) -> str:
+    """What to tell the member when asking Codeforces failed. A call refused
+    because too many wait ahead of it says so: see cf.CodeforcesBusyError.
+    """
+    if isinstance(exc, cf.CodeforcesBusyError):
+        return str(exc)
+    return _NOT_RESPONDING
+
+
 class RankRoleRefused(KcpcUserError):
     """The handle was linked, but the member didn't get their rank role."""
 
@@ -137,7 +146,7 @@ async def _fetch_user(handle: str) -> cf.User:
         ) from None
     # TLE's client lets its session's timeout through uncaught.
     except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
-        raise ExternalServiceError('Codeforces', _NOT_RESPONDING) from exc
+        raise ExternalServiceError('Codeforces', _failure_text(exc)) from exc
     return user
 
 

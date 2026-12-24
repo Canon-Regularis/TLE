@@ -533,6 +533,18 @@ class TestFetchUsers:
         assert (excinfo.value.service, excinfo.value.status) == ('Codeforces', None)
         assert excinfo.value.__cause__ is error
 
+    async def test_a_busy_queue_says_so(self, user_info: FakeUserInfo) -> None:
+        # TLE refused a command's request that would wait too long.
+        user_info.fail_next(cf.CodeforcesBusyError())
+
+        with pytest.raises(ExternalServiceError) as excinfo:
+            await fetch_users(['kcpc_Example'])
+
+        assert (
+            str(excinfo.value)
+            == 'Codeforces is busy with other requests. Try again in a minute.'
+        )
+
     async def test_a_failure_when_asking_handle_by_handle_fails_the_whole_call(
         self, user_info: FakeUserInfo
     ) -> None:
@@ -890,6 +902,17 @@ class TestFetchProblems:
         assert (excinfo.value.service, excinfo.value.status) == ('Codeforces', None)
         assert excinfo.value.__cause__ is error
 
+    async def test_a_busy_queue_says_so(self, problemset: FakeProblemset) -> None:
+        problemset.fail('problemset.problems', cf.CodeforcesBusyError())
+
+        with pytest.raises(ExternalServiceError) as excinfo:
+            await fetch_problems()
+
+        assert (
+            str(excinfo.value)
+            == 'Codeforces is busy with other requests. Try again in a minute.'
+        )
+
 
 def submission(
     problem: cf.Problem, verdict: str | None = 'OK', *, submission_id: int = 1
@@ -1077,6 +1100,17 @@ class TestFetchSolved:
 
         assert (excinfo.value.service, excinfo.value.status) == ('Codeforces', None)
         assert excinfo.value.__cause__ is error
+
+    async def test_a_busy_queue_says_so(self, user_status: FakeUserStatus) -> None:
+        user_status.fail_next(cf.CodeforcesBusyError())
+
+        with pytest.raises(ExternalServiceError) as excinfo:
+            await fetch_solved('kcpc_Example')
+
+        assert (
+            str(excinfo.value)
+            == 'Codeforces is busy with other requests. Try again in a minute.'
+        )
 
 
 class TestRatingChanges:

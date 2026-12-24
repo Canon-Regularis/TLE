@@ -1021,12 +1021,39 @@ class UserDbConn:
         result = await self.database.execute(query, (user_id, duelid, Duel.ONGOING))
         return result.rowcount
 
-    async def cancel_duel(self, duelid: int, status: int) -> int:
-        query = """
-            UPDATE duel SET status = ? WHERE id = ? AND status = ?
+    async def cancel_duel(
+        self, duelid: int, status: int, finished_at: float | None = None
+    ) -> int:
+        """End the pending duel ``duelid`` with ``status``: declined, withdrawn
+        or expired. Its ``finish_time`` is ``finished_at``, or now, which
+        last_unaccepted_challenge reads. The number of duels ended, 0 or 1.
         """
-        result = await self.database.execute(query, (status, duelid, Duel.PENDING))
+        if finished_at is None:
+            finished_at = time.time()
+        query = """
+            UPDATE duel SET status = ?, finish_time = ? WHERE id = ? AND status = ?
+        """
+        result = await self.database.execute(
+            query, (status, finished_at, duelid, Duel.PENDING)
+        )
         return result.rowcount
+
+    async def last_unaccepted_challenge(
+        self, challenger: int, challengee: int
+    ) -> float | None:
+        """When the last challenge from ``challenger`` to ``challengee`` that
+        was declined, withdrawn or expired ended; None if none did since
+        cancel_duel began keeping the time.
+        """
+        query = """
+            SELECT MAX(finish_time) AS ended FROM duel
+            WHERE challenger = ? AND challengee = ? AND status IN (?, ?, ?)
+        """
+        row = await self.database.fetchone(
+            query,
+            (challenger, challengee, Duel.DECLINED, Duel.WITHDRAWN, Duel.EXPIRED),
+        )
+        return None if row is None else row.ended
 
     async def invalidate_duel(self, duelid: int) -> int:
         query = """

@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import discord
@@ -924,3 +925,26 @@ def test_only_the_access_rules_decide_who_may_use_each_command(name):
     # A check of the command's own, such as a role check, would refuse members
     # whom the rules, and so /help, let use it.
     assert getattr(Codeforces, name).checks == []
+
+
+async def test_vc_runs_one_at_a_time_in_each_server() -> None:
+    # Each asks Codeforces about up to 25 handles, through the queue that all
+    # commands share.
+    assert Codeforces.vc._max_concurrency is not None
+    limit = Codeforces.vc._max_concurrency.copy()
+
+    def used(guild_id: int, author_id: int) -> Any:
+        return SimpleNamespace(
+            guild=SimpleNamespace(id=guild_id), author=SimpleNamespace(id=author_id)
+        )
+
+    first = used(1, 10)
+    await limit.acquire(first)
+    with pytest.raises(commands.MaxConcurrencyReached) as refused:
+        await limit.acquire(used(1, 11))
+    await limit.acquire(used(2, 12))  # another server isn't held back
+    # Once the first ends, the next can run.
+    await limit.release(first)
+    await limit.acquire(used(1, 11))
+
+    assert refused.value.per is commands.BucketType.guild
