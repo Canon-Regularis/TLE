@@ -33,12 +33,26 @@ everything.
   can be used only so often by each member: `/gitgud`, `/upsolve`, `;gimme`
   and `/duel complete` once every 10 seconds; `;stalk`, `;mashup`, `;vc`,
   `;fullsolve`, `;teamrate`, `;vcrating`, `;duel challenge`, `;duel rating`,
-  `/gudgitters` and each plot once every 20 seconds; `;ratedvc` once a minute. `;ranklist`
+  `/gudgitters` and each plot once every 20 seconds; `;ratedvc` and
+  `/handle unmagic` once a minute. `;ranklist`
   works once every 30 seconds in each server. Used too soon, a command says
   when it works again, and `/help` shows each command's cooldown. A mistyped
   command doesn't count, nor does one refused before it asks Codeforces
   anything, such as `/gitgud` while you have a challenge, `;ratedvc` outside
   its channel or `;ranklist` of a contest the bot doesn't know.
+- **One at a time.** `;vc` and the heaviest plots, `/plot cfdistrib`,
+  `;plot centile`, `;plot country` and `;plot visualrank`, each run one at a
+  time in a server: used while it runs, one says it is already running.
+- **Codeforces is busy.** Every request to Codeforces, the whole bot's, waits
+  its turn, a second apart. A command whose request would wait more than 15
+  seconds says that Codeforces is busy, to try again in a minute, rather than
+  wait, so that nobody can keep the queue growing; its cooldown doesn't count.
+  Scheduled rank updates, reminders, a rated virtual contest's standings, the
+  trusted role's check and the bot's other background work always wait their
+  turn, even when a command started them, and so do the staff's commands that
+  go through many contests or members: `;cache`, `/roleupdate now` and
+  `;handle unmagic_all`, and `/roleupdate publish` once it has the contest's
+  rating changes.
 - **Roles the bot gives.** Before it gives any role, rank, trusted or ping,
   the bot checks it: not @everyone, not managed by Discord or an integration,
   below the bot's highest role, not one of TLE's admin, moderator, purgatory
@@ -195,7 +209,10 @@ everything.
   `duel invalidate` and a moderator's `;duel _invalidate` work only in the
   server where it was given, until the member can't act there (they left
   it, the bot left it, or `ALLOWED_GUILD_IDS` leaves it out); `duel decline`
-  and `duel withdraw` work anywhere. Duel ratings are shared by every server
+  and `duel withdraw` work anywhere. After a challenge is declined,
+  withdrawn or expires, its challenger can't challenge that member again for
+  10 minutes, so that nobody is pinged by challenge after challenge; the
+  member challenged can challenge them back at once. Duel ratings are shared by every server
   the bot is in. A duelist can always end their own duel, even with someone
   who left. Someone who isn't a member is shown by the Codeforces handle
   they linked in this server, else as `member <ID>`, and is never pinged.
