@@ -11,7 +11,8 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 DATA_DIR = Path('data')
-LOGS_DIR = Path('logs')
+# On the data volume, so that the logs outlive the container.
+LOGS_DIR = DATA_DIR / 'logs'
 
 DB_DIR = DATA_DIR / 'db'
 MISC_DIR = DATA_DIR / 'misc'
@@ -28,11 +29,8 @@ CONTEST_WRITERS_JSON_FILE_PATH = MISC_DIR / 'contest_writers.json'
 
 LOG_FILE_PATH = LOGS_DIR / 'tle.log'
 
-ALL_DIRS = tuple(
-    attrib_value
-    for attrib_name, attrib_value in list(globals().items())
-    if attrib_name.endswith('DIR')
-)
+# The folders the bot makes at start-up, private to its account.
+DATA_DIRS = (DATA_DIR, DB_DIR, MISC_DIR, TEMP_DIR, LOGS_DIR)
 
 ALLOW_DUEL_SELF_REGISTER = False
 

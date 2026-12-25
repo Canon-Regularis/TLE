@@ -2,6 +2,7 @@
 and python -m tle.restore.
 """
 
+import logging
 import os
 import sqlite3
 import stat
@@ -181,6 +182,26 @@ def test_only_the_owner_may_read_the_restored_and_the_kept_files(
     assert (mode(database), mode(restored.kept[0])) == (0o600, 0o600)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_only_the_owner_may_read_the_side_files_moved_aside(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / 'kcpc.db'
+    copy = tmp_path / 'kcpc.db.v1.bak'
+    make_database(copy, 'copied')
+    make_database(database, 'replaced')
+    for suffix in ('-wal', '-shm'):
+        side = tmp_path / f'kcpc.db{suffix}'
+        side.write_bytes(b'')
+        side.chmod(0o644)
+
+    restored = restore(copy, database, now=NOW)
+
+    moved = [path for path in restored.kept if path.name.endswith(('-wal', '-shm'))]
+    assert len(moved) == 2
+    assert [mode(path) for path in moved] == [0o600, 0o600]
+
+
 def test_a_wal_left_without_its_database_is_moved_aside(tmp_path: Path) -> None:
     # The bot was killed, leaving user.db-wal, and user.db was then deleted.
     database = tmp_path / 'user.db'
@@ -249,3 +270,37 @@ def test_the_command_says_why_it_restored_nothing(
         'database file',
     ]
     assert sorted(path.name for path in tmp_path.iterdir()) == ['copy.db']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_a_side_file_whose_mode_cant_change_is_still_moved_aside(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # As for a -wal another account owns: it can be moved, not chmodded.
+    database = tmp_path / 'kcpc.db'
+    copy = tmp_path / 'kcpc.db.v1.bak'
+    make_database(copy, 'copied')
+    make_database(database, 'replaced')
+    (tmp_path / 'kcpc.db-wal').write_bytes(b'')
+    chmod = os.chmod
+
+    def refuse_side_files(path: object, mode: int) -> None:
+        if str(path).endswith('-wal'):
+            raise PermissionError(1, 'Operation not permitted')
+        chmod(path, mode)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, 'chmod', refuse_side_files)
+    with caplog.at_level(logging.WARNING):
+        restored = restore(copy, database, now=NOW)
+
+    moved = tmp_path / 'kcpc.db.replaced-20261001T120000Z-wal'
+    assert moved in restored.kept
+    assert moved.exists()
+    assert not (tmp_path / 'kcpc.db-wal').exists()
+    assert not (tmp_path / 'kcpc.db.restoring').exists()
+    assert items(database) == ['copied']
+    assert [r.getMessage().split(',')[0] for r in caplog.records] == [
+        f'Could not make {moved} private'
+    ]

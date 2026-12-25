@@ -20,6 +20,7 @@ import functools
 import logging
 import os
 import sqlite3
+import stat
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -91,6 +92,13 @@ class Database:
         is_memory = location == MEMORY_PATH
         if not is_memory:
             Path(location).parent.mkdir(parents=True, exist_ok=True)
+            # Before SQLite creates it, which would use the umask; SQLite gives
+            # the -journal, -wal and -shm files it makes later the same mode.
+            keep_private(Path(location), create=True)
+            for suffix in SIDE_FILES:
+                side = Path(location + suffix)
+                if side.exists():
+                    keep_private(side)
         # isolation_level=None: autocommit, so sqlite3 never opens a transaction
         # implicitly. Transactions are begun explicitly by transaction().
         conn = await aiosqlite.connect(location, isolation_level=None)
@@ -300,7 +308,11 @@ class Database:
             logger.exception('Rolling back a %s transaction failed', self._name)
 
 
-def make_private(path: Path) -> None:
+# What SQLite adds to a database's name for the files beside it.
+SIDE_FILES = ('-journal', '-wal', '-shm')
+
+
+def make_private(path: Path | str) -> None:
     """Make ``path`` a file that only its owner may read or write.
 
     A new file is created that way; an existing one keeps its content. SQLite
@@ -310,6 +322,41 @@ def make_private(path: Path) -> None:
     # O_CREAT's mode applies only to a new file. On Windows this sets nothing
     # but the read-only flag, which it leaves off.
     os.chmod(path, 0o600)
+
+
+def keep_private(path: Path, *, create: bool = False) -> None:
+    """Make ``path`` a file only its owner may use, or warn.
+
+    An existing file keeps its owner's read and write bits and loses the rest,
+    so one its owner made read-only stays so. With ``create``, a missing file
+    is made 0600 by ``make_private``; otherwise the file must exist. If the
+    mode can't be changed, because the file belongs to another account say,
+    this warns and carries on: a bot that ran before keeps running.
+    """
+    try:
+        try:
+            current = os.stat(path).st_mode
+        except FileNotFoundError:
+            if not create:
+                raise
+            make_private(path)
+        else:
+            # Not make_private: its open for writing fails on a read-only file
+            # before the chmod, which the owner may still make.
+            os.chmod(path, stat.S_IMODE(current) & 0o600)
+    except OSError as exc:
+        try:
+            mode = f'{os.stat(path).st_mode & 0o777:04o}'
+        except OSError:
+            mode = 'unknown'
+        logger.warning(
+            'Could not make %s private, so other accounts on this machine may '
+            'be able to read it (its mode is %s): %s. Give it to the account '
+            'the bot runs as.',
+            path,
+            mode,
+            exc,
+        )
 
 
 def leave_wal(path: Path) -> None:

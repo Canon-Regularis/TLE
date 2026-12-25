@@ -3,7 +3,6 @@ import asyncio
 import logging
 import os
 import sys
-from logging.handlers import TimedRotatingFileHandler
 from os import environ
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +27,7 @@ from tle.util import (
     codeforces_common as cf_common,
     db,
     discord_common,
+    private_files,
     shutdown,
     tasks,
 )
@@ -47,23 +47,40 @@ BACKUPS_STOP_TIME_LIMIT = 15.0
 KCPC_SHUTDOWN_TIME_LIMIT = 15.0
 
 
-def setup() -> None:
-    # Make required directories.
-    for path in constants.ALL_DIRS:
-        os.makedirs(path, exist_ok=True)
+# Why setup() could not open the log file, so that the bot logs only to the
+# console; None if it could. Reported by warn_of_public_data.
+_log_file_problem: str | None = None
 
-    # logging to console and file on daily interval
+
+def setup() -> None:
+    global _log_file_problem
+    # What the bot creates from here on, only its account may use: the
+    # databases, the logs and anything else under data/.
+    os.umask(private_files.PRIVATE_UMASK)
+    private_files.make_private_folders(constants.DATA_DIRS)
+    private_files.make_private_files(private_files.log_files(constants.LOG_FILE_PATH))
+
+    # Logging to the console, and to a file started afresh each day.
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        handlers.append(
+            # At each midnight UTC, whenever the bot started: 'D' counts 24
+            # hours from the file's last write, so a bot restarted daily
+            # never rotated, and on the data volume the file would only grow.
+            private_files.PrivateTimedRotatingFileHandler(
+                constants.LOG_FILE_PATH, when='midnight', backupCount=3, utc=True
+            )
+        )
+    except OSError as exc:
+        # As when data/ belongs to another account, so data/logs couldn't be
+        # made: a bot that ran before the logs moved there still starts.
+        _log_file_problem = str(exc)
     logging.basicConfig(
         format='{asctime}:{levelname}:{name}:{message}',
         style='{',
         datefmt='%d-%m-%Y %H:%M:%S',
         level=logging.INFO,
-        handlers=[
-            logging.StreamHandler(),
-            TimedRotatingFileHandler(
-                constants.LOG_FILE_PATH, when='D', backupCount=3, utc=True
-            ),
-        ],
+        handlers=handlers,
     )
 
     # matplotlib and seaborn
@@ -102,6 +119,31 @@ def warn_of_unusable_developer_role() -> None:
     if value and constants.TLE_DEVELOPER is None:
         logging.warning(
             f'TLE_DEVELOPER must be a role ID, not {value!r}, so it is ignored'
+        )
+
+
+def warn_of_public_data() -> None:
+    """Warn of each data folder or log file that other accounts may use, and
+    of a log file setup() could not open.
+
+    setup() makes them private where it can; one owned by another account
+    keeps its mode. Logged once the log channel is listening.
+    """
+    if _log_file_problem is not None:
+        logging.warning(
+            f'The bot logs only to the console: it could not open '
+            f'{constants.LOG_FILE_PATH} ({_log_file_problem}). Let the account '
+            'the bot runs as create it.'
+        )
+    paths = [
+        *constants.DATA_DIRS,
+        *private_files.log_files(constants.LOG_FILE_PATH),
+    ]
+    for path, mode in private_files.public_paths(paths):
+        logging.warning(
+            f'{path} has mode {mode:04o}, so other accounts on this machine may '
+            'be able to read it, and the bot could not change that. Give it to '
+            'the account the bot runs as.'
         )
 
 
@@ -208,6 +250,7 @@ class TLEBot(commands.Bot):
                 f'Ignoring unknown extension {token!r} in DISABLED_EXTENSIONS'
             )
         warn_of_unusable_developer_role()
+        warn_of_public_data()
         await cf_common.initialize(self, self.nodb)
         await self._start_access()
         kcpc_enabled = any(ext.family == extensions.KCPC_FAMILY for ext in enabled)
