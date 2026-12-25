@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from tle.kcpc.core.db import Database, ExecResult
+from tle.kcpc.core import db as db_module
+from tle.kcpc.core.db import Database, ExecResult, keep_private
 
 CREATE_ITEM = 'CREATE TABLE item (id INTEGER PRIMARY KEY, name TEXT NOT NULL)'
 
@@ -570,6 +571,90 @@ async def test_only_the_owner_may_read_a_copy(
     assert stat.S_IMODE(older.stat().st_mode) == 0o600
 
 
+def file_mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+async def test_only_the_owner_may_read_a_new_database(tmp_path: Path) -> None:
+    path = tmp_path / 'folder' / 'user.db'
+    # Under the usual umask, which alone would leave it readable by others.
+    umask = os.umask(0o022)
+    try:
+        db = await Database.open(path)
+    finally:
+        os.umask(umask)
+    try:
+        await db.execute(CREATE_ITEM)
+        await insert(db, 'a')
+        # WAL mode: the -wal and -shm files exist while the database is open.
+        sides = [Path(f'{path}-wal'), Path(f'{path}-shm')]
+        assert [file_mode(p) for p in (path, *sides)] == [0o600, 0o600, 0o600]
+    finally:
+        await db.close()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+async def test_an_older_database_and_its_side_files_become_private(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / 'user.db'
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute(CREATE_ITEM)
+        conn.execute("INSERT INTO item (name) VALUES ('kept')")
+        conn.commit()
+    # Not -journal: SQLite removes an empty one as it opens the database.
+    sides = [Path(f'{path}{suffix}') for suffix in ('-wal', '-shm')]
+    for side in sides:
+        side.write_bytes(b'')
+    for p in (path, *sides):
+        p.chmod(0o644)
+
+    db = await Database.open(path)
+    try:
+        assert [file_mode(p) for p in (path, *sides)] == [0o600] * 3
+        assert await names(db) == ['kept']
+    finally:
+        await db.close()
+
+
+async def test_a_database_whose_mode_cant_change_still_opens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    path = tmp_path / 'user.db'
+    path.write_bytes(b'')
+    Path(f'{path}-wal').write_bytes(b'')
+
+    def refuse(target: object, mode: int) -> None:
+        raise PermissionError(1, 'Operation not permitted')
+
+    monkeypatch.setattr(db_module.os, 'chmod', refuse)
+    with caplog.at_level(logging.WARNING, logger=db_module.__name__):
+        db = await Database.open(path)
+    try:
+        await db.execute(CREATE_ITEM)
+        await insert(db, 'a')
+        assert await names(db) == ['a']
+    finally:
+        await db.close()
+    warned = [r.getMessage() for r in caplog.records if r.name == db_module.__name__]
+    assert len(warned) == 2
+    assert warned[0].startswith(f'Could not make {path} private,')
+    assert warned[1].startswith(f'Could not make {path}-wal private,')
+    assert 'Give it to the account the bot runs as.' in warned[0]
+
+
+async def test_a_database_in_memory_makes_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    db = await Database.open(':memory:')
+    await db.close()
+    assert list(tmp_path.iterdir()) == []
+
+
 async def test_a_copy_is_one_file_without_wal(
     file_database: Database, tmp_path: Path
 ) -> None:
@@ -629,3 +714,37 @@ async def test_closing_or_backing_up_inside_a_transaction_is_refused(
         with pytest.raises(RuntimeError, match='inside'):
             await database.backup_to(tmp_path / 'backup.db')
     assert await database.fetchval('SELECT 1') == 1  # still open and usable
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_a_file_its_owner_made_read_only_stays_so_for_its_owner_alone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / 'user.db'
+    path.write_bytes(b'kept')
+    path.chmod(0o444)
+
+    with caplog.at_level(logging.WARNING, logger=db_module.__name__):
+        keep_private(path, create=True)
+
+    assert file_mode(path) == 0o400
+    assert path.read_bytes() == b'kept'
+    assert caplog.records == []
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_keep_private_makes_a_missing_file_only_when_asked(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    made = tmp_path / 'made.db'
+    missing = tmp_path / 'missing.db-wal'
+
+    with caplog.at_level(logging.WARNING, logger=db_module.__name__):
+        keep_private(made, create=True)
+        keep_private(missing)
+
+    assert file_mode(made) == 0o600
+    assert not missing.exists()
+    (warning,) = [record.getMessage() for record in caplog.records]
+    assert warning.startswith(f'Could not make {missing} private')
+    assert '(its mode is unknown)' in warning

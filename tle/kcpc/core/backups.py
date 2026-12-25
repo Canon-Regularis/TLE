@@ -31,7 +31,13 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from tle.kcpc.core.clock import UTC, Clock
-from tle.kcpc.core.db import Database, leave_wal, make_private
+from tle.kcpc.core.db import (
+    SIDE_FILES,
+    Database,
+    keep_private,
+    leave_wal,
+    make_private,
+)
 from tle.kcpc.core.errors import BackupError
 from tle.kcpc.core.migrations import schema_version
 from tle.kcpc.core.schedule import Every
@@ -60,8 +66,6 @@ _WATCH_ANCHOR = datetime(2026, 1, 1, 0, 30, tzinfo=UTC)
 
 _STAMP_FORMAT = '%Y%m%dT%H%M%SZ'
 _STAMP = r'\d{8}T\d{6}Z'
-# What SQLite adds to a database's name for the files beside it.
-_SIDE_FILES = ('-journal', '-wal', '-shm')
 
 
 @dataclass(frozen=True)
@@ -448,12 +452,16 @@ def restore(copy: Path, database: Path, *, now: datetime) -> Restored:
         kept.append(replaced)
     # Even with the database gone, deleted by hand say: a -wal left from a
     # crash would be applied to the restored file.
-    for suffix in _SIDE_FILES:
+    for suffix in SIDE_FILES:
         side = database.with_name(database.name + suffix)
         if side.exists():
             moved = replaced.with_name(replaced.name + suffix)
             os.replace(side, moved)
             kept.append(moved)
+            # The move keeps its mode, which may be from before files were
+            # made private. Only a warning if it can't change, as when another
+            # account owns the file: the restore is under way.
+            keep_private(moved)
     os.replace(restoring, database)
     return Restored(database=database, copy=copy, version=version, kept=tuple(kept))
 
@@ -521,7 +529,7 @@ def _prune(target: _Target) -> None:
 
 
 def _remove_with_side_files(path: Path) -> None:
-    for suffix in ('', *_SIDE_FILES):
+    for suffix in ('', *SIDE_FILES):
         try:
             path.with_name(path.name + suffix).unlink(missing_ok=True)
         except OSError:

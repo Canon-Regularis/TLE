@@ -29,7 +29,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from tests.kcpc.component.booting import OWNER_ID, Stubs, attach_user_db, booted
-from tle import constants, extensions
+from tle import __main__ as tle_main, constants, extensions
 from tle.__main__ import TLEBot
 from tle.access import slash, table
 from tle.access.cog import Access
@@ -1171,3 +1171,28 @@ async def test_events_sent_before_the_bot_is_ready_reach_both_cogs(
     channel.send.assert_awaited_once()
     [embeds] = [sent.kwargs['embeds'] for sent in channel.send.await_args_list]
     assert any(f'<@{MEMBER_ID}>' in (embed.description or '') for embed in embeds)
+
+
+async def test_data_others_may_read_is_warned_of_once_the_log_channel_listens(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+    load_extension = TLEBot.load_extension
+
+    async def load(self: TLEBot, name: str, *args: Any, **kwargs: Any) -> None:
+        order.append(name)
+        await load_extension(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(TLEBot, 'load_extension', load)
+    monkeypatch.setattr(tle_main, 'warn_of_public_data', lambda: order.append('warn'))
+
+    async with booted(db_path):
+        pass
+
+    (logging_module,) = [
+        ext.module
+        for ext in extensions.discover()
+        if ext.name == extensions.LOGGING_EXTENSION
+    ]
+    assert order.count('warn') == 1
+    assert order.index(logging_module) < order.index('warn')

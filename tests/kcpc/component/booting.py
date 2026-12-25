@@ -118,6 +118,10 @@ async def booted(
     intents.message_content = True
     with pytest.MonkeyPatch.context() as monkeypatch:
         (Stubs() if stubs is None else stubs).install(monkeypatch)
+        # setup_hook checks the modes of data/ and its logs, relative to the
+        # working folder: here the test's own, not the repo's.
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        monkeypatch.chdir(db_path.parent)
         bot = TLEBot(nodb=nodb, settings=settings, command_prefix=';', intents=intents)
         imported = extension_modules()
         try:

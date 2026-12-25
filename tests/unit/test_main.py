@@ -1,18 +1,26 @@
-"""Tests for tle.__main__: how the bot stops when a database can't open, and
-how it counts a command's Codeforces calls."""
+"""Tests for tle.__main__: how the bot stops when a database can't open, how
+it counts a command's Codeforces calls, and how setup() keeps the data folder
+and the logs private."""
 
 import asyncio
 import logging
+import os
+import stat
+import time
+from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import discord
+import matplotlib
 import pytest
 from discord.ext import commands
 
-from tle import __main__ as tle_main
+from tle import __main__ as tle_main, constants
 from tle.config import Settings
 from tle.kcpc.core.errors import MigrationError
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, private_files
 
 NEWER = (
     'The database data/db/user.db has schema version 3, newer than this code '
@@ -120,3 +128,304 @@ async def test_the_bot_counts_a_command_s_codeforces_calls_as_a_command_s() -> N
         return cf._from_a_command()
 
     assert await asyncio.create_task(run()) is True
+
+
+def mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+# The handlers each setup() in a test gave the root logger; set aside at once.
+made_handlers: list[logging.Handler] = []
+
+
+def run_setup() -> None:
+    """setup(), keeping the handlers it adds off the root logger.
+
+    basicConfig does nothing while the root logger has handlers, as pytest's.
+    """
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    root.handlers.clear()
+    try:
+        tle_main.setup()
+        made_handlers.extend(root.handlers)
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)
+
+
+@pytest.fixture
+def in_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Run setup() in an empty folder, and undo what it does to the process:
+    the umask, the root logger's handlers and matplotlib's settings.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tle_main, '_log_file_problem', None)
+    umask = os.umask(0o022)
+    try:
+        with matplotlib.rc_context():
+            yield tmp_path
+    finally:
+        for handler in made_handlers:
+            handler.close()
+        made_handlers.clear()
+        os.umask(umask)
+
+
+def file_handler() -> private_files.PrivateTimedRotatingFileHandler:
+    (handler,) = [
+        handler
+        for handler in made_handlers
+        if isinstance(handler, private_files.PrivateTimedRotatingFileHandler)
+    ]
+    return handler
+
+
+def test_the_logs_are_on_the_data_volume() -> None:
+    assert constants.LOG_FILE_PATH.is_relative_to(constants.DATA_DIR)
+    assert constants.LOGS_DIR == constants.DATA_DIR / 'logs'
+
+
+def test_only_folders_under_data_are_made() -> None:
+    assert constants.DATA_DIR in constants.DATA_DIRS
+    assert all(
+        folder.is_relative_to(constants.DATA_DIR) for folder in constants.DATA_DIRS
+    )
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_setup_makes_the_data_folders_and_the_log_private(in_folder: Path) -> None:
+    (in_folder / 'data').mkdir()
+    (in_folder / 'data').chmod(0o755)
+
+    run_setup()
+    assert len(made_handlers) == 2
+
+    assert [mode(folder) for folder in constants.DATA_DIRS] == [0o700] * len(
+        constants.DATA_DIRS
+    )
+    assert mode(constants.LOG_FILE_PATH) == 0o600
+    assert [path.name for path in in_folder.iterdir()] == ['data']
+    umask = os.umask(0o022)
+    os.umask(umask)
+    assert umask == 0o077
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_setup_makes_older_logs_private(in_folder: Path) -> None:
+    logs = in_folder / 'data' / 'logs'
+    logs.mkdir(parents=True)
+    older = [logs / 'tle.log', logs / 'tle.log.2026-12-01']
+    for path in older:
+        path.write_text('before\n')
+        path.chmod(0o644)
+    other = logs / 'notes.txt'
+    other.write_text('')
+    other.chmod(0o644)
+
+    run_setup()
+
+    assert [mode(path) for path in older] == [0o600, 0o600]
+    assert older[0].read_text().startswith('before\n')
+    assert mode(other) == 0o644
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_each_new_log_file_is_private(in_folder: Path) -> None:
+    run_setup()
+    # Without the umask setup() sets, as for a tool that never runs it.
+    os.umask(0o022)
+    handler = file_handler()
+    handler.close()
+    constants.LOG_FILE_PATH.unlink()
+
+    handler.doRollover()
+
+    assert mode(constants.LOG_FILE_PATH) == 0o600
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_setup_carries_on_when_a_mode_cant_change(
+    in_folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(target: object, mode: int) -> None:
+        raise PermissionError(1, 'Operation not permitted')
+
+    constants.LOGS_DIR.mkdir(parents=True)
+    constants.LOG_FILE_PATH.write_text('before\n')
+    monkeypatch.setattr(os, 'chmod', refuse)
+
+    run_setup()
+
+    assert constants.LOG_FILE_PATH.read_text().startswith('before\n')
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_data_others_may_read_is_warned_of(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for folder in constants.DATA_DIRS:
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o700)
+    constants.DATA_DIR.chmod(0o755)
+    # Only the group may read it, not others.
+    constants.DB_DIR.chmod(0o750)
+    constants.LOG_FILE_PATH.write_text('')
+    # Only others may read it, not the group.
+    constants.LOG_FILE_PATH.chmod(0o604)
+    rotated = constants.LOGS_DIR / 'tle.log.2026-12-01'
+    rotated.write_text('')
+    rotated.chmod(0o644)
+
+    with caplog.at_level(logging.WARNING):
+        tle_main.warn_of_public_data()
+
+    assert [record.getMessage() for record in caplog.records] == [
+        'data has mode 0755, so other accounts on this machine may be able to '
+        'read it, and the bot could not change that. Give it to the account the '
+        'bot runs as.',
+        f'{constants.DB_DIR} has mode 0750, so other accounts on this machine may '
+        'be able to read it, and the bot could not change that. Give it to the '
+        'account the bot runs as.',
+        f'{constants.LOG_FILE_PATH} has mode 0604, so other accounts on this '
+        'machine may be able to read it, and the bot could not change that. Give '
+        'it to the account the bot runs as.',
+        f'{rotated} has mode 0644, so other accounts on this machine may be able '
+        'to read it, and the bot could not change that. Give it to the account '
+        'the bot runs as.',
+    ]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_private_data_is_not_warned_of(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for folder in constants.DATA_DIRS:
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o700)
+    constants.LOG_FILE_PATH.write_text('')
+    constants.LOG_FILE_PATH.chmod(0o600)
+
+    with caplog.at_level(logging.WARNING):
+        tle_main.warn_of_public_data()
+
+    assert caplog.records == []
+
+
+def test_the_log_files_are_the_log_and_those_rotated_from_it(tmp_path: Path) -> None:
+    log = tmp_path / 'tle.log'
+    for name in ('tle.log', 'tle.log.2026-12-01', 'tle.logx', 'other.log'):
+        (tmp_path / name).write_text('')
+    (tmp_path / 'tle.log.d').mkdir()
+
+    assert private_files.log_files(log) == [log, tmp_path / 'tle.log.2026-12-01']
+    assert private_files.log_files(tmp_path / 'missing' / 'tle.log') == []
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file modes')
+def test_a_log_file_whose_mode_cant_change_rolls_over_once(
+    in_folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_setup()
+    handler = file_handler()
+
+    def refuse(target: object, mode: int) -> None:
+        raise PermissionError(1, 'Operation not permitted')
+
+    monkeypatch.setattr(os, 'chmod', refuse)
+    handler.rolloverAt = 0  # due now
+    # On the root logger, as in the bot, where a warning logged while opening
+    # the new file would come back to this handler.
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        logging.getLogger('tle.test').warning('the one record')
+    finally:
+        root.removeHandler(handler)
+    handler.flush()
+
+    lines = constants.LOG_FILE_PATH.read_text().splitlines()
+    assert len(lines) == 1
+    assert lines[0].endswith(':WARNING:tle.test:the one record')
+
+
+def test_the_log_rolls_over_at_midnight_utc_keeping_three_days(
+    in_folder: Path,
+) -> None:
+    run_setup()
+    handler = file_handler()
+
+    assert (handler.when, handler.utc, handler.backupCount) == ('MIDNIGHT', True, 3)
+    # Due at a UTC midnight, within the next day, however recent the file is.
+    assert handler.rolloverAt % 86400 == 0
+    assert 0 < handler.rolloverAt - time.time() <= 86400
+
+
+def test_without_its_log_folder_the_bot_logs_to_the_console_and_says_so(
+    in_folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # As when data/ belongs to another account: its subfolders can't be made.
+    mkdir = Path.mkdir
+
+    def refuse_logs(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self == constants.LOGS_DIR:
+            raise PermissionError(13, 'Permission denied', str(self))
+        mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'mkdir', refuse_logs)
+
+    run_setup()
+
+    assert [type(handler) for handler in made_handlers] == [logging.StreamHandler]
+    assert constants.DB_DIR.is_dir()
+    with caplog.at_level(logging.WARNING):
+        tle_main.warn_of_public_data()
+    (message,) = [record.getMessage() for record in caplog.records]
+    assert message.startswith(
+        f'The bot logs only to the console: it could not open '
+        f'{constants.LOG_FILE_PATH} ('
+    )
+    assert message.endswith('). Let the account the bot runs as create it.')
+
+
+def test_a_log_folder_that_cant_be_listed_has_no_log_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As one another account owns at mode 0700, left by a run as root.
+    (tmp_path / 'tle.log').write_text('')
+    iterdir = Path.iterdir
+
+    def refuse(self: Path) -> Any:
+        if self == tmp_path:
+            raise PermissionError(13, 'Permission denied', str(self))
+        return iterdir(self)
+
+    monkeypatch.setattr(Path, 'iterdir', refuse)
+
+    assert private_files.log_files(tmp_path / 'tle.log') == []
+
+
+def test_setup_carries_on_when_the_log_folder_cant_be_listed(
+    in_folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iterdir = Path.iterdir
+
+    def refuse_logs(self: Path) -> Any:
+        if self == constants.LOGS_DIR:
+            raise PermissionError(13, 'Permission denied', str(self))
+        return iterdir(self)
+
+    monkeypatch.setattr(Path, 'iterdir', refuse_logs)
+
+    run_setup()
+    tle_main.warn_of_public_data()
+
+    assert constants.LOG_FILE_PATH.exists()
