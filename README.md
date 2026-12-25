@@ -1118,7 +1118,8 @@ every key in `.env` to the container. Run without Docker, the bot reads
 The bot posts its warnings and errors, TLE's and KCPC's, in the channel that
 `LOGGING_COG_CHANNEL_ID` names, without pinging anyone. Everything from INFO
 up also goes to the console, which `docker compose logs` shows, and to the
-log file, `logs/tle.log` in the container.
+log file, `data/logs/tle.log`. The bot starts a new log file at midnight UTC
+and keeps those of the 3 days before; older ones are deleted.
 
 - **Repeats.** A warning that repeats one posted lately, give or take the
   numbers in it, such as a contest ID, is held. The first is posted in full,
@@ -1205,11 +1206,27 @@ log file, `logs/tle.log` in the container.
 - `misc/contest_writers.json`: an optional list of contest writers, made with
   `extra/scrape_cf_contest_writers.py`.
 - `temp/`: images the bot is drawing.
+- `logs/`: the log files (see the log channel above). Before this version
+  they were in `logs/` next to the code, inside the container under Docker;
+  run without Docker, that folder can be deleted once its files aren't
+  needed.
 
-Only `db/cache.db` (then refill it as above) and `temp/` are safe to delete.
+Only `db/cache.db` (then refill it as above), `temp/` and the files in
+`logs/` are safe to delete; delete the `temp/` and `logs/` folders themselves
+only while the bot is stopped.
 Keep the rest: losing `kcpc.db` loses every server's KCPC setup, members'
 AtCoder links and the record of what was posted, so reminders could go out
 again.
+
+Only the account the bot runs as can use the data folder: the bot makes its
+folders 0700 and the databases, the files SQLite keeps beside them and the log
+files 0600 as it starts, and creates every new file that way. Under Docker
+that account is `botuser` (UID 1000). A file or folder whose mode the bot
+can't change, as one owned by another account, is left as it is, and the bot
+posts a warning in the log channel naming it; give it to the bot's account
+(`chown`) to fix that. If the bot can't create `data/logs` or its log file, as
+when `data/` itself belongs to another account, it logs only to the console and
+says so in the log channel.
 
 ### Backups
 
