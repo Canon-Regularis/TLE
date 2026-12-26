@@ -54,7 +54,9 @@ everything.
   contest.
 - **One at a time.** `;vc` and the heaviest plots, `/plot cfdistrib`,
   `;plot centile`, `;plot country` and `;plot visualrank`, each run one at a
-  time in a server: used while it runs, one says it is already running.
+  time in a server: used while it runs, one says it is already running. Every
+  plot, in any server, is drawn after the one before it, but on the side:
+  other commands, buttons and reminders keep answering while plots are drawn.
 - **Codeforces is busy.** Every request to Codeforces, the whole bot's, waits
   its turn, a second apart. A command whose request would wait more than 15
   seconds says that Codeforces is busy, to try again in a minute, rather than

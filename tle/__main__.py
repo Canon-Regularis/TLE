@@ -7,10 +7,10 @@ from os import environ
 from typing import TYPE_CHECKING, Any
 
 import discord
+import matplotlib
 import seaborn as sns
 from discord import app_commands
 from discord.ext import commands
-from matplotlib import pyplot as plt
 
 from tle import constants, extensions
 from tle.access.cog import Access
@@ -84,7 +84,7 @@ def setup() -> None:
     )
 
     # matplotlib and seaborn
-    plt.rcParams['figure.figsize'] = 7.0, 3.5
+    matplotlib.rcParams['figure.figsize'] = 7.0, 3.5
     sns.set()
     options = {
         'axes.edgecolor': '#A0A0C5',

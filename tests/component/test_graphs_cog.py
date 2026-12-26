@@ -15,6 +15,9 @@ discord.py does before it runs one.
 
 import asyncio
 import contextlib
+import inspect
+import re
+import threading
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from datetime import datetime, timezone
@@ -22,18 +25,21 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+import matplotlib
 import pytest
 from discord.ext import commands
 from discord.ext.commands.view import StringView
-from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
 from matplotlib.colors import to_rgba
+from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 
+from tests.waiting import until_set
 from tle.access.context import TLEContext
 from tle.access.help import describe_cooldown, split_help
 from tle.access.rules import Decision, Effective, Outcome, Where, Who
 from tle.access.service import cache_decision
-from tle.cogs import graphs
+from tle.cogs import contests, duel, graphs
 from tle.cogs.graphs import (
     EXTREMES_LEFT_OUT_NOTE,
     EXTREMES_LEFT_OUT_ONE_NOTE,
@@ -767,13 +773,15 @@ class ExtremesCodeforces:
         plot = graphs._plot_extreme
 
         def drawn(
+            fig: Figure,
+            ax: Axes,
             handle: str,
             rating: int,
             packed: list[tuple[cf.Contest, list[cf.Problem], list[cf.Submission]]],
             *args: Any,
         ) -> None:
             self.plotted.append([(contest.id, subs) for contest, _, subs in packed])
-            plot(handle, rating, packed, *args)
+            plot(fig, ax, handle, rating, packed, *args)
 
         monkeypatch.setattr(graphs, '_plot_extreme', drawn)
 
@@ -1048,6 +1056,7 @@ async def test_visualrank_matches_handles_whatever_their_case(
     user_db: UserDbConn,
     events: list[str],
     posted: AsyncMock,
+    drawn: 'Drawn',
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # alice is linked here, and carol named, each in a case of their own.
@@ -1061,16 +1070,13 @@ async def test_visualrank_matches_handles_whatever_their_case(
     monkeypatch.setattr(
         graphs.cf_common, 'resolve_handles', AsyncMock(return_value=['carol'])
     )
-    scatter = MagicMock()
-    annotate = MagicMock()
-    monkeypatch.setattr(graphs.plt, 'scatter', scatter)
-    monkeypatch.setattr(graphs.plt, 'annotate', annotate)
     ctx = make_context(bot, guild, 'plot visualrank', events, slash=False)
 
     await Graphs.visualrank.callback(cog, ctx, 1950, 'carol', '+server')
 
-    assert scatter.call_args.args[0] == [1, 2]
-    assert [each.args[0] for each in annotate.call_args_list] == ['Carol']
+    assert drawn.scatter_xs == [[1, 2]]
+    assert drawn.annotations == ['Carol']
+    assert drawn.figsize == (12.0, 8.0)
 
 
 # The heaviest plots run one at a time in a server
@@ -1095,7 +1101,7 @@ async def test_the_heaviest_plots_run_one_at_a_time_in_each_server(
     bot: GraphsBot, name: str
 ) -> None:
     # Each reads every cached rating, a contest's rating changes or every
-    # member's handle, and draws on the event loop.
+    # member's handle, and draws a large plot.
     command = bot.get_command(f'plot {name}')
     assert command is not None
     typed = ARGUMENTS.get(name, '')
@@ -1167,12 +1173,6 @@ ROUND_ONE, ROUND_TWO, ROUND_THREE = 1001, 1002, 1003
 # When the solves were made: days apart in 2025.
 SOLVED_FROM = 1_740_000_000
 DAY = 24 * 60 * 60
-
-
-@pytest.fixture(autouse=True)
-def no_figures() -> Iterator[None]:
-    yield
-    plt.close('all')
 
 
 def round_contest(contest_id: int) -> cf.Contest:
@@ -1315,8 +1315,16 @@ class Drawn:
         self.legend_colours: list[tuple[float, ...]] = []
         self.line_colours: list[tuple[float, ...]] = []
         self.scatter_colours: list[tuple[float, ...]] = []
-        # The y values of each point set scattered, smallest first.
+        # The x and y values of each point set scattered, y smallest first.
+        self.scatter_xs: list[list[float]] = []
         self.scatter_ys: list[list[float]] = []
+        self.figsize: tuple[float, float] | None = None
+        # Whether the x axis has ticks, and how far each label is turned.
+        self.x_ticks_shown = False
+        self.x_label_rotations: list[float] = []
+        self.x_label_alignments: list[str] = []
+        # The thread each plot was drawn in.
+        self.threads: list[str] = []
 
 
 def colour(artist: Any) -> tuple[float, ...]:
@@ -1329,17 +1337,27 @@ def colour(artist: Any) -> tuple[float, ...]:
 
 
 @pytest.fixture
-def drawn(monkeypatch: pytest.MonkeyPatch) -> Drawn:
+def drawn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drawn]:
     """Records each figure as the plot saves it, then saves it as the plot
-    would.
+    would. Each must be drawn in the one plot thread, as every plot is, one at
+    a time.
     """
     record = Drawn()
-    save = gc.get_current_figure_as_file
+    render = gc.render
 
-    def saved() -> discord.File:
-        ax = plt.gca()
+    def recorded(fig: Figure, ax: Axes) -> None:
         legend = ax.get_legend()
         record.saved += 1
+        record.threads.append(threading.current_thread().name)
+        record.figsize = tuple(fig.get_size_inches())
+        ticks = ax.xaxis.get_major_ticks()
+        record.x_ticks_shown = bool(ticks) and ticks[0].tick1line.get_visible()
+        record.x_label_rotations = [
+            label.get_rotation() for label in ax.get_xticklabels()
+        ]
+        record.x_label_alignments = [
+            label.get_horizontalalignment() for label in ax.get_xticklabels()
+        ]
         record.legend = (
             None if legend is None else [text.get_text() for text in legend.get_texts()]
         )
@@ -1359,14 +1377,26 @@ def drawn(monkeypatch: pytest.MonkeyPatch) -> Drawn:
         record.scatter_colours = [
             tuple(points.get_facecolor()[0]) for points in ax.collections
         ]
+        record.scatter_xs = [
+            [float(x) for x, _ in points.get_offsets()] for points in ax.collections
+        ]
         record.scatter_ys = [
             sorted(float(y) for _, y in points.get_offsets())
             for points in ax.collections
         ]
-        return save()
 
-    monkeypatch.setattr(gc, 'get_current_figure_as_file', saved)
-    return record
+    def rendered(
+        draw: gc.Draw, figsize: tuple[float, float] | None = None
+    ) -> discord.File:
+        def drawn_and_recorded(fig: Figure, ax: Axes) -> None:
+            draw(fig, ax)
+            recorded(fig, ax)
+
+        return render(drawn_and_recorded, figsize)
+
+    monkeypatch.setattr(gc, 'render', rendered)
+    yield record
+    assert [name for name in record.threads if not name.startswith('plot')] == []
 
 
 @pytest.fixture
@@ -1974,3 +2004,188 @@ async def test_the_speed_plot_of_practice_alone_has_nothing_to_plot(
     assert str(raised.value) == NO_PROBLEMS_MESSAGE
     assert drawn.saved == 0
     posted.assert_not_awaited()
+
+
+# Plots are drawn off the event loop
+
+
+@with_codeforces
+async def test_two_plots_at_once_each_draw_their_own_figure(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legends: list[list[str]] = []
+    threads: set[str] = set()
+    render = gc.render
+
+    def rendered(
+        draw: gc.Draw, figsize: tuple[float, float] | None = None
+    ) -> discord.File:
+        def recorded(fig: Figure, ax: Axes) -> None:
+            draw(fig, ax)
+            legend = ax.get_legend()
+            legends.append([text.get_text() for text in legend.get_texts()])
+            threads.add(threading.current_thread().name)
+
+        return render(recorded, figsize)
+
+    monkeypatch.setattr(gc, 'render', rendered)
+
+    await asyncio.gather(
+        run_plot(bot, cog, guild, 'rating', 'alice'),
+        run_plot(bot, cog, guild, 'rating', 'frank'),
+        run_plot(bot, cog, guild, 'curve', 'alice', 'bob'),
+    )
+
+    assert sorted(legends) == [
+        ['alice (1600)'],
+        ['alice: 4', 'bob: 1'],
+        ['frank (1700)'],
+    ]
+    # All in the one plot thread.
+    assert len(threads) == 1
+    assert threads.pop().startswith('plot')
+    assert posted.await_count == 3
+
+
+@with_codeforces
+async def test_the_event_loop_runs_while_a_plot_is_drawn(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drawing, go_on = threading.Event(), threading.Event()
+    render = gc.render
+
+    def held(draw: gc.Draw, figsize: tuple[float, float] | None = None) -> discord.File:
+        drawing.set()
+        assert go_on.wait(10)
+        return render(draw, figsize)
+
+    monkeypatch.setattr(gc, 'render', held)
+
+    plot = asyncio.ensure_future(run_plot(bot, cog, guild, 'rating'))
+    try:
+        await until_set(drawing, plot)
+        # The loop runs other work meanwhile.
+        await asyncio.wait_for(asyncio.sleep(0.05), 1)
+        assert not plot.done()
+    finally:  # else the plot thread stays held after a failure
+        go_on.set()
+    await plot
+
+    plot_sent(posted)
+
+
+@pytest.mark.parametrize(
+    'module', [graphs, contests, duel, gc], ids=lambda module: module.__name__
+)
+def test_no_plot_is_drawn_through_pyplot(module: Any) -> None:
+    # pyplot's figure is one for every plot, and pyplot isn't thread-safe.
+    source = inspect.getsource(module)
+
+    assert not re.search(
+        r'^\s*(from matplotlib import .*pyplot|import matplotlib\.pyplot)',
+        source,
+        re.MULTILINE,
+    )
+    assert 'plt.' not in source
+    assert 'get_current_figure_as_file' not in source
+    # A seaborn style changes every plot's rcParams while it lasts.
+    assert 'axes_style' not in source
+
+
+async def test_the_server_s_distribution_is_drawn_wide_its_ratings_turned(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    events: list[str],
+    user_db: UserDbConn,
+    make_user: Callable[..., Any],
+    posted: AsyncMock,
+    drawn: Drawn,
+) -> None:
+    await link(user_db, make_user, MEMBER_ID, 'alice', rating=1500)
+    await link(user_db, make_user, OTHER_MEMBER_ID, 'bob', rating=1900)
+    ctx = make_context(bot, guild, 'plot distrib', events, slash=False)
+
+    await Graphs.distrib.callback(cog, ctx)
+
+    plot_sent(posted)
+    assert drawn.figsize == (15.0, 5.0)
+    assert drawn.x_label_rotations and set(drawn.x_label_rotations) == {45.0}
+
+
+async def test_the_plot_by_country_is_drawn_wide_with_ticks_and_counts(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    events: list[str],
+    user_db: UserDbConn,
+    make_user: Callable[..., Any],
+    posted: AsyncMock,
+    drawn: Drawn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # seaborn's style, which the bot sets at start-up, hides the x ticks.
+    monkeypatch.setitem(matplotlib.rcParams, 'xtick.bottom', False)
+    await link(user_db, make_user, MEMBER_ID, 'alice', country='Poland')
+    await link(user_db, make_user, OTHER_MEMBER_ID, 'bob', country='Poland')
+    ctx = make_context(bot, guild, 'plot country', events, slash=False)
+
+    await Graphs.country.callback(cog, ctx)
+
+    plot_sent(posted)
+    assert drawn.figsize == (15.0, 5.0)
+    assert drawn.annotations == ['2']
+    assert drawn.x_ticks_shown
+    assert drawn.x_label_rotations == [40.0]
+    assert drawn.x_label_alignments == ['right']
+
+
+@pytest.mark.parametrize(
+    ('count', 'rotated'), [(5, False), (6, True)], ids=['five', 'six']
+)
+async def test_the_ratings_by_country_turn_and_tick_more_than_five_countries(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    events: list[str],
+    user_db: UserDbConn,
+    make_user: Callable[..., Any],
+    posted: AsyncMock,
+    drawn: Drawn,
+    monkeypatch: pytest.MonkeyPatch,
+    count: int,
+    rotated: bool,
+) -> None:
+    monkeypatch.setitem(matplotlib.rcParams, 'xtick.bottom', False)
+    countries = ['Poland', 'Chile', 'Japan', 'Kenya', 'Peru', 'Spain'][:count]
+    for number, country in enumerate(countries):
+        await link(
+            user_db,
+            make_user,
+            MEMBER_ID + number,
+            f'user{number}',
+            country=country,
+            rating=1500 + 100 * number,
+        )
+    ctx = make_context(bot, guild, 'plot country', events, slash=False)
+
+    await Graphs.country.callback(cog, ctx, *countries)
+
+    plot_sent(posted)
+    # Each member's rating is a point on the axes sent.
+    assert sorted(y for ys in drawn.scatter_ys for y in ys) == [
+        1500.0 + 100 * number for number in range(count)
+    ]
+    assert drawn.figsize == tuple(matplotlib.rcParams['figure.figsize'])
+    assert drawn.legend is None
+    assert drawn.x_ticks_shown is rotated
+    assert set(drawn.x_label_rotations) == ({30.0} if rotated else {0.0})
+    assert set(drawn.x_label_alignments) == ({'right'} if rotated else {'center'})

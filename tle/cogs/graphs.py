@@ -8,6 +8,7 @@ from collections.abc import Generator, Sequence
 from typing import Any
 
 import discord
+import matplotlib
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -17,8 +18,9 @@ from matplotlib import (
     dates as mdates,
     lines as mlines,
     patches as patches,
-    pyplot as plt,
 )
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 from matplotlib.ticker import MultipleLocator
 
 from tle import constants
@@ -120,10 +122,10 @@ def nice_sub_type(types: list[str]) -> list[str]:
 
 
 def _plot_rating(
-    plot_data: Generator[tuple[list[int], list[Any]], None, None], mark: str
+    ax: Axes, plot_data: Generator[tuple[list[int], list[Any]], None, None], mark: str
 ) -> None:
     for ratings, when in plot_data:
-        plt.plot(
+        ax.plot(
             when,
             ratings,
             linestyle='-',
@@ -132,10 +134,12 @@ def _plot_rating(
             markerfacecolor='white',
             markeredgewidth=0.5,
         )
-    gc.plot_rating_bg(cf.RATED_RANKS)
+    gc.plot_rating_bg(ax, cf.RATED_RANKS)
 
 
-def _plot_rating_by_date(resp: list[list[cf.RatingChange]], mark: str = 'o') -> None:
+def _plot_rating_by_date(
+    fig: Figure, ax: Axes, resp: list[list[cf.RatingChange]], mark: str = 'o'
+) -> None:
     def gen_plot_data() -> Generator[tuple[list[int], list[dt.datetime]], None, None]:
         for rating_changes in resp:
             ratings: list[int] = []
@@ -147,11 +151,13 @@ def _plot_rating_by_date(resp: list[list[cf.RatingChange]], mark: str = 'o') -> 
                 )
             yield (ratings, times)
 
-    _plot_rating(gen_plot_data(), mark)
-    plt.gcf().autofmt_xdate()
+    _plot_rating(ax, gen_plot_data(), mark)
+    fig.autofmt_xdate()
 
 
-def _plot_rating_by_contest(resp: list[list[cf.RatingChange]], mark: str = 'o') -> None:
+def _plot_rating_by_contest(
+    ax: Axes, resp: list[list[cf.RatingChange]], mark: str = 'o'
+) -> None:
     def gen_plot_data() -> Generator[tuple[list[int], list[int]], None, None]:
         for rating_changes in resp:
             ratings: list[int] = []
@@ -163,7 +169,7 @@ def _plot_rating_by_contest(resp: list[list[cf.RatingChange]], mark: str = 'o') 
                 index += 1
             yield (ratings, indices)
 
-    _plot_rating(gen_plot_data(), mark)
+    _plot_rating(ax, gen_plot_data(), mark)
 
 
 def _classify_submissions(
@@ -178,6 +184,7 @@ def _classify_submissions(
 
 
 def _plot_scatter(
+    ax: Axes,
     regular: list[tuple[dt.datetime, int | None]],
     practice: list[tuple[dt.datetime, int | None]],
     virtual: list[tuple[dt.datetime, int | None]],
@@ -186,7 +193,7 @@ def _plot_scatter(
     for contest in [practice, regular, virtual]:
         if contest:
             times, ratings = zip(*contest, strict=False)
-            plt.scatter(times, ratings, zorder=10, s=point_size)
+            ax.scatter(times, ratings, zorder=10, s=point_size)
 
 
 def _running_mean(x: list[float], bin_size: int) -> list[float]:
@@ -234,6 +241,8 @@ def _get_extremes(
 
 
 def _plot_extreme(
+    fig: Figure,
+    ax: Axes,
     handle: str,
     rating: int,
     packed_contest_subs_problemset: list[
@@ -272,7 +281,7 @@ def _plot_extreme(
     outlinecolor = '#00000022'
 
     def scatter_outline(*args: Any, **kwargs: Any) -> None:
-        plt.scatter(*args, **kwargs)
+        ax.scatter(*args, **kwargs)
         kwargs['zorder'] -= 1
         kwargs['color'] = outlinecolor
         if kwargs['marker'] == '*':
@@ -285,9 +294,8 @@ def _plot_extreme(
             del kwargs['alpha']
         if 'label' in kwargs:
             del kwargs['label']
-        plt.scatter(*args, **kwargs)
+        ax.scatter(*args, **kwargs)
 
-    plt.clf()
     # Every contest may be fully solved, or not solved at all.
     if regular:
         time_scatter, plot_min, plot_max = zip(*regular, strict=False)
@@ -312,7 +320,6 @@ def _plot_extreme(
                 label='Hardest solved',
             )
 
-    ax = plt.gca()
     if solved and unsolved:
         for t, mn, mx in regular:
             ax.add_line(mlines.Line2D((t, t), (mn, mx), color=linecolor))
@@ -338,18 +345,29 @@ def _plot_extreme(
         # The labelled points, given explicitly: there may be none, and then
         # matplotlib would warn about a legend that has only its title.
         handles, _ = ax.get_legend_handles_labels()
-        plt.legend(
+        ax.legend(
             handles=handles,
             title=f'{handle}: {rating}',
-            title_fontsize=plt.rcParams['legend.fontsize'],
+            title_fontsize=matplotlib.rcParams['legend.fontsize'],
             loc='upper left',
         ).set_zorder(20)
-    gc.plot_rating_bg(cf.RATED_RANKS)
-    plt.gcf().autofmt_xdate()
+    gc.plot_rating_bg(ax, cf.RATED_RANKS)
+    fig.autofmt_xdate()
+
+
+def _rotate_x_labels(ax: Axes, rotation: float) -> None:
+    """Turn the x tick labels by ``rotation`` degrees, right-aligned, as
+    ``pyplot.xticks(rotation=..., horizontalalignment='right')`` did."""
+    for label in ax.get_xticklabels():
+        label.set_rotation(rotation)
+        label.set_horizontalalignment('right')
 
 
 def _plot_average(
-    practice: list[tuple[dt.datetime, int | None]], bin_size: int, label: str = ''
+    ax: Axes,
+    practice: list[tuple[dt.datetime, int | None]],
+    bin_size: int,
+    label: str = '',
 ) -> None:
     if len(practice) > bin_size:
         sub_times, ratings = map(list, zip(*practice, strict=False))
@@ -361,7 +379,7 @@ def _plot_average(
         ]
         mean_ratings = _running_mean(ratings, bin_size)
 
-        plt.plot(
+        ax.plot(
             mean_sub_times,
             mean_ratings,
             linestyle='-',
@@ -465,38 +483,40 @@ class Graphs(commands.Cog):
             if not any(resp):
                 raise GraphCogError(NO_PEAKS_MESSAGE)
 
-        plt.clf()
-        plt.axes().set_prop_cycle(gc.rating_color_cycler)
-        if number:
-            _plot_rating_by_contest(resp)
-        else:
-            _plot_rating_by_date(resp)
         current_ratings = [
             rating_changes[-1].newRating if rating_changes else 'Unrated'
             for rating_changes in resp
         ]
-        labels = [
+        labels: list[Any] = [
             gc.StrWrap(f'{handle} ({rating})')
             for handle, rating in zip(handles, current_ratings, strict=False)
         ]
-        plt.legend(
-            labels, bbox_to_anchor=(0, 1, 1, 0), loc='lower left', mode='expand', ncol=2
-        )
 
-        if not zoom:
-            min_rating = 1100
-            max_rating = 1800
-            for rating_changes in resp:
-                for rating in rating_changes:
-                    min_rating = min(min_rating, rating.newRating)
-                    max_rating = max(max_rating, rating.newRating)
-            plt.ylim(min_rating - 100, max_rating + 200)
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.set_prop_cycle(gc.rating_color_cycler)
+            if number:
+                _plot_rating_by_contest(ax, resp)
+            else:
+                _plot_rating_by_date(fig, ax, resp)
+            ax.legend(
+                labels,
+                bbox_to_anchor=(0, 1, 1, 0),
+                loc='lower left',
+                mode='expand',
+                ncol=2,
+            )
 
-        discord_file = gc.get_current_figure_as_file()
+            if not zoom:
+                min_rating = 1100
+                max_rating = 1800
+                for rating_changes in resp:
+                    for rating in rating_changes:
+                        min_rating = min(min_rating, rating.newRating)
+                        max_rating = max(max_rating, rating.newRating)
+                ax.set_ylim(min_rating - 100, max_rating + 200)
+
         embed = discord_common.cf_color_embed(title='Rating graph on Codeforces')
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @plot.command(
         brief='Plot your hardest solved and easiest unsolved problem in each contest',
@@ -572,19 +592,25 @@ class Graphs(commands.Cog):
         rating = max(
             ratingchanges, key=lambda change: change.ratingUpdateTimeSeconds
         ).newRating
-        _plot_extreme(
-            handle, rating, packed_contest_subs_problemset, solved, unsolved, legend
-        )
 
-        discord_file = gc.get_current_figure_as_file()
+        def draw(fig: Figure, ax: Axes) -> None:
+            _plot_extreme(
+                fig,
+                ax,
+                handle,
+                rating,
+                packed_contest_subs_problemset,
+                solved,
+                unsolved,
+                legend,
+            )
+
         embed = discord_common.cf_color_embed(title='Codeforces extremes graph')
         if left_out == 1:
             embed.description = EXTREMES_LEFT_OUT_ONE_NOTE
         elif left_out:
             embed.description = EXTREMES_LEFT_OUT_NOTE.format(count=left_out)
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @plot.command(
         brief='Plot how many problems of each rating you have solved',
@@ -615,9 +641,6 @@ class Graphs(commands.Cog):
         if not any(all_solved_subs):
             raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
-        plt.clf()
-        plt.xlabel('Problem rating')
-        plt.ylabel('Number solved')
         if len(handles) == 1:
             # Display solved problem separately by type for a single user.
             handle, solved_by_type = (
@@ -640,13 +663,15 @@ class Graphs(commands.Cog):
             hist_bins = list(
                 range(filt.rlo - step // 2, filt.rhi + step // 2 + 1, step)
             )
-            plt.hist(all_ratings, stacked=True, bins=hist_bins, label=labels)
             total = sum(map(len, all_ratings))
-            plt.legend(
-                title=f'{handle}: {total}',
-                title_fontsize=plt.rcParams['legend.fontsize'],
-                loc='upper right',
-            )
+
+            def draw_bars(ax: Axes) -> None:
+                ax.hist(all_ratings, stacked=True, bins=hist_bins, label=labels)
+                ax.legend(
+                    title=f'{handle}: {total}',
+                    title_fontsize=matplotlib.rcParams['legend.fontsize'],
+                    loc='upper right',
+                )
 
         else:
             all_ratings = [
@@ -662,16 +687,20 @@ class Graphs(commands.Cog):
             hist_bins = list(
                 range(filt.rlo - step // 2, filt.rhi + step // 2 + 1, step)
             )
-            plt.hist(all_ratings, bins=hist_bins)
-            plt.legend(labels, loc='upper right')
 
-        discord_file = gc.get_current_figure_as_file()
+            def draw_bars(ax: Axes) -> None:
+                ax.hist(all_ratings, bins=hist_bins)
+                ax.legend(labels, loc='upper right')
+
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.set_xlabel('Problem rating')
+            ax.set_ylabel('Number solved')
+            draw_bars(ax)
+
         embed = discord_common.cf_color_embed(
             title='Histogram of problems solved on Codeforces'
         )
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @plot.command(
         brief='Plot how many problems you have solved over time',
@@ -712,9 +741,6 @@ class Graphs(commands.Cog):
         if not any(all_solved_subs):
             raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
-        plt.clf()
-        plt.xlabel('Time')
-        plt.ylabel('Number solved')
         if len(handles) == 1:
             handle, solved_by_type = (
                 handles[0],
@@ -740,19 +766,21 @@ class Graphs(commands.Cog):
                 dt.datetime.fromtimestamp(filt.dhi),
             ).date()
             phase_cnt = math.ceil((dhi - dlo) / phase_time)
-            plt.hist(
-                all_times,
-                stacked=True,
-                label=labels,
-                range=(dhi - phase_cnt * phase_time, dhi),
-                bins=min(40, phase_cnt),
-            )
-
             total = sum(map(len, all_times))
-            plt.legend(
-                title=f'{handle}: {total}',
-                title_fontsize=plt.rcParams['legend.fontsize'],
-            )
+
+            def draw_bars(ax: Axes) -> None:
+                ax.hist(
+                    all_times,
+                    stacked=True,
+                    label=labels,
+                    range=(dhi - phase_cnt * phase_time, dhi),
+                    bins=min(40, phase_cnt),
+                )
+                ax.legend(
+                    title=f'{handle}: {total}',
+                    title_fontsize=matplotlib.rcParams['legend.fontsize'],
+                )
+
         else:
             all_times = [
                 [
@@ -774,28 +802,31 @@ class Graphs(commands.Cog):
                 dt.datetime.fromtimestamp(filt.dhi),
             ).date()
             phase_cnt = math.ceil((dhi - dlo) / phase_time)
-            plt.hist(
-                all_times,
-                range=(dhi - phase_cnt * phase_time, dhi),
-                bins=min(40 // len(handles), phase_cnt),
-            )
-            plt.legend(labels)
 
-        # NOTE: In case of nested list, matplotlib decides type using 1st sublist,
-        # it assumes float when 1st sublist is empty.
-        # Hence explicitly assigning locator and formatter is must here.
-        locator = mdates.AutoDateLocator()
-        plt.gca().xaxis.set_major_locator(locator)
-        plt.gca().xaxis.set_major_formatter(mdates.AutoDateFormatter(locator))
+            def draw_bars(ax: Axes) -> None:
+                ax.hist(
+                    all_times,
+                    range=(dhi - phase_cnt * phase_time, dhi),
+                    bins=min(40 // len(handles), phase_cnt),
+                )
+                ax.legend(labels)
 
-        plt.gcf().autofmt_xdate()
-        discord_file = gc.get_current_figure_as_file()
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.set_xlabel('Time')
+            ax.set_ylabel('Number solved')
+            draw_bars(ax)
+            # NOTE: In case of nested list, matplotlib decides type using 1st
+            # sublist, it assumes float when 1st sublist is empty.
+            # Hence explicitly assigning locator and formatter is must here.
+            locator = mdates.AutoDateLocator()
+            ax.xaxis.set_major_locator(locator)
+            ax.xaxis.set_major_formatter(mdates.AutoDateFormatter(locator))
+            fig.autofmt_xdate()
+
         embed = discord_common.cf_color_embed(
             title='Histogram of number of solved problems over time'
         )
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @plot.command(
         brief='Plot the running total of problems you have solved over time',
@@ -824,36 +855,29 @@ class Graphs(commands.Cog):
         if not any(all_solved_subs):
             raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
-        plt.clf()
-        plt.xlabel('Time')
-        plt.ylabel('Cumulative solve count')
-
         all_times = [
             [dt.datetime.fromtimestamp(sub.creationTimeSeconds) for sub in solved_subs]
             for solved_subs in all_solved_subs
         ]
-        for times in all_times:
-            cumulative_solve_count = list(range(1, len(times) + 1)) + [len(times)]
-            timestretched = times + [
-                min(dt.datetime.now(), dt.datetime.fromtimestamp(filt.dhi))
-            ]
-            plt.plot(timestretched, cumulative_solve_count)
-
+        end = min(dt.datetime.now(), dt.datetime.fromtimestamp(filt.dhi))
         labels = [
             gc.StrWrap(f'{handle}: {len(times)}')
             for handle, times in zip(handles, all_times, strict=False)
         ]
 
-        plt.legend(labels)
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.set_xlabel('Time')
+            ax.set_ylabel('Cumulative solve count')
+            for times in all_times:
+                cumulative_solve_count = list(range(1, len(times) + 1)) + [len(times)]
+                ax.plot(times + [end], cumulative_solve_count)
+            ax.legend(labels)
+            fig.autofmt_xdate()
 
-        plt.gcf().autofmt_xdate()
-        discord_file = gc.get_current_figure_as_file()
         embed = discord_common.cf_color_embed(
             title='Curve of number of solved problems over time'
         )
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @plot.command(
         brief='Plot the problems you solved by rating and date, over your rating graph',
@@ -920,8 +944,6 @@ class Graphs(commands.Cog):
         practice = extract_time_and_rating(solved_by_type['PRACTICE'])
         virtual = extract_time_and_rating(solved_by_type['VIRTUAL'])
 
-        plt.clf()
-        _plot_scatter(regular, practice, virtual, point_size)
         labels = []
         if practice:
             labels.append('Practice')
@@ -929,28 +951,28 @@ class Graphs(commands.Cog):
             labels.append('Regular')
         if virtual:
             labels.append('Virtual')
-        if legend:
-            plt.legend(
-                labels,
-                bbox_to_anchor=(0, 1, 1, 0),
-                loc='lower left',
-                mode='expand',
-                ncol=3,
-            )
-        _plot_average(practice, bin_size)
-        _plot_rating_by_date(rating_resp, mark='')
 
-        # zoom
-        ymin, ymax = plt.gca().get_ylim()
-        plt.ylim(max(ymin, filt.rlo - 100), min(ymax, filt.rhi + 100))
+        def draw(fig: Figure, ax: Axes) -> None:
+            _plot_scatter(ax, regular, practice, virtual, point_size)
+            if legend:
+                ax.legend(
+                    labels,
+                    bbox_to_anchor=(0, 1, 1, 0),
+                    loc='lower left',
+                    mode='expand',
+                    ncol=3,
+                )
+            _plot_average(ax, practice, bin_size)
+            _plot_rating_by_date(fig, ax, rating_resp, mark='')
 
-        discord_file = gc.get_current_figure_as_file()
+            # zoom
+            ymin, ymax = ax.get_ylim()
+            ax.set_ylim(max(ymin, filt.rlo - 100), min(ymax, filt.rhi + 100))
+
         embed = discord_common.cf_color_embed(
             title=f'Rating vs solved problem rating for {markdown.escape(handle)}'
         )
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     async def _rating_hist(
         self,
@@ -1004,30 +1026,23 @@ class Graphs(commands.Cog):
         colors = colors[left : right + 1]
         height = height[left : right + 1]
 
-        plt.clf()
-        fig = plt.figure(figsize=(15, 5))
-
-        plt.xticks(rotation=45)
-        plt.xlim(left * binsize - binsize // 2, right * binsize + binsize // 2)
-        plt.bar(
-            x,
-            height,
-            binsize * 0.9,
-            color=colors,
-            linewidth=0,
-            tick_label=label,
-            log=(mode == 'log'),
-        )
-        plt.xlabel('Rating')
-        plt.ylabel('Number of users')
-
-        discord_file = gc.get_current_figure_as_file()
-        plt.close(fig)
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.set_xlim(left * binsize - binsize // 2, right * binsize + binsize // 2)
+            ax.bar(
+                x,
+                height,
+                binsize * 0.9,
+                color=colors,
+                linewidth=0,
+                tick_label=label,
+                log=(mode == 'log'),
+            )
+            ax.tick_params(axis='x', labelrotation=45)
+            ax.set_xlabel('Rating')
+            ax.set_ylabel('Number of users')
 
         embed = discord_common.cf_color_embed(title=title)
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed, figsize=(15, 5))
 
     @plot.command(brief="Plot the rating distribution of this server's members")
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
@@ -1174,28 +1189,6 @@ class Graphs(commands.Cog):
                 cent = 100 * ix / len(ratings)
                 users_to_mark[info.handle] = info.rating, cent
 
-        # Plot
-        plt.clf()
-        fig, ax = plt.subplots(1)
-        ax.plot(ratings, perc, color='#00000099')
-
-        plt.xlabel('Rating')
-        plt.ylabel('Percentile')
-
-        for pos in ['right', 'top', 'bottom', 'left']:
-            ax.spines[pos].set_visible(False)
-        ax.tick_params(axis='both', which='both', length=0)
-
-        # Color intervals by rank
-        for interval, color in zip(intervals, colors, strict=False):
-            alpha = '99'
-            left, right = interval
-            col = color + alpha
-            rect = patches.Rectangle(
-                (left, -50), right - left, 200, edgecolor='none', facecolor=col
-            )
-            ax.add_patch(rect)
-
         if users_to_mark:
             ymin: float = min(point[1] for point in users_to_mark.values())
             ymax: float = max(point[1] for point in users_to_mark.values())
@@ -1218,52 +1211,63 @@ class Graphs(commands.Cog):
         else:
             xmin, xmax = float(ratings[0]), float(ratings[-1])
 
-        plt.xlim(xmin, xmax)
-        plt.ylim(ymin, ymax)
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.plot(ratings, perc, color='#00000099')
 
-        # Mark users in plot
-        for user, point in users_to_mark.items():
-            astr = f'{user} ({round(point[1], 2)})' if exact else user
-            apos = (
-                ('left', 'top')
-                if point[0] <= (xmax + xmin) // 2
-                else ('right', 'bottom')
-            )
-            plt.annotate(
-                astr,
-                xy=point,
-                xytext=(0, 0),
-                textcoords='offset points',
-                ha=apos[0],
-                va=apos[1],
-            )
-            plt.plot(
-                *point, marker='o', markersize=5, color='red', markeredgecolor='darkred'
-            )
+            ax.set_xlabel('Rating')
+            ax.set_ylabel('Percentile')
 
-        # Draw tick lines
-        linecolor = '#00000022'
-        inf = 10000
+            for pos in ['right', 'top', 'bottom', 'left']:
+                ax.spines[pos].set_visible(False)
+            ax.tick_params(axis='both', which='both', length=0)
 
-        def horz_line(y: float) -> None:
-            line = mlines.Line2D([-inf, inf], [y, y], color=linecolor)
-            ax.add_line(line)
+            # Color intervals by rank
+            for interval, color in zip(intervals, colors, strict=False):
+                alpha = '99'
+                left, right = interval
+                col = color + alpha
+                rect = patches.Rectangle(
+                    (left, -50), right - left, 200, edgecolor='none', facecolor=col
+                )
+                ax.add_patch(rect)
 
-        def vert_line(x: float) -> None:
-            line = mlines.Line2D([x, x], [-inf, inf], color=linecolor)
-            ax.add_line(line)
+            ax.set_xlim(xmin, xmax)
+            ax.set_ylim(ymin, ymax)
 
-        for y in ax.get_yticks():
-            horz_line(y)
-        for x in ax.get_xticks():
-            vert_line(x)
+            # Mark users in plot
+            for user, point in users_to_mark.items():
+                astr = f'{user} ({round(point[1], 2)})' if exact else user
+                apos = (
+                    ('left', 'top')
+                    if point[0] <= (xmax + xmin) // 2
+                    else ('right', 'bottom')
+                )
+                ax.annotate(
+                    astr,
+                    xy=point,
+                    xytext=(0, 0),
+                    textcoords='offset points',
+                    ha=apos[0],
+                    va=apos[1],
+                )
+                ax.plot(
+                    *point,
+                    marker='o',
+                    markersize=5,
+                    color='red',
+                    markeredgecolor='darkred',
+                )
 
-        # Discord stuff
-        discord_file = gc.get_current_figure_as_file()
+            # Draw tick lines
+            linecolor = '#00000022'
+            inf = 10000
+            for y in ax.get_yticks():
+                ax.add_line(mlines.Line2D([-inf, inf], [y, y], color=linecolor))
+            for x in ax.get_xticks():
+                ax.add_line(mlines.Line2D([x, x], [-inf, inf], color=linecolor))
+
         embed = discord_common.cf_color_embed(title='Rating/percentile relationship')
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @plot.command(
         brief='Plot how hard the gitgud problems you solved were',
@@ -1298,18 +1302,15 @@ class Graphs(commands.Cog):
             for member, delta in zip(members, deltas, strict=False)
         ]
 
-        plt.clf()
-        plt.margins(x=0)
-        plt.hist(deltas, bins=hist_bins, rwidth=1)
-        plt.xlabel('Problem delta')
-        plt.ylabel('Number solved')
-        plt.legend(labels, prop=gc.fontprop)
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.margins(x=0)
+            ax.hist(deltas, bins=hist_bins, rwidth=1)
+            ax.set_xlabel('Problem delta')
+            ax.set_ylabel('Number solved')
+            ax.legend(labels, prop=gc.fontprop)
 
-        discord_file = gc.get_current_figure_as_file()
         embed = discord_common.cf_color_embed(title='Histogram of gudgitting')
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @plot.command(
         brief="Plot this server's members by country, or their ratings by country",
@@ -1344,33 +1345,35 @@ class Graphs(commands.Cog):
                 raise GraphCogError(NO_COUNTRIES_MESSAGE)
             # list because seaborn complains for tuple.
             country_list, counts = map(list, zip(*counter.most_common(), strict=False))
-            plt.clf()
-            fig = plt.figure(figsize=(15, 5))
-            with sns.axes_style(rc={'xtick.bottom': True}):
-                sns.barplot(x=country_list, y=counts)
 
-            # Show counts on top of bars.
-            ax = plt.gca()
-            for p in ax.patches:
-                x = p.get_x() + p.get_width() / 2
-                y = p.get_y() + p.get_height() + 0.5
-                ax.text(
-                    x,
-                    y,
-                    int(p.get_height()),
-                    horizontalalignment='center',
-                    color='#30304f',
-                    fontsize='x-small',
+            def draw(fig: Figure, ax: Axes) -> None:
+                sns.barplot(x=country_list, y=counts, ax=ax)
+
+                # Show counts on top of bars.
+                for p in ax.patches:
+                    assert isinstance(p, patches.Rectangle)
+                    x = p.get_x() + p.get_width() / 2
+                    y = p.get_y() + p.get_height() + 0.5
+                    ax.text(
+                        x,
+                        y,
+                        str(int(p.get_height())),
+                        horizontalalignment='center',
+                        color='#30304f',
+                        fontsize='x-small',
+                    )
+
+                _rotate_x_labels(ax, 40)
+                ax.tick_params(
+                    axis='x',
+                    bottom=True,
+                    length=4,
+                    color=ax.spines['bottom'].get_edgecolor(),
                 )
+                ax.set_xlabel('Country')
+                ax.set_ylabel('Number of members')
 
-            plt.xticks(rotation=40, horizontalalignment='right')
-            ax.tick_params(
-                axis='x', length=4, color=ax.spines['bottom'].get_edgecolor()
-            )
-            plt.xlabel('Country')
-            plt.ylabel('Number of members')
-            discord_file = gc.get_current_figure_as_file()
-            plt.close(fig)
+            figsize: tuple[float, float] | None = (15, 5)
             embed = discord_common.cf_color_embed(
                 title='Distribution of server members by country'
             )
@@ -1396,8 +1399,8 @@ class Graphs(commands.Cog):
                 key=lambda c: counter[c],
                 reverse=True,
             )
-            plt.clf()
-            if len(column_order) <= 5:
+
+            def draw(fig: Figure, ax: Axes) -> None:
                 sns.swarmplot(
                     x='Country',
                     y='Rating',
@@ -1405,32 +1408,28 @@ class Graphs(commands.Cog):
                     data=df,
                     order=column_order,
                     palette=color_map,
+                    ax=ax,
                 )
-            else:
-                # Add ticks and rotate tick labels to avoid overlap.
-                with sns.axes_style(rc={'xtick.bottom': True}):
-                    sns.swarmplot(
-                        x='Country',
-                        y='Rating',
-                        hue='Rating',
-                        data=df,
-                        order=column_order,
-                        palette=color_map,
+                if len(column_order) > 5:
+                    # Add ticks and rotate tick labels to avoid overlap.
+                    _rotate_x_labels(ax, 30)
+                    ax.tick_params(
+                        axis='x',
+                        bottom=True,
+                        color=ax.spines['bottom'].get_edgecolor(),
                     )
-                plt.xticks(rotation=30, horizontalalignment='right')
-                ax = plt.gca()
-                ax.tick_params(axis='x', color=ax.spines['bottom'].get_edgecolor())
-            plt.legend().remove()
-            plt.xlabel('Country')
-            plt.ylabel('Rating')
-            discord_file = gc.get_current_figure_as_file()
+                legend = ax.get_legend()
+                if legend is not None:
+                    legend.remove()
+                ax.set_xlabel('Country')
+                ax.set_ylabel('Rating')
+
+            figsize = None
             embed = discord_common.cf_color_embed(
                 title='Rating distribution of server members by country'
             )
 
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed, figsize=figsize)
 
     @plot.command(
         brief="Plot a contest's rating changes against rank",
@@ -1522,36 +1521,31 @@ class Graphs(commands.Cog):
 
         title = rating_changes[0].contestName
 
-        plt.clf()
-        fig = plt.figure(figsize=(12, 8))
-        plt.title(title)
-        plt.xlabel('Rank')
-        plt.ylabel('Rating Changes')
-
         mark_size = 2e4 / len(ranks)
-        plt.xlim(xmin - xmargin, xmax + xmargin)
-        plt.ylim(ymin - ymargin, ymax + ymargin)
-        plt.scatter(ranks, delta, s=mark_size, c=color)
 
-        for handle, point in users_to_mark.items():
-            plt.annotate(
-                handle,
-                xy=point,
-                xytext=(0, 0),
-                textcoords='offset points',
-                ha='left',
-                va='bottom',
-                fontsize='large',
-            )
-            plt.plot(*point, marker='o', markersize=5, color='black')
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.set_title(title)
+            ax.set_xlabel('Rank')
+            ax.set_ylabel('Rating Changes')
 
-        discord_file = gc.get_current_figure_as_file()
-        plt.close(fig)
+            ax.set_xlim(xmin - xmargin, xmax + xmargin)
+            ax.set_ylim(ymin - ymargin, ymax + ymargin)
+            ax.scatter(ranks, delta, s=mark_size, c=color)
+
+            for handle, point in users_to_mark.items():
+                ax.annotate(
+                    handle,
+                    xy=point,
+                    xytext=(0, 0),
+                    textcoords='offset points',
+                    ha='left',
+                    va='bottom',
+                    fontsize='large',
+                )
+                ax.plot(*point, marker='o', markersize=5, color='black')
 
         embed = discord_common.cf_color_embed(title=title)
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed, figsize=(12, 8))
 
     @plot.command(
         brief='Plot how long you take to solve problems of each rating in contests',
@@ -1603,12 +1597,9 @@ class Graphs(commands.Cog):
         if not any(all_solved_subs):
             raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
-        plt.clf()
-        plt.xlabel('Rating')
-        plt.ylabel('Minutes spent')
-
         max_time: float = 0  # for ylim
-        lines: list[mlines.Line2D] = []  # each handle's, for the legend
+        # Each handle's average line, and its solves if +scatter.
+        curves: list[tuple[list[int | None], list[float], list[list[float]]]] = []
 
         for submissions in all_solved_subs:
             scatter_points: list[list[float]] = []  # only matters if +scatter
@@ -1663,36 +1654,41 @@ class Graphs(commands.Cog):
             ys = [avg_by_rating[rating] for rating in xs]
 
             max_time = max(max_time, max(ys, default=0))
-            (line,) = plt.plot(xs, ys)
-            lines.append(line)
-            # Filters that leave no solve leave nothing to scatter. The points
-            # take their handle's colour, and the legend names only the lines.
-            if add_scatter and scatter_points:
-                plt.scatter(
-                    *zip(*scatter_points, strict=False),
-                    s=point_size,
-                    color=line.get_color(),
-                )
+            curves.append((xs, ys, scatter_points))
 
         labels = [gc.StrWrap(handle) for handle in handles]
-        plt.legend(lines, labels)
-        plt.ylim(0, max_time + 5)
 
-        # make xticks divisible by 100
-        ticks = plt.gca().get_xticks()
-        base = ticks[1] - ticks[0]
-        plt.gca().get_xaxis().set_major_locator(
-            MultipleLocator(base=max(base // 100 * 100, 100))
-        )
-        discord_file = gc.get_current_figure_as_file()
+        def draw(fig: Figure, ax: Axes) -> None:
+            ax.set_xlabel('Rating')
+            ax.set_ylabel('Minutes spent')
+            lines: list[mlines.Line2D] = []  # each handle's, for the legend
+            for xs, ys, scatter_points in curves:
+                (line,) = ax.plot(xs, ys)
+                lines.append(line)
+                # Filters that leave no solve leave nothing to scatter. The
+                # points take their handle's colour, and the legend names only
+                # the lines.
+                if add_scatter and scatter_points:
+                    ax.scatter(
+                        *zip(*scatter_points, strict=False),
+                        s=point_size,
+                        color=line.get_color(),
+                    )
+            ax.legend(lines, labels)
+            ax.set_ylim(0, max_time + 5)
+
+            # make xticks divisible by 100
+            ticks = ax.get_xticks()
+            base = ticks[1] - ticks[0]
+            ax.xaxis.set_major_locator(
+                MultipleLocator(base=max(base // 100 * 100, 100))
+            )
+
         title = (
             f'Plot of {"median" if use_median else "average"} time spent on a problem'
         )
         embed = discord_common.cf_color_embed(title=title)
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @discord_common.send_error_if(
         GraphCogError, cf_common.ResolveHandleError, cf_common.FilterError
