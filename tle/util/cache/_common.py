@@ -1,3 +1,5 @@
+import asyncio
+
 from aiocache import cached
 from discord.ext import commands
 
@@ -19,4 +21,10 @@ class CacheError(commands.CommandError):
 async def getUsersEffectiveRating(*, activeOnly: bool | None = None) -> dict[str, int]:
     """Returns a mapping from user handles to their effective rating."""
     ratedList = await cf.user.ratedList(activeOnly=activeOnly)
-    return {user.handle: user.effective_rating for user in ratedList}
+    # Hundreds of thousands of users: built on the loop, it would hold up
+    # every command meanwhile.
+    return await asyncio.to_thread(_effective_ratings, ratedList)
+
+
+def _effective_ratings(users: list[cf.User]) -> dict[str, int]:
+    return {user.handle: user.effective_rating for user in users}

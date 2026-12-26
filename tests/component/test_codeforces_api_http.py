@@ -7,10 +7,15 @@ out fails at once, without reaching the server: a real timeout is a real wait.
 """
 
 import asyncio
+import gc
+import inspect
 import json
 import logging
 import os
+import threading
 import time
+import traceback
+import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
@@ -26,6 +31,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from tests.waiting import until_set
 from tle.util import codeforces_api as cf
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / 'fixtures' / 'cf_api_responses'
@@ -724,6 +730,512 @@ class TestTransientAnswers:
         )
         assert posted(logs) == []
         assert outage.told == [('answered', 'contest.ratingChanges')]
+
+
+# --- Large answers: decoded, and their results built, off the event loop ---
+
+
+def rated_users(count: int) -> list[dict[str, Any]]:
+    """A user.ratedList result of ``count`` users."""
+    return [
+        {
+            'handle': f'user{number:05}',
+            'rating': 1500 + number,
+            'titlePhoto': f'https://userpic.codeforces.org/no-title-{number}.jpg',
+        }
+        for number in range(count)
+    ]
+
+
+# Over _THREAD_PARSE_BYTES as JSON, and well under it.
+MANY_USERS = rated_users(800)
+FEW_USERS = rated_users(3)
+
+
+def answer_body(result: Any) -> dict[str, Any]:
+    return {'status': 'OK', 'result': result}
+
+
+def many(items: list[Any]) -> list[Any]:
+    """``items`` repeated past _THREAD_PARSE_BYTES as JSON, each a copy of
+    its own: the builds change what they build from."""
+    copies = cf._THREAD_PARSE_BYTES // len(json.dumps(items)) + 1
+    repeated: list[Any] = json.loads(json.dumps(items * copies))
+    return repeated
+
+
+def large_standings() -> dict[str, Any]:
+    standings = fixture('contest_standings.json')
+    return {**standings, 'rows': many(standings['rows'])}
+
+
+def large_problemset() -> dict[str, Any]:
+    problems = fixture('contest_standings.json')['problems']
+    return {
+        'problems': many(problems),
+        'problemStatistics': many([{'contestId': 1, 'index': 'A', 'solvedCount': 5}]),
+    }
+
+
+class Tracked(dict[str, Any]):
+    """A decoded JSON object a weak reference can follow."""
+
+
+class Broken(KeyError):
+    """A build's error a weak reference can follow."""
+
+
+class Threads:
+    """Whether each decode and each build of a user list ran on the event
+    loop's thread, and whether each decode was a piece at a time."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.loop_thread = threading.get_ident()
+        self.decoded: list[bool] = []
+        self.object_at_a_time: list[bool] = []
+        self.built: list[bool] = []
+        decode, build = cf._decode, cf._parse_users
+
+        def decoded(
+            body: bytes, encoding: str, *, object_at_a_time: bool = False
+        ) -> Any:
+            self.decoded.append(threading.get_ident() == self.loop_thread)
+            self.object_at_a_time.append(object_at_a_time)
+            return decode(body, encoding, object_at_a_time=object_at_a_time)
+
+        def built(result: list[dict[str, Any]]) -> list[cf.User]:
+            self.built.append(threading.get_ident() == self.loop_thread)
+            return build(result)
+
+        monkeypatch.setattr(cf, '_decode', decoded)
+        monkeypatch.setattr(cf, '_parse_users', built)
+
+
+@pytest.fixture
+def threads(monkeypatch: pytest.MonkeyPatch) -> Threads:
+    return Threads(monkeypatch)
+
+
+class TestLargeAnswers:
+    def test_the_users_are_on_either_side_of_the_threshold(self) -> None:
+        assert cf._THREAD_PARSE_BYTES == 64 * 1024
+        assert len(json.dumps(answer_body(MANY_USERS))) > cf._THREAD_PARSE_BYTES
+        assert len(json.dumps(answer_body(FEW_USERS))) < cf._THREAD_PARSE_BYTES
+
+    async def test_a_large_answer_is_decoded_and_built_off_the_loop(
+        self, codeforces: FakeCodeforces, threads: Threads
+    ) -> None:
+        codeforces.script(answer(MANY_USERS))
+
+        users = await cf.user.ratedList()
+
+        assert threads.decoded == [False]
+        assert threads.object_at_a_time == [True]
+        assert threads.built == [False]
+        assert len(users) == len(MANY_USERS)
+        assert users[-1].handle == 'user00799'
+        assert users[-1].rating == 1500 + 799
+
+    async def test_a_large_answer_comes_back_to_python_at_each_user(
+        self, codeforces: FakeCodeforces, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Where the thread can let the loop run.
+        made: list[bool] = []
+        object_of = cf._object_of
+
+        def counted(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            made.append(threading.get_ident() == loop_thread)
+            return object_of(pairs)
+
+        loop_thread = threading.get_ident()
+        monkeypatch.setattr(cf, '_object_of', counted)
+        codeforces.script(answer(MANY_USERS))
+
+        users = await cf.user.ratedList()
+
+        assert len(users) == len(MANY_USERS)
+        # Each user's, and the answer's, all in the thread.
+        assert made == [False] * (len(MANY_USERS) + 1)
+
+    def test_each_object_is_made_by_a_python_function(self) -> None:
+        # A C callable, such as dict itself, would keep the interpreter's lock
+        # for the whole decode, and the loop would wait for it again.
+        assert inspect.isfunction(cf._object_of)
+
+    @pytest.mark.parametrize(
+        'result',
+        [
+            pytest.param(lambda: MANY_USERS, id='users'),
+            pytest.param(large_standings, id='standings'),
+            pytest.param(
+                lambda: [[1, {'a': None}], 'x', {'b': [2.5]}] * 3000, id='mixed'
+            ),
+        ],
+    )
+    def test_decoding_an_object_at_a_time_gives_what_json_loads_gives(
+        self, result: Callable[[], Any]
+    ) -> None:
+        body = json.dumps(answer_body(result())).encode()
+
+        decoded = cf._decode(body, 'utf-8', object_at_a_time=True)
+
+        assert decoded == json.loads(body)
+        assert decoded == cf._decode(body, 'utf-8')
+
+    async def test_a_small_answer_is_decoded_and_built_on_the_loop(
+        self, codeforces: FakeCodeforces, threads: Threads
+    ) -> None:
+        codeforces.script(answer(FEW_USERS))
+
+        users = await cf.user.ratedList()
+
+        assert threads.decoded == [True]
+        assert threads.object_at_a_time == [False]
+        assert threads.built == [True]
+        assert [user.handle for user in users] == [
+            'user00000',
+            'user00001',
+            'user00002',
+        ]
+
+    async def test_the_loop_runs_while_a_large_answer_is_decoded(
+        self, codeforces: FakeCodeforces, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        decoding, go_on = threading.Event(), threading.Event()
+        decode = cf._decode
+
+        def held(body: bytes, encoding: str, **kwargs: Any) -> Any:
+            decoding.set()
+            assert go_on.wait(10)
+            return decode(body, encoding, **kwargs)
+
+        monkeypatch.setattr(cf, '_decode', held)
+        codeforces.script(answer(MANY_USERS))
+
+        call = asyncio.ensure_future(cf.user.ratedList())
+        try:
+            await until_set(decoding, call)
+            # The loop still answers while the decode is held.
+            await asyncio.sleep(0)
+            assert not call.done()
+        finally:  # else the thread stays held after a failure
+            go_on.set()
+
+        assert len(await call) == len(MANY_USERS)
+
+    async def test_a_large_broken_answer_is_retried(
+        self, codeforces: FakeCodeforces, logs: pytest.LogCaptureFixture
+    ) -> None:
+        body = json.dumps(answer_body(MANY_USERS)).encode()[:-3]
+        codeforces.script(
+            web.Response(body=body, content_type='application/json'), answer([])
+        )
+
+        assert await cf.user.ratedList() == []
+
+        assert len(codeforces.requests) == 2
+        assert 'Request to CF API user.ratedList failed: HTTP 200 without JSON' in (
+            lines(logs, logging.INFO)
+        )
+
+    @pytest.mark.parametrize('users', [MANY_USERS, FEW_USERS], ids=['large', 'small'])
+    async def test_a_result_that_fails_to_build_is_raised_once_answered(
+        self,
+        codeforces: FakeCodeforces,
+        monkeypatch: pytest.MonkeyPatch,
+        outage: Outage,
+        users: list[dict[str, Any]],
+    ) -> None:
+        def broken(result: list[dict[str, Any]]) -> list[cf.User]:
+            raise KeyError('handle')
+
+        monkeypatch.setattr(cf, '_parse_users', broken)
+        codeforces.script(answer(users))
+
+        with pytest.raises(KeyError):
+            await cf.user.ratedList()
+
+        assert len(codeforces.requests) == 1
+        assert outage.told == [('answered', 'user.ratedList')]
+
+    @pytest.mark.parametrize('users', [MANY_USERS, FEW_USERS], ids=['large', 'small'])
+    async def test_a_result_that_fails_to_build_keeps_none_of_the_answer(
+        self,
+        codeforces: FakeCodeforces,
+        monkeypatch: pytest.MonkeyPatch,
+        users: list[dict[str, Any]],
+    ) -> None:
+        # Else the error keeps it, through its frames, to be freed on the loop
+        # once a garbage collection finds the error.
+        made: list[weakref.ref[Tracked]] = []
+
+        def tracked(pairs: list[tuple[str, Any]]) -> Tracked:
+            made.append(weakref.ref(decoded := Tracked(pairs)))
+            return decoded
+
+        def loads(text: str, **kwargs: Any) -> Any:
+            return json.loads(text, object_pairs_hook=tracked)
+
+        def field(user: dict[str, Any], name: str) -> Any:
+            return user[name]
+
+        def handle_of(result: list[dict[str, Any]]) -> str:
+            try:
+                return str(field(result[-1], 'no such field'))
+            except KeyError:  # whose frames hold a user too
+                raise Broken('handle') from None
+
+        def broken(result: list[dict[str, Any]]) -> list[cf.User]:
+            handle_of(result)
+            return []
+
+        monkeypatch.setattr(cf, 'json', SimpleNamespace(loads=loads))
+        monkeypatch.setattr(cf, '_parse_users', broken)
+        codeforces.script(answer(users))
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            with pytest.raises(Broken) as raised:
+                await cf.user.ratedList()
+
+            assert len(made) == len(users) + 1
+            # While the error is still held.
+            assert [ref for ref in made if ref() is not None] == []
+            # And its traceback still shows where it was raised.
+            frames = traceback.extract_tb(raised.value.__traceback__)
+            assert [frame.name for frame in frames][-2:] == ['broken', 'handle_of']
+            # Nothing it holds holds it, so it goes, with the body its frames
+            # hold, once dropped: from a thread, once the worker lets go of
+            # its finished work, a moment after the loop has the result.
+            error = weakref.ref(raised.value)
+            del raised
+            deadline = time.monotonic() + 10
+            while error() is not None and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert error() is None
+        finally:
+            if collecting:
+                gc.enable()
+
+    def test_a_build_failure_lets_go_of_the_error_once_taken(self) -> None:
+        # A task can keep the wrapper a while, in a cycle through a frame its
+        # traceback holds.
+        try:
+            try:
+                raise KeyError('handle')
+            except KeyError as e:
+                raise cf._BuildFailed(e) from None
+        except cf._BuildFailed as caught:
+            failed = caught
+
+        error = failed.take()
+
+        assert repr(error) == "KeyError('handle')"
+        assert failed.error is None
+        assert failed.__context__ is None
+        assert failed.args == ()
+
+    async def test_a_refusal_is_not_built(
+        self, codeforces: FakeCodeforces, threads: Threads
+    ) -> None:
+        codeforces.script(refusal('activeOnly: Field should be boolean'))
+
+        with pytest.raises(cf.TrueApiError):
+            await cf.user.ratedList()
+
+        assert threads.decoded == [True]
+        assert threads.built == []
+
+    @pytest.mark.parametrize('users', [MANY_USERS, FEW_USERS], ids=['large', 'small'])
+    @pytest.mark.parametrize(
+        'content_type',
+        [
+            'application/json',
+            'application/json; charset=utf-16',
+            'application/json; charset=latin-1',
+            'application/x+json',
+        ],
+    )
+    async def test_a_json_type_is_decoded_in_its_charset(
+        self,
+        codeforces: FakeCodeforces,
+        content_type: str,
+        users: list[dict[str, Any]],
+    ) -> None:
+        charset = content_type.partition('charset=')[2] or 'utf-8'
+        named = [{**user, 'firstName': 'Zo\u00eb'} for user in users]
+        body = json.dumps(answer_body(named), ensure_ascii=False).encode(charset)
+        codeforces.script(
+            web.Response(body=body, headers={'Content-Type': content_type})
+        )
+
+        found = await cf.user.ratedList()
+
+        assert len(found) == len(users)
+        assert {user.firstName for user in found} == {'Zo\u00eb'}
+
+    @pytest.mark.parametrize('users', [MANY_USERS, FEW_USERS], ids=['large', 'small'])
+    async def test_an_unknown_charset_is_read_as_utf_8(
+        self, codeforces: FakeCodeforces, users: list[dict[str, Any]]
+    ) -> None:
+        # As aiohttp reads JSON whose charset it doesn't know.
+        body = json.dumps(answer_body(users)).encode()
+        codeforces.script(
+            web.Response(
+                body=body,
+                headers={'Content-Type': 'application/json; charset=no-such-codec'},
+            )
+        )
+
+        assert len(await cf.user.ratedList()) == len(users)
+
+    @pytest.mark.parametrize('users', [MANY_USERS, FEW_USERS], ids=['large', 'small'])
+    @pytest.mark.parametrize('charset', ['rot13', 'zlib', 'base64', 'hex'])
+    async def test_a_charset_that_is_no_text_encoding_is_no_answer(
+        self,
+        codeforces: FakeCodeforces,
+        logs: pytest.LogCaptureFixture,
+        charset: str,
+        users: list[dict[str, Any]],
+    ) -> None:
+        body = json.dumps(answer_body(users)).encode()
+        codeforces.script(
+            web.Response(
+                body=body,
+                headers={'Content-Type': f'application/json; charset={charset}'},
+            ),
+            answer([]),
+        )
+
+        assert await cf.user.ratedList() == []
+
+        assert 'Request to CF API user.ratedList failed: HTTP 200 without JSON' in (
+            lines(logs, logging.INFO)
+        )
+
+    @pytest.mark.parametrize('users', [MANY_USERS, FEW_USERS], ids=['large', 'small'])
+    async def test_json_under_another_type_is_no_answer(
+        self,
+        codeforces: FakeCodeforces,
+        logs: pytest.LogCaptureFixture,
+        users: list[dict[str, Any]],
+    ) -> None:
+        body = json.dumps(answer_body(users)).encode()
+        codeforces.script(web.Response(body=body, content_type='text/html'), answer([]))
+
+        assert await cf.user.ratedList() == []
+
+        assert 'Request to CF API user.ratedList failed: HTTP 200 without JSON' in (
+            lines(logs, logging.INFO)
+        )
+
+
+# Each method, its build, and a result of it over _THREAD_PARSE_BYTES.
+LARGE_RESULTS = [
+    pytest.param(
+        lambda: cf.contest.to_list(),
+        '_parse_contests',
+        lambda: many(fixture('contest_list.json')),
+        id='contest.list',
+    ),
+    pytest.param(
+        lambda: cf.contest.ratingChanges(contest_id=1),
+        '_parse_rating_changes',
+        lambda: many(fixture('rating_changes.json')),
+        id='contest.ratingChanges',
+    ),
+    pytest.param(
+        lambda: cf.contest.standings(contest_id=1),
+        '_parse_standings',
+        large_standings,
+        id='contest.standings',
+    ),
+    pytest.param(
+        lambda: cf.contest.status(contest_id=1),
+        '_parse_submissions',
+        lambda: many(fixture('contest_status_virtual.json')),
+        id='contest.status',
+    ),
+    pytest.param(
+        lambda: cf.problemset.problems(),
+        '_parse_problemset',
+        large_problemset,
+        id='problemset.problems',
+    ),
+    pytest.param(
+        lambda: cf.user.info(handles=['tourist']),
+        '_parse_users',
+        lambda: many(fixture('user_info.json')),
+        id='user.info',
+    ),
+    pytest.param(
+        lambda: cf.user.rating(handle='tourist'),
+        '_parse_rating_changes',
+        lambda: many(fixture('rating_changes.json')),
+        id='user.rating',
+    ),
+    pytest.param(
+        lambda: cf.user.ratedList(),
+        '_parse_users',
+        lambda: many(fixture('user_info.json')),
+        id='user.ratedList',
+    ),
+    pytest.param(
+        lambda: cf.user.status(handle='tourist'),
+        '_parse_submissions',
+        lambda: many(fixture('user_status.json')),
+        id='user.status',
+    ),
+]
+
+
+class TestEveryMethodBuildsOffTheLoop:
+    @pytest.mark.parametrize(('call', 'build_name', 'result'), LARGE_RESULTS)
+    async def test_a_large_result_is_built_off_the_loop(
+        self,
+        codeforces: FakeCodeforces,
+        monkeypatch: pytest.MonkeyPatch,
+        call: Callable[[], Awaitable[Any]],
+        build_name: str,
+        result: Callable[[], Any],
+    ) -> None:
+        loop_thread = threading.get_ident()
+        built_on_loop: list[bool] = []
+        build = getattr(cf, build_name)
+
+        def built(found: Any) -> Any:
+            built_on_loop.append(threading.get_ident() == loop_thread)
+            return build(found)
+
+        monkeypatch.setattr(cf, build_name, built)
+        body = answer_body(result())
+        assert len(json.dumps(body)) > cf._THREAD_PARSE_BYTES
+        codeforces.script(web.json_response(body))
+
+        built_result = await call()
+
+        assert built_on_loop == [False]
+        assert built_result == build(result())
+
+
+class TestNestingTooDeep:
+    @pytest.mark.parametrize('depth', [10_000, 100_000], ids=['small', 'large'])
+    async def test_an_answer_nested_too_deeply_is_retried(
+        self, codeforces: FakeCodeforces, logs: pytest.LogCaptureFixture, depth: int
+    ) -> None:
+        # Decoded on the loop, and a piece at a time in a thread.
+        body = b'{"status": "OK", "result": ' + b'[' * depth
+        assert (len(body) > cf._THREAD_PARSE_BYTES) == (depth == 100_000)
+        codeforces.script(
+            web.Response(body=body, content_type='application/json'), answer([])
+        )
+
+        assert await cf.user.ratedList() == []
+
+        assert len(codeforces.requests) == 2
+        assert 'Request to CF API user.ratedList failed: HTTP 200 without JSON' in (
+            lines(logs, logging.INFO)
+        )
 
 
 # --- Requests that fail ---

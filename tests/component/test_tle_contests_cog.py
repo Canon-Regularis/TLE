@@ -17,6 +17,7 @@ import itertools
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
@@ -26,6 +27,8 @@ from unittest.mock import ANY, AsyncMock, MagicMock, call
 import discord
 import pytest
 from discord.ext import commands
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
 from tests.dbfaults import fails_cleanly_at_every_statement
 from tle import constants
@@ -79,6 +82,7 @@ from tle.util import (
     codeforces_api as cf,
     codeforces_common as cf_common,
     events,
+    graph_common as gc,
     tasks,
 )
 from tle.util.cache import ContestNotFound, RanklistNotMonitored
@@ -2265,25 +2269,58 @@ async def test_vcrating_plots_each_member_once_whatever_they_are_called(
         await user_db.finish_rated_vc(vc_id)
     alice, namesake = make_member(), make_member()
     namesake.id = OTHER_ID
-    plt = MagicMock()
-    monkeypatch.setattr(contests, 'plt', plt)
-    monkeypatch.setattr(contests, 'gc', MagicMock(StrWrap=str))
-    monkeypatch.setattr(contests.discord_common, 'attach_image', MagicMock())
+    drawn = rating_plots(monkeypatch)
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
 
     await type(cog).vcrating.callback(cog, ctx, namesake, alice, namesake)
 
-    assert [drawn.args[1] for drawn in plt.plot.call_args_list] == [
-        (1300, 1350),
-        (1600,),
-    ]
+    lines, legend, in_plot_thread = drawn[-1]
+    assert lines == [(1300, 1350), (1600,)]
     # Each with the rating they have now.
-    assert plt.legend.call_args.args[0] == ['Alice (1350)', 'Alice (1600)']
+    assert legend == ['Alice (1350)', 'Alice (1600)']
+    assert in_plot_thread
+    ctx.send.assert_awaited_once()
+    assert ctx.send.await_args.kwargs['file'].filename == 'plot.png'
 
-    plt.reset_mock()
     await type(cog).vcrating.callback(cog, ctx)
 
-    assert [drawn.args[1] for drawn in plt.plot.call_args_list] == [(1600,)]
+    assert drawn[-1] == ([(1600,)], ['Alice (1600)'], True)
+
+
+def rating_plots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[list[tuple[float, ...]], list[str], bool]]:
+    """The ratings each rating plot drew a line through, a member's after
+    another, its legend, and whether it was drawn in the one plot thread, as
+    each plot is, one at a time, recorded as the plot is drawn. Rating lines
+    are the ones with a marker at each rating; the others are the
+    background's.
+    """
+    drawn: list[tuple[list[tuple[float, ...]], list[str], bool]] = []
+    render = gc.render
+
+    def rendered(
+        draw: gc.Draw, figsize: tuple[float, float] | None = None
+    ) -> discord.File:
+        def recorded(fig: Figure, ax: Axes) -> None:
+            draw(fig, ax)
+            legend = ax.get_legend()
+            drawn.append(
+                (
+                    [
+                        tuple(float(y) for y in line.get_ydata())
+                        for line in ax.lines
+                        if line.get_marker() == 'o'
+                    ],
+                    [text.get_text() for text in legend.get_texts()],
+                    threading.current_thread().name.startswith('plot'),
+                )
+            )
+
+        return render(recorded, figsize)
+
+    monkeypatch.setattr(gc, 'render', rendered)
+    return drawn
 
 
 async def test_vcrating_counts_a_member_named_twice_once(

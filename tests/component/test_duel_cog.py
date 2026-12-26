@@ -10,6 +10,7 @@ itself (the server, its members, the interaction) is mocked.
 
 import asyncio
 import re
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
@@ -20,6 +21,8 @@ import discord
 import pytest
 from discord.ext import commands
 from discord.ext.commands.view import StringView
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
 from tests.dbfaults import fails_cleanly_at_every_statement
 from tle import constants
@@ -33,7 +36,12 @@ from tle.cogs.duel import (
     Dueling,
     check_if_allow_self_register,
 )
-from tle.util import codeforces_api as cf, codeforces_common as cf_common, paginator
+from tle.util import (
+    codeforces_api as cf,
+    codeforces_common as cf_common,
+    graph_common as gc,
+    paginator,
+)
 from tle.util.cache import ContestNotFound
 from tle.util.cache.problem import ProblemCache
 from tle.util.db.user_db_conn import (
@@ -2970,3 +2978,61 @@ async def test_a_challenge_s_timer_counts_as_background_work(
     await asyncio.create_task(command())
 
     assert counted == [False]
+
+
+# duel rating: drawn off the event loop
+
+
+async def test_duel_rating_plots_each_member_s_ratings_named_in_the_legend(
+    cog: Dueling,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # alice beats bob twice.
+    await add_duel(user_db, problem, ALICE, BOB, Duel.COMPLETE, start=10)
+    await add_duel(user_db, problem, ALICE, BOB, Duel.COMPLETE, start=20)
+    first = round(duel.elo_delta(1500, 1500, 1))
+    second = round(duel.elo_delta(1500 + first, 1500 - first, 1))
+    drawn: list[tuple[list[list[float]], list[str], str]] = []
+    render = gc.render
+
+    def rendered(
+        draw: gc.Draw, figsize: tuple[float, float] | None = None
+    ) -> discord.File:
+        def recorded(fig: Figure, ax: Axes) -> None:
+            draw(fig, ax)
+            legend = ax.get_legend()
+            drawn.append(
+                (
+                    # The members' lines, then the rank bands' grid lines.
+                    [[float(y) for y in line.get_ydata()] for line in ax.lines[:2]],
+                    [text.get_text() for text in legend.get_texts()],
+                    threading.current_thread().name,
+                )
+            )
+
+        return render(recorded, figsize)
+
+    monkeypatch.setattr(gc, 'render', rendered)
+    ctx = make_ctx(members[ALICE])
+
+    await type(cog).rating.callback(cog, ctx, members[ALICE], members[BOB])
+
+    ((lines, legend, thread),) = drawn
+    assert lines == [
+        [1500 + first, 1500 + first + second],
+        [1500 - first, 1500 - first - second],
+    ]
+    assert legend == [
+        f'alice ({1500 + first + second})',
+        f'bob ({1500 - first - second})',
+    ]
+    # In the one plot thread, one plot at a time.
+    assert thread.startswith('plot')
+    ctx.send.assert_awaited_once()
+    assert ctx.send.await_args is not None
+    embed = ctx.send.await_args.kwargs['embed']
+    assert embed.title == 'Duel rating graph'
+    assert embed.image.url == 'attachment://plot.png'

@@ -11,7 +11,8 @@ from typing import Any, cast
 import discord
 from discord import app_commands
 from discord.ext import commands
-from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
 from tle import constants
 from tle.util import (
@@ -1572,7 +1573,6 @@ class Dueling(commands.Cog):
         if time_tick == 0:
             raise DuelCogError('Nothing to plot.')
 
-        plt.clf()
         # plot at least from mid gray to mid purple
         min_rating = 1350
         max_rating = 1550
@@ -1581,33 +1581,32 @@ class Dueling(commands.Cog):
                 min_rating = min(min_rating, r)
                 max_rating = max(max_rating, r)
 
-            x, y = zip(*rating_data, strict=False)
-            plt.plot(
-                x,
-                y,
-                linestyle='-',
-                marker='o',
-                markersize=2,
-                markerfacecolor='white',
-                markeredgewidth=0.5,
-            )
-
-        gc.plot_rating_bg(cast(Sequence[cf.Rank], DUEL_RANKS))
-        plt.xlim(0, time_tick - 1)
-        plt.ylim(min_rating - 100, max_rating + 100)
-
         names = {member.id: member.display_name for member in members}
-        labels = [
+        labels: list[Any] = [
             gc.StrWrap(f'{names[duelist]} ({rating_data[-1][1]})')
             for duelist, rating_data in plot_data.items()
         ]
-        plt.legend(labels, loc='upper left', prop=gc.fontprop)
 
-        discord_file = gc.get_current_figure_as_file()
+        def draw(fig: Figure, ax: Axes) -> None:
+            for rating_data in plot_data.values():
+                x, y = zip(*rating_data, strict=False)
+                ax.plot(
+                    x,
+                    y,
+                    linestyle='-',
+                    marker='o',
+                    markersize=2,
+                    markerfacecolor='white',
+                    markeredgewidth=0.5,
+                )
+
+            gc.plot_rating_bg(ax, cast(Sequence[cf.Rank], DUEL_RANKS))
+            ax.set_xlim(0, time_tick - 1)
+            ax.set_ylim(min_rating - 100, max_rating + 100)
+            ax.legend(labels, loc='upper left', prop=gc.fontprop)
+
         embed = discord_common.cf_color_embed(title='Duel rating graph')
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @discord_common.send_error_if(
         DuelCogError, cf_common.ResolveHandleError, cf_common.FilterError

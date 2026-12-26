@@ -20,6 +20,33 @@ def fresh_refusal_throttle():
 
 
 @pytest.fixture(autouse=True)
+def plots_off_the_loop(monkeypatch):
+    """Fails a plot saved on the event loop's thread, or drawn through
+    pyplot, whose one figure would be every plot's (#70).
+    """
+    import asyncio
+
+    from matplotlib import pyplot
+    from matplotlib.figure import Figure
+
+    savefig = Figure.savefig
+
+    def saved(self, *args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # no loop runs in this thread
+            return savefig(self, *args, **kwargs)
+        raise AssertionError('A plot was saved on the event loop')
+
+    def through_pyplot(*args, **kwargs):
+        raise AssertionError('A plot was drawn through pyplot')
+
+    monkeypatch.setattr(Figure, 'savefig', saved)
+    for name in ('savefig', 'figure', 'gcf', 'gca', 'subplots', 'axes'):
+        monkeypatch.setattr(pyplot, name, through_pyplot)
+
+
+@pytest.fixture(autouse=True)
 def no_chosen_staff_roles():
     """Forgets, after each test, the staff roles that an access service chose.
 

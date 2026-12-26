@@ -3,15 +3,17 @@ import contextlib
 import contextvars
 import functools
 import itertools
+import json
 import logging
 import re
 import time
+import traceback
 from asyncio import current_task
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, NamedTuple, NoReturn
+from typing import Any, NamedTuple, NoReturn, TypeVar
 
 import aiohttp
 from discord.ext import commands
@@ -331,6 +333,31 @@ def _parse_standings(
     return contest_, problems, ranklist
 
 
+def _parse_contests(resp: list[dict[str, Any]]) -> list[Contest]:
+    return [make_from_dict(Contest, contest_dict) for contest_dict in resp]
+
+
+def _parse_rating_changes(resp: list[dict[str, Any]]) -> list[RatingChange]:
+    return [make_from_dict(RatingChange, change_dict) for change_dict in resp]
+
+
+def _parse_users(resp: list[dict[str, Any]]) -> list[User]:
+    return [make_from_dict(User, user_dict) for user_dict in resp]
+
+
+def _parse_problemset(
+    resp: dict[str, Any],
+) -> tuple[list[Problem], list[ProblemStatistics]]:
+    problems = [
+        make_from_dict(Problem, problem_dict) for problem_dict in resp['problems']
+    ]
+    problemstats = [
+        make_from_dict(ProblemStatistics, problemstat_dict)
+        for problemstat_dict in resp['problemStatistics']
+    ]
+    return problems, problemstats
+
+
 def _parse_submissions(resp: list[dict[str, Any]]) -> list[Submission]:
     """The submissions of a user.status or contest.status result."""
     for submission in resp:
@@ -448,6 +475,13 @@ _from_command: 'contextvars.ContextVar[asyncio.Task[Any] | None]' = (
 # minutes, but half a minute without a connection, or a minute without a byte,
 # means Codeforces stopped answering.
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=5 * 60, sock_connect=30, sock_read=60)
+# An answer longer than this is decoded, and its result built, in a thread:
+# decoding a standings or user.ratedList answer on the event loop would hold up
+# every command meanwhile. A short one is quicker decoded on the loop.
+_THREAD_PARSE_BYTES = 64 * 1024
+_Built = TypeVar('_Built')
+# The types aiohttp's json() takes for JSON: application/json, or a +json one.
+_JSON_TYPE = re.compile(r'^application/(?:[\w.+-]+?\+)?json')
 # Refusals that callers turn into errors of their own, such as an unknown handle
 # or contest, or rating changes not out yet, are logged at INFO. Any other is a
 # WARNING, because it can mean that Codeforces changed its rules.
@@ -729,14 +763,129 @@ def _transient(path: str, detail: str) -> NoReturn:
     raise ClientError from BadAnswer(detail)
 
 
+def _object_of(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object, as ``json.loads`` makes it. A Python function, so a
+    thread decoding a large answer comes back to Python at each object, where
+    it lets the event loop run: ``json.loads`` alone keeps the interpreter's
+    lock for its whole call, as long as a second for user.ratedList.
+    """
+    return dict(pairs)
+
+
+def _decode(body: bytes, encoding: str, *, object_at_a_time: bool = False) -> Any:
+    """The JSON in ``body``, or None if it is empty, as aiohttp's json()
+    gives it. Raises ``ValueError`` if it isn't JSON, and ``LookupError`` if
+    ``encoding`` isn't a text encoding.
+
+    ``object_at_a_time`` makes each object with ``_object_of``, for a thread.
+    """
+    stripped = body.strip()
+    if not stripped:
+        return None
+    text = stripped.decode(encoding)
+    try:
+        if object_at_a_time:
+            return json.loads(text, object_pairs_hook=_object_of)
+        return json.loads(text)
+    except RecursionError as e:
+        raise ValueError('JSON nested too deeply to decode') from e
+
+
+class _Reading(NamedTuple):
+    """What an answer says, read from its body: all ``_query_api`` needs of
+    it, so the decoded answer is dropped where it was read.
+    """
+
+    problem: str | None  # why the answer is no answer, if it isn't
+    result: Any = None  # a 200's result, built
+    comment: Any = None  # another status's comment
+
+
+class _BuildFailed(Exception):
+    """Raised by ``_read`` with what building a 200's result raised, so a
+    thread's future never holds the error in its result: through its
+    traceback the error holds the thread's work, which holds that future.
+    """
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error: Exception | None = error
+
+    def take(self) -> Exception:
+        """The build's error, which this then no longer holds, nor as its
+        context: a task can keep this a while, in a cycle through a frame.
+        """
+        error = self.error
+        assert error is not None
+        self.error = self.__context__ = None
+        return error
+
+
+def _read(
+    status: int,
+    body: bytes,
+    encoding: str | None,
+    build: Callable[[Any], Any] | None,
+    *,
+    in_a_thread: bool,
+) -> _Reading:
+    """Decode the answer of ``status`` in ``body``, and build a 200's result
+    with ``build``. Raises ``_BuildFailed`` if building it fails.
+    """
+    answer = None
+    if encoding is not None:  # None for an error page, such as a 502's
+        try:
+            answer = _decode(body, encoding, object_at_a_time=in_a_thread)
+        except (ValueError, LookupError):  # a broken body, or no text encoding
+            answer = None
+    if answer is None:  # also an empty body
+        return _Reading(f'HTTP {status} without JSON')
+    if not isinstance(answer, dict):
+        return _Reading(f'HTTP {status} without a JSON object')
+    if status != 200:
+        return _Reading(None, comment=answer.get('comment'))
+    if 'result' not in answer:
+        return _Reading('HTTP 200 without a result')
+    result = answer['result']
+    del answer
+    if build is None:
+        return _Reading(None, result=result)
+    try:
+        return _Reading(None, result=build(result))
+    except Exception as e:  # raised once the answer counts as answered
+        # Its frames' locals would keep the answer alive as long as the error,
+        # to be freed on the loop. Without them it is freed here.
+        _drop_locals(e)
+        del result
+        raise _BuildFailed(e) from None
+
+
+def _drop_locals(error: BaseException) -> None:
+    """Clear the locals of the finished frames in ``error``'s traceback, and
+    in those of the errors it was raised while handling. Each line of each
+    traceback still shows."""
+    seen: set[int] = set()
+    chained: BaseException | None = error
+    while chained is not None and id(chained) not in seen:
+        seen.add(id(chained))
+        traceback.clear_frames(chained.__traceback__)
+        chained = chained.__context__
+
+
 @cf_ratelimit
 async def _query_api(
-    path: str, data: dict[str, Any] | None = None, *, get: bool = False
+    path: str,
+    data: dict[str, Any] | None = None,
+    *,
+    get: bool = False,
+    build: Callable[[Any], Any] | None = None,
 ) -> Any:
-    """The result of the API method ``path``, called with ``data``.
+    """The result of the API method ``path``, called with ``data``, passed
+    through ``build`` if it is given.
 
     A POST request, whose size limits ``user_info_chunkify`` counts on, or with
-    ``get``, a GET request with ``data`` as its query string.
+    ``get``, a GET request with ``data`` as its query string. An answer over
+    _THREAD_PARSE_BYTES is decoded, and its result built, in a thread.
 
     A failed request, an answer that isn't a JSON object, a 200 without a
     result and a server error raise ``ClientError``, which ``cf_ratelimit``
@@ -758,26 +907,38 @@ async def _query_api(
             )
         async with request as resp:
             status = resp.status
-            try:
-                answer = await resp.json()
-            # An error page, such as a 502's, or a broken body
-            except (aiohttp.ContentTypeError, ValueError):
-                answer = None
+            body = await resp.read()
+            content_type = resp.headers.get('Content-Type', '').lower()
+            encoding = resp.get_encoding() if _JSON_TYPE.match(content_type) else None
     # A timeout is an asyncio.TimeoutError, which on 3.10 is no builtin
     # TimeoutError and no aiohttp.ClientError. Either is retried.
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         logger.info(f'Request to CF API {path} failed: {e!r}')
         raise ClientError from e
-    if answer is None:  # also an empty body
-        _transient(path, f'HTTP {status} without JSON')
-    if not isinstance(answer, dict):
-        _transient(path, f'HTTP {status} without a JSON object')
-    if status == 200:
-        if 'result' not in answer:
-            _transient(path, 'HTTP 200 without a result')
+    in_a_thread = len(body) > _THREAD_PARSE_BYTES
+    read = functools.partial(
+        _read, status, body, encoding, build, in_a_thread=in_a_thread
+    )
+    try:
+        reading = await asyncio.to_thread(read) if in_a_thread else read()
+    except _BuildFailed as failed:
+        error = failed.take()
+    else:
+        error = None
+    if error is not None:  # a 200 with a result, so answered
         _outage.answered(path)
-        return answer['result']
-    comment = f'HTTP Error {status}, {answer.get("comment")}'
+        # This frame joins the error's traceback, so it must not hold the
+        # error: the two would keep each other until a garbage collection.
+        try:
+            raise error
+        finally:
+            del error
+    if reading.problem is not None:
+        _transient(path, reading.problem)
+    if status == 200:
+        _outage.answered(path)
+        return reading.result
+    comment = f'HTTP Error {status}, {reading.comment}'
     # Codeforces may give the call limit a 5xx status.
     if 'limit exceeded' in comment:
         # Retried, so not worth a warning yet.
@@ -785,13 +946,25 @@ async def _query_api(
         logger.info(f'Query to CF API {path} failed: {comment}')
         raise CallLimitExceededError(comment)
     if status >= 500:
-        _transient(path, f'HTTP {status}: {answer.get("comment")}')
+        _transient(path, f'HTTP {status}: {reading.comment}')
     _outage.answered(path)
     if any(refusal in comment for refusal in _EXPECTED_REFUSALS):
         logger.info(f'Query to CF API {path} failed: {comment}')
     else:
         logger.warning(f'Query to CF API {path} failed: {comment}')
     raise TrueApiError(comment)
+
+
+async def _built(
+    path: str,
+    data: dict[str, Any],
+    *,
+    build: Callable[[Any], _Built],
+    get: bool = False,
+) -> _Built:
+    """``_query_api``'s result built with ``build``, typed as it builds it."""
+    result: _Built = await _query_api(path, data, get=get, build=build)
+    return result
 
 
 class contest:
@@ -801,22 +974,22 @@ class contest:
         params = {}
         if gym is not None:
             params['gym'] = _bool_to_str(gym)
-        resp = await _query_api('contest.list', params)
-        return [make_from_dict(Contest, contest_dict) for contest_dict in resp]
+        return await _built('contest.list', params, build=_parse_contests)
 
     @staticmethod
     async def ratingChanges(*, contest_id: Any) -> list[RatingChange]:
         """Returns a list of rating changes for a contest."""
         params = {'contestId': contest_id}
         try:
-            resp = await _query_api('contest.ratingChanges', params)
+            return await _built(
+                'contest.ratingChanges', params, build=_parse_rating_changes
+            )
         except TrueApiError as e:
             if 'not found' in e.comment:
                 raise ContestNotFoundError(e.comment, contest_id)
             if 'Rating changes are unavailable' in e.comment:
                 raise RatingChangesUnavailableError(e.comment, contest_id)
             raise
-        return [make_from_dict(RatingChange, change_dict) for change_dict in resp]
 
     @staticmethod
     async def standings(
@@ -833,12 +1006,13 @@ class contest:
         """
         params = {'contestId': str(contest_id)}
         try:
-            resp = await _query_api('contest.standings', params, get=True)
+            return await _built(
+                'contest.standings', params, get=True, build=_parse_standings
+            )
         except TrueApiError as e:
             if 'not found' in e.comment:
                 raise ContestNotFoundError(e.comment, contest_id)
             raise
-        return _parse_standings(resp)
 
     @staticmethod
     async def status(
@@ -859,7 +1033,7 @@ class contest:
         if count is not None:
             params['count'] = count
         try:
-            resp = await _query_api('contest.status', params)
+            return await _built('contest.status', params, build=_parse_submissions)
         except TrueApiError as e:
             # The comment names the parameter at fault, as in "handle: User
             # with handle X not found" or "contestId: Contest with id N not
@@ -871,7 +1045,6 @@ class contest:
             if 'not found' in e.comment:
                 raise ContestNotFoundError(e.comment, contest_id)
             raise
-        return _parse_submissions(resp)
 
 
 class problemset:
@@ -885,15 +1058,7 @@ class problemset:
             params['tags'] = ';'.join(tags)
         if problemset_name is not None:
             params['problemsetName'] = problemset_name
-        resp = await _query_api('problemset.problems', params)
-        problems = [
-            make_from_dict(Problem, problem_dict) for problem_dict in resp['problems']
-        ]
-        problemstats = [
-            make_from_dict(ProblemStatistics, problemstat_dict)
-            for problemstat_dict in resp['problemStatistics']
-        ]
-        return problems, problemstats
+        return await _built('problemset.problems', params, build=_parse_problemset)
 
 
 def user_info_chunkify(handles: Iterable[str]) -> Iterator[list[str]]:
@@ -941,14 +1106,14 @@ class user:
         for chunk in chunks:
             params = {'handles': ';'.join(chunk)}
             try:
-                resp = await _query_api('user.info', params)
+                users = await _query_api('user.info', params, build=_parse_users)
             except TrueApiError as e:
                 if 'not found' in e.comment:
                     # Comment format is "handles: User with handle ***** not found"
                     handle = e.comment.partition('not found')[0].split()[-1]
                     raise HandleNotFoundError(e.comment, handle)
                 raise
-            result += [make_from_dict(User, user_dict) for user_dict in resp]
+            result += users
         return [fix_urls(user) for user in result]
 
     @staticmethod
@@ -956,17 +1121,13 @@ class user:
         """Returns a list of rating changes for a user."""
         params = {'handle': handle}
         try:
-            resp = await _query_api('user.rating', params)
+            return await _built('user.rating', params, build=_parse_rating_changes)
         except TrueApiError as e:
             if 'not found' in e.comment:
                 raise HandleNotFoundError(e.comment, handle)
             if 'should contain' in e.comment:
                 raise HandleInvalidError(e.comment, handle)
             raise
-        return [
-            make_from_dict(RatingChange, ratingchange_dict)
-            for ratingchange_dict in resp
-        ]
 
     @staticmethod
     async def ratedList(*, activeOnly: bool | None = None) -> list[User]:
@@ -974,8 +1135,7 @@ class user:
         params = {}
         if activeOnly is not None:
             params['activeOnly'] = _bool_to_str(activeOnly)
-        resp = await _query_api('user.ratedList', params)
-        return [make_from_dict(User, user_dict) for user_dict in resp]
+        return await _built('user.ratedList', params, build=_parse_users)
 
     @staticmethod
     async def status(
@@ -988,14 +1148,13 @@ class user:
         if count is not None:
             params['count'] = count
         try:
-            resp = await _query_api('user.status', params)
+            return await _built('user.status', params, build=_parse_submissions)
         except TrueApiError as e:
             if 'not found' in e.comment:
                 raise HandleNotFoundError(e.comment, handle)
             if 'should contain' in e.comment:
                 raise HandleInvalidError(e.comment, handle)
             raise
-        return _parse_submissions(resp)
 
 
 async def _resolve_redirect(handle: str) -> str | None:

@@ -1,6 +1,8 @@
+import asyncio
 import io
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import discord
@@ -10,10 +12,12 @@ import matplotlib.font_manager
 matplotlib.use('agg')  # Explicitly set the backend to avoid issues
 
 from cycler import cycler
-from matplotlib import pyplot as plt
+from discord.ext import commands
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
 from tle import constants
-from tle.util import codeforces_api as cf
+from tle.util import codeforces_api as cf, discord_common
 
 # Labels hold names and handles as typed: a $ in one is text, not mathematics.
 matplotlib.rcParams['text.parse_math'] = False
@@ -68,25 +72,59 @@ class StrWrap:
         return self.string
 
 
-def get_current_figure_as_file() -> discord.File:
+# What draws a plot: on the figure, and on the axes made for it.
+Draw = Callable[[Figure, Axes], None]
+
+# Plots are drawn here, one at a time, off the event loop: a big one takes
+# seconds. Each is a Figure of its own, never pyplot's global one; one thread
+# keeps any state matplotlib or seaborn share out of reach of a second plot.
+_PLOT_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='plot')
+
+
+def render(draw: Draw, figsize: tuple[float, float] | None = None) -> discord.File:
+    """The PNG of a figure of ``figsize`` (the default size if None) that
+    ``draw`` draws on, its background that of its axes.
+    """
+    fig = Figure(figsize=figsize)
+    ax = fig.subplots()
+    draw(fig, ax)
     buffer = io.BytesIO()
-    plt.savefig(
+    fig.savefig(
         buffer,
         format='png',
-        facecolor=plt.gca().get_facecolor(),
+        facecolor=ax.get_facecolor(),
         bbox_inches='tight',
         pad_inches=0.25,
     )
-    plt.close()
     buffer.seek(0)
     return discord.File(buffer, filename='plot.png')
 
 
-def plot_rating_bg(ranks: Sequence[cf.Rank]) -> None:
-    ymin, ymax = plt.gca().get_ylim()
-    bgcolor = plt.gca().get_facecolor()
+async def send_plot(
+    ctx: commands.Context,
+    draw: Draw,
+    embed: discord.Embed,
+    *,
+    figsize: tuple[float, float] | None = None,
+) -> None:
+    """Draw a plot with ``draw`` in the plot thread, then send it in
+    ``embed``, signed with who asked for it.
+    """
+    loop = asyncio.get_running_loop()
+    file = await loop.run_in_executor(_PLOT_EXECUTOR, render, draw, figsize)
+    discord_common.attach_image(embed, file)
+    discord_common.set_author_footer(embed, ctx.author)
+    await ctx.send(embed=embed, file=file)
+
+
+def plot_rating_bg(ax: Axes, ranks: Sequence[cf.Rank]) -> None:
+    """Colour the bands of ``ranks`` behind what ``ax`` holds, with a grid
+    line at each date or number below it.
+    """
+    ymin, ymax = ax.get_ylim()
+    bgcolor = ax.get_facecolor()
     for rank in ranks:
-        plt.axhspan(
+        ax.axhspan(
             rank.low,
             rank.high,
             facecolor=rank.color_graph,
@@ -95,7 +133,6 @@ def plot_rating_bg(ranks: Sequence[cf.Rank]) -> None:
             linewidth=0.5,
         )
 
-    locs, labels = plt.xticks()
-    for loc in locs:
-        plt.axvline(loc, color=bgcolor, linewidth=0.5)
-    plt.ylim(ymin, ymax)
+    for loc in ax.get_xticks():
+        ax.axvline(loc, color=bgcolor, linewidth=0.5)
+    ax.set_ylim(ymin, ymax)

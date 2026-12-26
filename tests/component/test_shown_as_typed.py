@@ -14,7 +14,8 @@ from unittest.mock import MagicMock
 import discord
 import pytest
 from discord.ext import commands
-from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
 from tests.unit.test_markdown import HOSTILE, shown, shown_as_block, shown_as_code
 from tle.cogs import handles, logging as log_cog
@@ -71,15 +72,17 @@ def test_a_mistyped_argument_shows_as_typed(
 @pytest.mark.parametrize('label', [*ONE_LINE, r'$\notacommand$', '$a$ costs $5'])
 def test_a_plot_label_is_drawn_as_typed(label: str) -> None:
     # Read as mathematics, an unknown command would fail the drawing.
-    plt.clf()
-    plt.plot([1, 2], [1, 2])
-    plt.title(label)
-    legend = plt.legend([gc.StrWrap(label)])
+    texts: list[str] = []
 
-    gc.get_current_figure_as_file()
+    def draw(fig: Figure, ax: Axes) -> None:
+        ax.plot([1, 2], [1, 2])
+        ax.set_title(label)
+        legend = ax.legend([gc.StrWrap(label)])
+        texts.append(legend.get_texts()[0].get_text())
 
-    assert legend.get_texts()[0].get_text() == label
-    plt.close('all')
+    gc.render(draw)
+
+    assert texts == [label]
 
 
 @pytest.mark.parametrize('text', ONE_LINE)

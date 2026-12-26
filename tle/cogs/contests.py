@@ -16,7 +16,8 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
-from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
 from tle.access.cog import RATED_VC_STAFF_WARNING, RATED_VC_WARNING
 from tle.util import (
@@ -2573,35 +2574,33 @@ class Contests(commands.Cog):
                 min_rating = min(min_rating, rating)
                 max_rating = max(max_rating, rating)
 
-        plt.clf()
-        # plot at least from mid gray to mid purple
-        for rating_data in plot_data.values():
-            x, y = zip(*rating_data, strict=False)
-            plt.plot(
-                x,
-                y,
-                linestyle='-',
-                marker='o',
-                markersize=4,
-                markerfacecolor='white',
-                markeredgewidth=0.5,
-            )
-
-        gc.plot_rating_bg(cf.RATED_RANKS)
-        plt.gcf().autofmt_xdate()
-
-        plt.ylim(min_rating - 100, max_rating + 200)
-        labels = [
+        labels: list[Any] = [
             gc.StrWrap(f'{member.display_name} ({plot_data[member.id][-1][1]})')
             for member in members
         ]
-        plt.legend(labels, loc='upper left', prop=gc.fontprop)
 
-        discord_file = gc.get_current_figure_as_file()
+        def draw(fig: Figure, ax: Axes) -> None:
+            for rating_data in plot_data.values():
+                x, y = zip(*rating_data, strict=False)
+                ax.plot(
+                    x,
+                    y,
+                    linestyle='-',
+                    marker='o',
+                    markersize=4,
+                    markerfacecolor='white',
+                    markeredgewidth=0.5,
+                )
+
+            gc.plot_rating_bg(ax, cf.RATED_RANKS)
+            fig.autofmt_xdate()
+
+            # plot at least from mid gray to mid purple
+            ax.set_ylim(min_rating - 100, max_rating + 200)
+            ax.legend(labels, loc='upper left', prop=gc.fontprop)
+
         embed = discord_common.cf_color_embed(title='Virtual contest ratings')
-        discord_common.attach_image(embed, discord_file)
-        discord_common.set_author_footer(embed, ctx.author)
-        await ctx.send(embed=embed, file=discord_file)
+        await gc.send_plot(ctx, draw, embed)
 
     @discord_common.send_error_if(
         ContestCogError,
