@@ -6,6 +6,8 @@ import asyncio
 import logging
 import os
 import stat
+import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -429,3 +431,21 @@ def test_setup_carries_on_when_the_log_folder_cant_be_listed(
     tle_main.warn_of_public_data()
 
     assert constants.LOG_FILE_PATH.exists()
+
+
+def test_the_font_of_plots_is_made_after_setup() -> None:
+    # Its size comes from seaborn's settings, which setup() makes, when it
+    # is made: so nothing that starting the bot imports may make it sooner.
+    found = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            "import sys, tle.__main__; print('tle.util.graph_common' in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+
+    assert found.stdout.strip() == 'False'

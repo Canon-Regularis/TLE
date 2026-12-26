@@ -251,6 +251,11 @@ class TLEBot(commands.Bot):
             )
         warn_of_unusable_developer_role()
         warn_of_public_data()
+        # Imported only now, after setup(): its font for member names takes
+        # its size from seaborn's settings when it is made.
+        from tle.util import graph_common
+
+        graph_common.warn_of_missing_cjk_font()
         await cf_common.initialize(self, self.nodb)
         await self._start_access()
         kcpc_enabled = any(ext.family == extensions.KCPC_FAMILY for ext in enabled)

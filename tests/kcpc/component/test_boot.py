@@ -51,6 +51,7 @@ from tle.util import (
     codeforces_common as cf_common,
     discord_common,
     events,
+    graph_common,
 )
 
 COGS_DIR = Path(__file__).resolve().parents[3] / 'tle' / 'cogs'
@@ -1185,6 +1186,33 @@ async def test_data_others_may_read_is_warned_of_once_the_log_channel_listens(
 
     monkeypatch.setattr(TLEBot, 'load_extension', load)
     monkeypatch.setattr(tle_main, 'warn_of_public_data', lambda: order.append('warn'))
+
+    async with booted(db_path):
+        pass
+
+    (logging_module,) = [
+        ext.module
+        for ext in extensions.discover()
+        if ext.name == extensions.LOGGING_EXTENSION
+    ]
+    assert order.count('warn') == 1
+    assert order.index(logging_module) < order.index('warn')
+
+
+async def test_a_missing_font_is_warned_of_once_the_log_channel_listens(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+    load_extension = TLEBot.load_extension
+
+    async def load(self: TLEBot, name: str, *args: Any, **kwargs: Any) -> None:
+        order.append(name)
+        await load_extension(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(TLEBot, 'load_extension', load)
+    monkeypatch.setattr(
+        graph_common, 'warn_of_missing_cjk_font', lambda: order.append('warn')
+    )
 
     async with booted(db_path):
         pass
