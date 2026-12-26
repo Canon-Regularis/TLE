@@ -3,7 +3,9 @@
 They cover how often each plot can be used, the slow plots of rating
 distributions answering slash commands in time, the plots of a server that has
 nothing to plot yet, and the help of the plot group. The cog is real, on a bot
-of its own, and so is the user database, in memory. Most tests call a command's
+of its own, and so is the user database, in memory. Every plot is also drawn
+from small data that stands in for Codeforces, and each says so when it has
+nothing to plot. Most tests call a command's
 callback, as discord.py does once it has checked and parsed the command, with a
 real ``TLEContext``: a slash command's belongs to a mocked interaction, whose
 deferral the tests see, and a prefix command's to a mocked channel, whose
@@ -14,7 +16,7 @@ discord.py does before it runs one.
 import asyncio
 import contextlib
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -23,6 +25,9 @@ import discord
 import pytest
 from discord.ext import commands
 from discord.ext.commands.view import StringView
+from matplotlib import pyplot as plt
+from matplotlib.colors import to_rgba
+from matplotlib.lines import Line2D
 
 from tle.access.context import TLEContext
 from tle.access.help import describe_cooldown, split_help
@@ -34,13 +39,21 @@ from tle.cogs.graphs import (
     EXTREMES_LEFT_OUT_ONE_NOTE,
     NO_COUNTRIES_MESSAGE,
     NO_EXTREMES_MESSAGE,
+    NO_GITGUD_MESSAGE,
+    NO_PEAKS_MESSAGE,
+    NO_PROBLEMS_MESSAGE,
     NO_RATED_EXTREMES_MESSAGE,
     NO_RATED_MEMBERS_MESSAGE,
+    NO_RATINGS_MESSAGE,
     PLOT_COOLDOWN_SECONDS,
     GraphCogError,
     Graphs,
 )
-from tle.util import codeforces_api as cf, codeforces_common as cf_common
+from tle.util import (
+    codeforces_api as cf,
+    codeforces_common as cf_common,
+    graph_common as gc,
+)
 from tle.util.cache import ContestNotFound
 from tle.util.db.user_db_conn import UserDbConn
 
@@ -1142,3 +1155,822 @@ def test_the_bounds_are_those_the_help_gives() -> None:
         graphs.MAX_POINT_SIZE,
         graphs.MAX_CONTEST_CUTOFF,
     ) == (10000, 1000, 100, 1000)
+
+
+# Every plot, drawn from small data
+#
+# alice is linked to MEMBER_ID. Her solves: two in contest ROUND_ONE, one
+# virtually in ROUND_THREE and one in practice; bob has one in practice. What
+# each plot draws is read from its figure as it is saved.
+
+ROUND_ONE, ROUND_TWO, ROUND_THREE = 1001, 1002, 1003
+# When the solves were made: days apart in 2025.
+SOLVED_FROM = 1_740_000_000
+DAY = 24 * 60 * 60
+
+
+@pytest.fixture(autouse=True)
+def no_figures() -> Iterator[None]:
+    yield
+    plt.close('all')
+
+
+def round_contest(contest_id: int) -> cf.Contest:
+    return cf.Contest(
+        id=contest_id,
+        name=f'Codeforces Round {contest_id}',
+        startTimeSeconds=1_700_000_000 + (contest_id - ROUND_ONE) * 7 * DAY,
+        durationSeconds=2 * 60 * 60,
+        type='CF',
+        phase='FINISHED',
+        preparedBy=None,
+    )
+
+
+def problem(contest_id: int, index: str, rating: int) -> cf.Problem:
+    return cf.Problem(
+        contestId=contest_id,
+        problemsetName=None,
+        index=index,
+        name=f'Problem {contest_id}{index}',
+        type='PROGRAMMING',
+        points=None,
+        rating=rating,
+        tags=['math'],
+    )
+
+
+def solve(
+    handle: str,
+    solved: cf.Problem,
+    participant_type: str,
+    day: int,
+    minute: int,
+    verdict: str = 'OK',
+) -> cf.Submission:
+    """``handle``'s submission to ``solved`` on day ``day``, ``minute``
+    minutes into the contest.
+    """
+    assert solved.contestId is not None
+    return cf.Submission(
+        id=solved.contestId * 1000 + ord(solved.index[0]) + day,
+        contestId=solved.contestId,
+        problem=solved,
+        author=cf.Party(
+            contestId=solved.contestId,
+            members=[cf.Member(handle)],
+            participantType=participant_type,
+            teamId=None,
+            teamName=None,
+            ghost=False,
+            room=None,
+            startTimeSeconds=None,
+        ),
+        programmingLanguage='C++',
+        verdict=verdict,
+        creationTimeSeconds=SOLVED_FROM + day * DAY,
+        relativeTimeSeconds=minute * 60,
+    )
+
+
+def submissions_of(handle: str) -> list[cf.Submission]:
+    """``handle``'s submissions, new each time: the filter sorts them."""
+    if handle == 'alice':
+        return [
+            solve('alice', problem(ROUND_ONE, 'A', 800), 'CONTESTANT', 0, 10),
+            solve('alice', problem(ROUND_ONE, 'B', 1400), 'CONTESTANT', 0, 30),
+            solve(
+                'alice',
+                problem(ROUND_ONE, 'C', 2000),
+                'CONTESTANT',
+                0,
+                90,
+                'WRONG_ANSWER',
+            ),
+            solve('alice', problem(ROUND_THREE, 'A', 1000), 'VIRTUAL', 5, 15),
+            solve('alice', problem(ROUND_TWO, 'A', 1200), 'PRACTICE', 9, 100_000),
+        ]
+    if handle == 'bob':
+        return [solve('bob', problem(ROUND_TWO, 'C', 1600), 'PRACTICE', 3, 100_000)]
+    if handle == 'dave':
+        # A first problem of each round, solved after 10, 20 and 60 minutes.
+        return [
+            solve('dave', problem(contest_id, 'A', 800), 'CONTESTANT', day, minute)
+            for day, (contest_id, minute) in enumerate(
+                [(ROUND_ONE, 10), (ROUND_TWO, 20), (ROUND_THREE, 60)]
+            )
+        ]
+    return []
+
+
+def rating_history(handle: str, *ratings: int) -> list[cf.RatingChange]:
+    """``handle``'s rating changes, from unrated through ``ratings``."""
+    olds = (0, *ratings[:-1])
+    return [
+        cf.RatingChange(
+            contestId=ROUND_ONE + n,
+            contestName=f'Codeforces Round {ROUND_ONE + n}',
+            handle=handle,
+            rank=10,
+            ratingUpdateTimeSeconds=SOLVED_FROM + n * 7 * DAY,
+            oldRating=old,
+            newRating=new,
+        )
+        for n, (old, new) in enumerate(zip(olds, ratings, strict=True))
+    ]
+
+
+# Each handle's rating changes, a week apart from SOLVED_FROM: alice's last
+# contest, from 5 March 2025 on, took her down from her peak, and frank's up
+# to his; carol has had one contest; grace's last rose, but not back to her
+# peak; henry stayed at his peak once, and later climbed back to it.
+RATING_CHANGES = {
+    'alice': rating_history('alice', 1400, 1650, 1600),
+    'bob': [],
+    'carol': rating_history('carol', 467),
+    'frank': rating_history('frank', 1300, 1500, 1700),
+    'grace': rating_history('grace', 1400, 1650, 1500, 1600),
+    'henry': rating_history('henry', 1400, 1650, 1650, 1600, 1650),
+}
+LAST_CONTESTS = 'd>=01032025'
+# The current rating of every Codeforces user the bot knows, and of the
+# handles marked.
+ALL_RATINGS = [1200, 1500, 1500, 1800, 2400]
+CURRENT_RATINGS = {'alice': 1600, 'bob': 2100, 'carol': None}
+
+
+class Drawn:
+    """What the plot saved last was drawn with."""
+
+    def __init__(self) -> None:
+        self.saved = 0
+        self.legend: list[str] | None = None
+        self.legend_title = ''
+        self.annotations: list[str] = []
+        self.lines: list[tuple[list[Any], list[Any]]] = []
+        self.scattered = 0
+        # What each legend entry stands for, and the colours of the lines and
+        # of the points scattered.
+        self.legend_kinds: list[str] = []
+        self.legend_colours: list[tuple[float, ...]] = []
+        self.line_colours: list[tuple[float, ...]] = []
+        self.scatter_colours: list[tuple[float, ...]] = []
+        # The y values of each point set scattered, smallest first.
+        self.scatter_ys: list[list[float]] = []
+
+
+def colour(artist: Any) -> tuple[float, ...]:
+    """The colour a line, a bar or a set of points is drawn in."""
+    if isinstance(artist, Line2D):
+        return to_rgba(artist.get_color())
+    face = artist.get_facecolor()
+    # A set of points has a colour for each; a bar has one.
+    return tuple(map(float, face[0] if isinstance(face[0], Iterable) else face))
+
+
+@pytest.fixture
+def drawn(monkeypatch: pytest.MonkeyPatch) -> Drawn:
+    """Records each figure as the plot saves it, then saves it as the plot
+    would.
+    """
+    record = Drawn()
+    save = gc.get_current_figure_as_file
+
+    def saved() -> discord.File:
+        ax = plt.gca()
+        legend = ax.get_legend()
+        record.saved += 1
+        record.legend = (
+            None if legend is None else [text.get_text() for text in legend.get_texts()]
+        )
+        record.legend_title = '' if legend is None else legend.get_title().get_text()
+        record.annotations = [text.get_text() for text in ax.texts]
+        record.lines = [
+            (list(line.get_xdata()), list(line.get_ydata())) for line in ax.lines
+        ]
+        record.scattered = len(ax.collections)
+        record.legend_kinds = (
+            [] if legend is None else [type(h).__name__ for h in legend.legend_handles]
+        )
+        record.legend_colours = (
+            [] if legend is None else [colour(h) for h in legend.legend_handles]
+        )
+        record.line_colours = [to_rgba(line.get_color()) for line in ax.lines]
+        record.scatter_colours = [
+            tuple(points.get_facecolor()[0]) for points in ax.collections
+        ]
+        record.scatter_ys = [
+            sorted(float(y) for _, y in points.get_offsets())
+            for points in ax.collections
+        ]
+        return save()
+
+    monkeypatch.setattr(gc, 'get_current_figure_as_file', saved)
+    return record
+
+
+@pytest.fixture
+async def codeforces(
+    bot: GraphsBot,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> MagicMock:
+    """Codeforces, as small data: alice is linked to MEMBER_ID, and the bot
+    knows the three rounds.
+    """
+    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'alice')
+    monkeypatch.setattr(cf_common, 'user_db', user_db)
+    contests = {
+        contest_id: round_contest(contest_id)
+        for contest_id in (ROUND_ONE, ROUND_TWO, ROUND_THREE)
+    }
+    bot.cf_cache.contest_cache.contest_by_id = contests
+    bot.cf_cache.contest_cache.get_contest.side_effect = contests.__getitem__
+    monkeypatch.setattr(cf_common, 'cf_cache', bot.cf_cache)
+
+    async def rating(*, handle: str) -> list[cf.RatingChange]:
+        return list(RATING_CHANGES[handle])
+
+    async def status(*, handle: str) -> list[cf.Submission]:
+        return submissions_of(handle)
+
+    async def info(*, handles: list[str]) -> list[cf.User]:
+        return [
+            cf.User(
+                handle=handle,
+                firstName=None,
+                lastName=None,
+                country=None,
+                city=None,
+                organization=None,
+                contribution=0,
+                rating=CURRENT_RATINGS[handle],
+                maxRating=None,
+                lastOnlineTimeSeconds=0,
+                registrationTimeSeconds=0,
+                friendOfCount=0,
+                titlePhoto='',
+            )
+            for handle in handles
+        ]
+
+    user = MagicMock()
+    user.rating = AsyncMock(side_effect=rating)
+    user.status = AsyncMock(side_effect=status)
+    user.info = AsyncMock(side_effect=info)
+    for name in ('rating', 'status', 'info'):
+        monkeypatch.setattr(cf.user, name, getattr(user, name))
+    bot.cf_cache.rating_changes_cache.get_all_ratings.return_value = list(ALL_RATINGS)
+    return user
+
+
+async def run_plot(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, name: str, *args: Any
+) -> None:
+    """Run ``;plot name`` with ``args``, used by MEMBER_ID."""
+    ctx = make_context(bot, guild, f'plot {name}', [], slash=False)
+    await getattr(Graphs, name).callback(cog, ctx, *args)
+
+
+with_codeforces = pytest.mark.usefixtures('codeforces')
+
+
+@with_codeforces
+@pytest.mark.parametrize(
+    ('args', 'legend', 'xs'),
+    [
+        ((), ['alice (1600)'], None),
+        (('alice', 'bob'), ['alice (1600)', 'bob (Unrated)'], None),
+        (('+peak',), ['alice (1650)'], None),
+        (('carol', '+peak'), ['carol (467)'], None),
+        (('+number',), ['alice (1600)'], [[1, 2, 3]]),
+        (('d>=2025', 'd<2026'), ['alice (1600)'], None),
+    ],
+    ids=['yours', 'two handles', 'peaks', 'first contest', 'numbered', 'dated'],
+)
+async def test_the_rating_plot_labels_each_handle_with_its_rating(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    args: tuple[str, ...],
+    legend: list[str],
+    xs: list[list[int]] | None,
+) -> None:
+    await run_plot(bot, cog, guild, 'rating', *args)
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == 'Rating graph on Codeforces'
+    assert drawn.legend == legend
+    if xs is not None:
+        # The handles' lines come first, then the rank bands' grid lines.
+        assert [x for x, _ in drawn.lines[:1]] == xs
+
+
+@with_codeforces
+@pytest.mark.parametrize(
+    'handles', [('alice', 'frank'), ('frank', 'alice')], ids=['last', 'first']
+)
+async def test_the_rating_plot_with_peaks_plots_any_handle_that_has_one(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    handles: tuple[str, str],
+) -> None:
+    # alice's last contest set no peak, but frank's did.
+    await run_plot(
+        bot, cog, guild, 'rating', *handles, '+peak', '+number', LAST_CONTESTS
+    )
+
+    plot_sent(posted)
+    frank = handles.index('frank')
+    assert drawn.legend is not None and drawn.legend[frank] == 'frank (1700)'
+    peaks = {'alice': [], 'frank': [1700]}
+    assert [ys for _, ys in drawn.lines[:2]] == [peaks[handle] for handle in handles]
+
+
+@with_codeforces
+async def test_the_rating_plot_with_peaks_plots_only_new_highest_ratings(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    await run_plot(bot, cog, guild, 'rating', '+peak', '+number')
+
+    # Her first contest gave her first rating, so her first peak, though below
+    # 1500; her last took her down.
+    assert [ys for _, ys in drawn.lines[:1]] == [[1400, 1650]]
+
+
+@with_codeforces
+async def test_the_rating_plot_with_peaks_skips_a_rise_short_of_the_peak(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    await run_plot(bot, cog, guild, 'rating', 'grace', '+peak', '+number')
+
+    # 1500 to 1600 was a rise, but not back up to 1650.
+    assert drawn.legend == ['grace (1650)']
+    assert [ys for _, ys in drawn.lines[:1]] == [[1400, 1650]]
+
+
+@with_codeforces
+async def test_the_rating_plot_with_peaks_keeps_a_peak_held_or_reached_again(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    await run_plot(bot, cog, guild, 'rating', 'henry', '+peak', '+number')
+
+    # Staying at 1650, and climbing back to exactly 1650, both count.
+    assert [ys for _, ys in drawn.lines[:1]] == [[1400, 1650, 1650, 1650]]
+
+
+@with_codeforces
+@pytest.mark.parametrize(
+    ('args', 'message'),
+    [
+        (('bob',), 'User `bob` is not rated'),
+        (('bob', 'bob2'), 'None of the given users `bob`, `bob2` are rated'),
+        (('d>=2030',), 'User `alice` is not rated'),
+        (('+peak', LAST_CONTESTS), NO_PEAKS_MESSAGE),
+    ],
+    ids=['unrated', 'none rated', 'none in dates', 'no peak'],
+)
+async def test_the_rating_plot_says_so_when_there_is_nothing_to_plot(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+    message: str,
+) -> None:
+    monkeypatch.setitem(RATING_CHANGES, 'bob2', [])
+
+    with pytest.raises(GraphCogError) as raised:
+        await run_plot(bot, cog, guild, 'rating', *args)
+
+    assert str(raised.value) == message
+    assert drawn.saved == 0
+    posted.assert_not_awaited()
+
+
+def test_the_message_of_no_peaks() -> None:
+    assert NO_PEAKS_MESSAGE == 'None of the contests plotted set a new highest rating.'
+
+
+@with_codeforces
+@pytest.mark.parametrize(
+    ('name', 'title'),
+    [
+        ('solved', 'Histogram of problems solved on Codeforces'),
+        ('hist', 'Histogram of number of solved problems over time'),
+    ],
+)
+async def test_a_histogram_of_one_handle_splits_the_bars_by_how_they_were_solved(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    name: str,
+    title: str,
+) -> None:
+    await run_plot(bot, cog, guild, name)
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == title
+    # The wrong answer isn't a solve.
+    assert drawn.legend == ['Contest: 2', 'Unofficial: 0', 'Virtual: 1', 'Practice: 1']
+    assert drawn.legend_title == 'alice: 4'
+
+
+@with_codeforces
+@pytest.mark.parametrize('name', ['solved', 'hist'])
+async def test_a_histogram_of_one_handle_counts_only_the_types_asked_for(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    name: str,
+) -> None:
+    await run_plot(bot, cog, guild, name, '+practice', '+contest')
+
+    assert drawn.legend == ['Practice: 1', 'Contest: 2']
+    assert drawn.legend_title == 'alice: 3'
+
+
+@with_codeforces
+@pytest.mark.parametrize('name', ['solved', 'hist', 'curve'])
+async def test_a_plot_of_two_handles_labels_each_with_its_count(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    name: str,
+) -> None:
+    await run_plot(bot, cog, guild, name, 'alice', 'bob')
+
+    plot_sent(posted)
+    assert drawn.legend == ['alice: 4', 'bob: 1']
+    assert drawn.legend_title == ''
+
+
+@with_codeforces
+async def test_the_curve_counts_up_each_solve(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    await run_plot(bot, cog, guild, 'curve')
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == 'Curve of number of solved problems over time'
+    assert drawn.legend == ['alice: 4']
+    # One step for each solve, and then on to now.
+    assert [ys for _, ys in drawn.lines] == [[1, 2, 3, 4, 4]]
+
+
+@with_codeforces
+@pytest.mark.parametrize('name', ['solved', 'hist', 'curve', 'speed'])
+@pytest.mark.parametrize(
+    'args',
+    [('r>=3000',), ('d>=2030',), ('carol',), ('alice', '+dp')],
+    ids=['too hard', 'too late', 'no submissions', 'no such tag'],
+)
+async def test_a_plot_of_solves_says_so_when_none_is_within_the_filters(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    name: str,
+    args: tuple[str, ...],
+) -> None:
+    with pytest.raises(GraphCogError) as raised:
+        await run_plot(bot, cog, guild, name, *args)
+
+    assert str(raised.value) == NO_PROBLEMS_MESSAGE
+    assert NO_PROBLEMS_MESSAGE == (
+        'There are no problems within the specified parameters.'
+    )
+    assert drawn.saved == 0
+    posted.assert_not_awaited()
+
+
+@with_codeforces
+async def test_the_scatter_plot_labels_how_the_problems_were_solved(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    await run_plot(bot, cog, guild, 'scatter')
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == 'Rating vs solved problem rating for alice'
+    assert drawn.legend == ['Practice', 'Regular', 'Virtual']
+    # A point set for each way, and alice's rating over them; each label is
+    # that of its own points.
+    assert drawn.scattered == 3
+    assert drawn.legend_colours == drawn.scatter_colours
+    assert dict(zip(drawn.legend, drawn.scatter_ys, strict=True)) == {
+        'Practice': [1200.0],
+        'Regular': [800.0, 1400.0],
+        'Virtual': [1000.0],
+    }
+    assert [ys for _, ys in drawn.lines[:1]] == [[1400, 1650, 1600]]
+
+
+@with_codeforces
+async def test_the_scatter_plot_without_its_legend(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    await run_plot(bot, cog, guild, 'scatter', 'alice', '+nolegend', '+contest')
+
+    plot_sent(posted)
+    assert drawn.legend is None
+
+
+@with_codeforces
+async def test_the_scatter_plot_of_a_handle_without_a_rating(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    # bob's one practice problem, and no rating to draw under it.
+    await run_plot(bot, cog, guild, 'scatter', 'bob')
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == 'Rating vs solved problem rating for bob'
+    assert drawn.legend == ['Practice']
+    assert drawn.scattered == 1
+    assert [ys for _, ys in drawn.lines[:1]] == [[]]
+
+
+@with_codeforces
+@pytest.mark.parametrize(
+    'args',
+    [('carol',), ('alice', 'r>=3000')],
+    ids=['no submissions', 'none in the filters'],
+)
+async def test_the_scatter_plot_says_so_when_there_is_nothing_to_plot(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    args: tuple[str, ...],
+) -> None:
+    with pytest.raises(GraphCogError) as raised:
+        await run_plot(bot, cog, guild, 'scatter', *args)
+
+    assert str(raised.value) == f'No submissions for user `{args[0]}`'
+    assert drawn.saved == 0
+    posted.assert_not_awaited()
+
+
+@with_codeforces
+@pytest.mark.parametrize(
+    ('args', 'marked'),
+    [
+        ((), ['alice']),
+        (('alice', 'bob'), ['alice', 'bob']),
+        (('alice', 'bob', '+exact'), ['alice (60.0)', 'bob (80.0)']),
+        (('alice', '+zoom'), ['alice']),
+        (('+nomarker',), []),
+    ],
+    ids=['yours', 'two handles', 'exact', 'zoomed', 'nobody'],
+)
+async def test_the_percentile_plot_marks_each_handle(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    codeforces: MagicMock,
+    args: tuple[str, ...],
+    marked: list[str],
+) -> None:
+    await run_plot(bot, cog, guild, 'centile', *args)
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == 'Rating/percentile relationship'
+    assert drawn.annotations == marked
+    # The percentile of each rating the bot knows.
+    assert drawn.lines[0] == (ALL_RATINGS, [0.0, 20.0, 40.0, 60.0, 80.0])
+    if not marked:
+        codeforces.info.assert_not_awaited()
+
+
+@with_codeforces
+@pytest.mark.parametrize('args', [(), ('alice',), ('+nomarker',)])
+async def test_the_percentile_plot_says_so_before_the_ratings_are_loaded(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    codeforces: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+) -> None:
+    bot.cf_cache.rating_changes_cache.get_all_ratings.return_value = []
+    lookup = AsyncMock(side_effect=cf_common.resolve_handles)
+    monkeypatch.setattr(cf_common, 'resolve_handles', lookup)
+
+    with pytest.raises(GraphCogError) as raised:
+        await run_plot(bot, cog, guild, 'centile', *args)
+
+    assert str(raised.value) == NO_RATINGS_MESSAGE
+    assert NO_RATINGS_MESSAGE == (
+        'The bot has no Codeforces ratings stored yet, so there is nothing to plot. '
+        'The bot owner can load them with `;cache ratingchanges all`.'
+    )
+    # Refused before anyone is looked up or Codeforces asked.
+    lookup.assert_not_awaited()
+    codeforces.info.assert_not_awaited()
+    assert drawn.saved == 0
+    posted.assert_not_awaited()
+
+
+@with_codeforces
+async def test_the_percentile_plot_refuses_an_unrated_handle(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    with pytest.raises(GraphCogError) as raised:
+        await run_plot(bot, cog, guild, 'centile', 'alice', 'carol')
+
+    assert str(raised.value) == 'User `carol` is not rated'
+    assert drawn.saved == 0
+    posted.assert_not_awaited()
+
+
+def gudgitter(member_id: int, name: str) -> MagicMock:
+    member = make_member(member_id)
+    member.display_name = name
+    return member
+
+
+@pytest.fixture
+def gitgud_history(user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deltas of the gitgud problems each member solved: MEMBER_ID three,
+    OTHER_MEMBER_ID none.
+    """
+    deltas = {MEMBER_ID: [100, -100, 300], OTHER_MEMBER_ID: []}
+
+    async def howgud(user_id: int) -> list[tuple[int]]:
+        return [(delta,) for delta in deltas.get(user_id, [])]
+
+    monkeypatch.setattr(user_db, 'howgud', howgud)
+
+
+@pytest.mark.usefixtures('gitgud_history')
+@pytest.mark.parametrize(
+    ('names', 'legend'),
+    [
+        ((), ['Alice: 3']),
+        (('Alice', 'Bob'), ['Alice: 3', 'Bob: 0']),
+        (('Bob', 'Alice'), ['Bob: 0', 'Alice: 3']),
+    ],
+    ids=['yours', 'two members', 'the first with none'],
+)
+async def test_the_gitgud_plot_labels_each_member_with_their_count(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    names: tuple[str, ...],
+    legend: list[str],
+) -> None:
+    guild.get_member(MEMBER_ID).display_name = 'Alice'
+    ids = {'Alice': MEMBER_ID, 'Bob': OTHER_MEMBER_ID}
+    members = [gudgitter(ids[name], name) for name in names]
+
+    await run_plot(bot, cog, guild, 'howgud', *members)
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == 'Histogram of gudgitting'
+    assert drawn.legend == legend
+
+
+@pytest.mark.usefixtures('gitgud_history')
+@pytest.mark.parametrize(
+    'names', [(), ('Bob',), ('Bob', 'Carol')], ids=['yours', 'one', 'two']
+)
+async def test_the_gitgud_plot_says_so_when_nobody_solved_a_gitgud_problem(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    names: tuple[str, ...],
+) -> None:
+    # The member using it has solved none here.
+    guild.get_member(MEMBER_ID).id = LEFT_MEMBER_ID
+    ids = {'Bob': OTHER_MEMBER_ID, 'Carol': TYPO_MEMBER_ID}
+    members = [gudgitter(ids[name], name) for name in names]
+
+    with pytest.raises(GraphCogError) as raised:
+        await run_plot(bot, cog, guild, 'howgud', *members)
+
+    assert str(raised.value) == NO_GITGUD_MESSAGE
+    assert NO_GITGUD_MESSAGE == (
+        'No gitgud problem solved yet, so there is nothing to plot.'
+    )
+    assert drawn.saved == 0
+    posted.assert_not_awaited()
+
+
+@with_codeforces
+@pytest.mark.parametrize(
+    ('args', 'title'),
+    [
+        ((), 'Plot of average time spent on a problem'),
+        (('+median',), 'Plot of median time spent on a problem'),
+    ],
+)
+async def test_the_speed_plot_times_each_contest_solve(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    args: tuple[str, ...],
+    title: str,
+) -> None:
+    await run_plot(bot, cog, guild, 'speed', *args)
+
+    embed, _ = plot_sent(posted)
+    assert embed.title == title
+    assert drawn.legend == ['alice']
+    # A from the start, then B from A; the virtual A from its start. Her
+    # practice problem has no time to count.
+    assert drawn.lines == [([800, 1000, 1400], [10.0, 15.0, 20.0])]
+    assert drawn.scattered == 0
+
+
+@with_codeforces
+@pytest.mark.parametrize(('args', 'minutes'), [((), 30.0), (('+median',), 20.0)])
+async def test_the_speed_plot_takes_the_average_or_the_median(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    args: tuple[str, ...],
+    minutes: float,
+) -> None:
+    # dave took 10, 20 and 60 minutes over his three 800 problems.
+    await run_plot(bot, cog, guild, 'speed', 'dave', *args)
+
+    plot_sent(posted)
+    assert drawn.lines == [([800], [minutes])]
+
+
+@with_codeforces
+async def test_the_speed_plot_of_handles_some_without_contest_solves(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    # bob solved only in practice, and carol nothing: only alice has a line.
+    await run_plot(bot, cog, guild, 'speed', 'bob', 'alice', 'carol')
+
+    plot_sent(posted)
+    assert drawn.legend == ['bob', 'alice', 'carol']
+    assert [xs for xs, _ in drawn.lines] == [[], [800, 1000, 1400], []]
+
+
+@with_codeforces
+async def test_the_speed_plot_scatters_each_solve_of_each_handle(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    # bob solved only in practice, so has nothing to scatter, and dave's
+    # points come after alice's.
+    await run_plot(bot, cog, guild, 'speed', 'alice', 'bob', 'dave', '+scatter', 's=5')
+
+    plot_sent(posted)
+    # Each handle names its own line, not the points scattered.
+    assert drawn.legend == ['alice', 'bob', 'dave']
+    assert drawn.legend_kinds == ['Line2D', 'Line2D', 'Line2D']
+    assert drawn.legend_colours == drawn.line_colours
+    assert drawn.scattered == 2
+    # Each handle's points are in its line's colour.
+    alice, _, dave = drawn.line_colours
+    assert drawn.scatter_colours == [alice, dave]
+    assert alice != dave
+
+
+@with_codeforces
+@pytest.mark.parametrize(
+    'args', [('+practice',), ('+practice', '+scatter')], ids=['plain', 'scatter']
+)
+async def test_the_speed_plot_of_practice_alone_has_nothing_to_plot(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    posted: AsyncMock,
+    drawn: Drawn,
+    args: tuple[str, ...],
+) -> None:
+    with pytest.raises(GraphCogError) as raised:
+        await run_plot(bot, cog, guild, 'speed', *args)
+
+    assert str(raised.value) == NO_PROBLEMS_MESSAGE
+    assert drawn.saved == 0
+    posted.assert_not_awaited()

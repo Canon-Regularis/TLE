@@ -1,5 +1,7 @@
 import io
+import logging
 from collections.abc import Sequence
+from pathlib import Path
 
 import discord
 import matplotlib
@@ -20,9 +22,37 @@ rating_color_cycler = cycler(
     'color', ['#5d4dff', '#009ccc', '#00ba6a', '#b99d27', '#cb2aff']
 )
 
-fontprop = matplotlib.font_manager.FontProperties(
-    fname=constants.NOTO_SANS_CJK_REGULAR_FONT_PATH
-)
+logger = logging.getLogger(__name__)
+
+
+def cjk_fontprop(path: Path) -> matplotlib.font_manager.FontProperties:
+    """The font at ``path``, which has Chinese, Japanese and Korean letters,
+    or matplotlib's default font if there is no such file: a plot drawn with a
+    missing font fails.
+    """
+    if path.is_file():
+        return matplotlib.font_manager.FontProperties(fname=path)
+    return matplotlib.font_manager.FontProperties()
+
+
+# For legends of member names, which may be in any script. The Docker image
+# installs the font; a bot run without Docker may not have it.
+fontprop = cjk_fontprop(constants.NOTO_SANS_CJK_REGULAR_FONT_PATH)
+
+
+def warn_of_missing_cjk_font(
+    path: Path = constants.NOTO_SANS_CJK_REGULAR_FONT_PATH,
+) -> None:
+    """Warn if the font of member names in plots is missing. Logged once the
+    log channel is listening.
+    """
+    if not path.is_file():
+        logger.warning(
+            f'{path} is missing, so the plots of gitgud, duel and rated virtual '
+            'contest ratings show names in Chinese, Japanese or Korean as '
+            'boxes. Install fonts-noto-cjk, or put NotoSansCJK-Regular.ttc '
+            'there.'
+        )
 
 
 # String wrapper to avoid the underscore behavior in legends

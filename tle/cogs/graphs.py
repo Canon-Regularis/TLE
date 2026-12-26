@@ -51,6 +51,17 @@ NO_RATED_MEMBERS_MESSAGE = (
 NO_COUNTRIES_MESSAGE = (
     'No member of this server has linked a Codeforces handle with a country yet.'
 )
+# The replies to plots with nothing to plot: no solve within the filters, no
+# rating changes stored (cache.db is new or was deleted, and only the bot
+# owner's ;cache ratingchanges all refills it), no gitgud problem solved, or
+# no contest left by +peak.
+NO_PROBLEMS_MESSAGE = 'There are no problems within the specified parameters.'
+NO_RATINGS_MESSAGE = (
+    'The bot has no Codeforces ratings stored yet, so there is nothing to plot. '
+    'The bot owner can load them with `;cache ratingchanges all`.'
+)
+NO_GITGUD_MESSAGE = 'No gitgud problem solved yet, so there is nothing to plot.'
+NO_PEAKS_MESSAGE = 'None of the contests plotted set a new highest rating.'
 # ;plot extreme's replies when the bot has the problems of none of the
 # handle's rated contests, or only problems that Codeforces hasn't rated yet,
 # and its note on a plot that leaves some of the contests out.
@@ -442,16 +453,17 @@ class Graphs(commands.Cog):
             max_rate = 0
             res: list[cf.RatingChange] = []
             for data in user:
-                old_rating = data.oldRating
-                if old_rating == 0:
-                    old_rating = 1500
-                if data.newRating - old_rating >= 0 and data.newRating >= max_rate:
+                # A first contest rises from 0, so it gives the first peak:
+                # since 2020 a newcomer's often ends far below 1500.
+                if data.newRating >= data.oldRating and data.newRating >= max_rate:
                     max_rate = data.newRating
                     res.append(data)
             return res
 
         if peak:
             resp = [max_prefix(user) for user in resp]
+            if not any(resp):
+                raise GraphCogError(NO_PEAKS_MESSAGE)
 
         plt.clf()
         plt.axes().set_prop_cycle(gc.rating_color_cycler)
@@ -601,9 +613,7 @@ class Graphs(commands.Cog):
         all_solved_subs = [filt.filter_subs(submissions) for submissions in resp]
 
         if not any(all_solved_subs):
-            raise GraphCogError(
-                'There are no problems within the specified parameters.'
-            )
+            raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
         plt.clf()
         plt.xlabel('Problem rating')
@@ -700,9 +710,7 @@ class Graphs(commands.Cog):
         all_solved_subs = [filt.filter_subs(submissions) for submissions in resp]
 
         if not any(all_solved_subs):
-            raise GraphCogError(
-                'There are no problems within the specified parameters.'
-            )
+            raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
         plt.clf()
         plt.xlabel('Time')
@@ -814,9 +822,7 @@ class Graphs(commands.Cog):
         all_solved_subs = [filt.filter_subs(submissions) for submissions in resp]
 
         if not any(all_solved_subs):
-            raise GraphCogError(
-                'There are no problems within the specified parameters.'
-            )
+            raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
         plt.clf()
         plt.xlabel('Time')
@@ -1148,6 +1154,8 @@ class Graphs(commands.Cog):
         ]
 
         ratings = self.bot.cf_cache.rating_changes_cache.get_all_ratings()
+        if not ratings:
+            raise GraphCogError(NO_RATINGS_MESSAGE)
         ratings = np.array(sorted(ratings))
         n = len(ratings)
         perc = 100 * np.arange(n) / n
@@ -1283,6 +1291,8 @@ class Graphs(commands.Cog):
             [x[0] for x in await self.bot.user_db.howgud(member.id)]
             for member in members
         ]
+        if not any(deltas):
+            raise GraphCogError(NO_GITGUD_MESSAGE)
         labels = [
             gc.StrWrap(f'{member.display_name}: {len(delta)}')
             for member, delta in zip(members, deltas, strict=False)
@@ -1590,12 +1600,15 @@ class Graphs(commands.Cog):
         )
         resp = [await cf.user.status(handle=handle) for handle in handles]
         all_solved_subs = [filt.filter_subs(submissions) for submissions in resp]
+        if not any(all_solved_subs):
+            raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
         plt.clf()
         plt.xlabel('Rating')
         plt.ylabel('Minutes spent')
 
         max_time: float = 0  # for ylim
+        lines: list[mlines.Line2D] = []  # each handle's, for the legend
 
         for submissions in all_solved_subs:
             scatter_points: list[list[float]] = []  # only matters if +scatter
@@ -1650,13 +1663,19 @@ class Graphs(commands.Cog):
             ys = [avg_by_rating[rating] for rating in xs]
 
             max_time = max(max_time, max(ys, default=0))
-            plt.plot(xs, ys)
-            # Filters that leave no solve leave nothing to scatter.
+            (line,) = plt.plot(xs, ys)
+            lines.append(line)
+            # Filters that leave no solve leave nothing to scatter. The points
+            # take their handle's colour, and the legend names only the lines.
             if add_scatter and scatter_points:
-                plt.scatter(*zip(*scatter_points, strict=False), s=point_size)
+                plt.scatter(
+                    *zip(*scatter_points, strict=False),
+                    s=point_size,
+                    color=line.get_color(),
+                )
 
         labels = [gc.StrWrap(handle) for handle in handles]
-        plt.legend(labels)
+        plt.legend(lines, labels)
         plt.ylim(0, max_time + 5)
 
         # make xticks divisible by 100
