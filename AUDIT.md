@@ -489,7 +489,7 @@ These issues must be addressed when migrating from discord.py 1.7.3 to 2.x:
 | Line | Issue | Severity |
 |------|-------|----------|
 | ~~39-50~~ | ~~Temp file not cleaned up on exception (no try/finally)~~ | ~~RESOLVED - replaced with `io.BytesIO()`~~ |
-| ~~N/A~~ | ~~No `plt.close()` after figure creation - memory leak~~ | ~~RESOLVED - added `plt.close()`~~ |
+| ~~N/A~~ | ~~No `plt.close()` after figure creation - memory leak~~ | ~~RESOLVED - added `plt.close()`; since #70 each plot is a `Figure` of its own, which pyplot never holds, so nothing keeps it once sent~~ |
 | ~~N/A~~ | ~~Hardcoded font path with no fallback~~ | ~~RESOLVED - falls back to matplotlib's default font and warns at startup (#69)~~ |
 
 ### `tle/util/events.py` (188 lines)
