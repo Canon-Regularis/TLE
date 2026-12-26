@@ -1113,6 +1113,16 @@ Feel free to add any extra variables your cogs consume; Compose passes
 every key in `.env` to the container. Run without Docker, the bot reads
 `.env` itself; variables already set in the environment take precedence.
 
+Run without Docker, also install the Noto CJK font, which the Docker image
+has. The bot reads it from
+`/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`, where Debian and
+Ubuntu's `fonts-noto-cjk` puts it; on another Linux, put that file there. The
+plots of gitgud, duel and rated virtual contest ratings write member names in
+it. Without it they use matplotlib's default font, which shows Chinese,
+Japanese and Korean letters as boxes, and the bot warns of it in the log
+channel when it starts. Where that folder can't be written, as on macOS, the
+plots keep the default font and the warning stays.
+
 ### The log channel
 
 The bot posts its warnings and errors, TLE's and KCPC's, in the channel that
