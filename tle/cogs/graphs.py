@@ -1,7 +1,5 @@
-import bisect
 import collections
 import datetime as dt
-import itertools
 import math
 import time
 from collections.abc import Generator, Sequence
@@ -9,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 import matplotlib
-import numpy as np
 import pandas as pd
 import seaborn as sns
 from discord import app_commands
@@ -31,6 +28,7 @@ from tle.util import (
     graph_common as gc,
     hybrid,
     markdown,
+    plot_data as plots,
 )
 from tle.util.cache import ContestNotFound
 from tle.util.context import GuildContext
@@ -265,20 +263,10 @@ def _plot_extreme(
         for contest, problemset, subs in packed_contest_subs_problemset
         if (end_time := contest.end_time) is not None
     ]
-    regular = []
-    fullsolves = []
-    nosolves = []
-    for t, (mn, mx) in extremes:
-        if mn and mx:
-            regular.append((t, mn, mx))
-        elif mx:
-            fullsolves.append((t, mx))
-        elif mn:
-            nosolves.append((t, mn))
-        else:
-            # No rated problems in the contest, which means rating is not yet
-            # available for problems in this contest. Skip this data point.
-            pass
+    classified = plots.classify_extremes(extremes)
+    regular = classified.regular
+    fullsolves = classified.fullsolves
+    nosolves = classified.nosolves
 
     solvedcolor = 'tab:orange'
     unsolvedcolor = 'tab:blue'
@@ -775,12 +763,12 @@ class Graphs(commands.Cog):
                 for name, times in zip(nice_names, all_times, strict=False)
             ]
 
-            dlo = min(itertools.chain.from_iterable(all_times)).date()
-            dhi = min(
-                dt.datetime.today() + dt.timedelta(days=1),
-                dt.datetime.fromtimestamp(filt.dhi),
-            ).date()
-            phase_cnt = math.ceil((dhi - dlo) / phase_time)
+            window = plots.hist_window(
+                all_times,
+                phase_time=phase_time,
+                before=dt.datetime.fromtimestamp(filt.dhi),
+                today=dt.datetime.today(),
+            )
             total = sum(map(len, all_times))
 
             def draw_bars(ax: Axes) -> None:
@@ -788,8 +776,8 @@ class Graphs(commands.Cog):
                     all_times,  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
                     stacked=True,
                     label=labels,
-                    range=(dhi - phase_cnt * phase_time, dhi),  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
-                    bins=min(40, phase_cnt),
+                    range=(window.start, window.end),  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
+                    bins=plots.hist_bin_count(window.phases, 1),
                 )
                 ax.legend(
                     title=f'{handle}: {total}',
@@ -807,22 +795,21 @@ class Graphs(commands.Cog):
 
             # StrWrap keeps a label that begins with _ in the legend.
             labels = [
-                gc.StrWrap(f'{handle}: {len(times)}')
-                for handle, times in zip(handles, all_times, strict=False)
+                gc.StrWrap(label) for label in plots.count_labels(handles, all_times)
             ]
 
-            dlo = min(itertools.chain.from_iterable(all_times)).date()
-            dhi = min(
-                dt.datetime.today() + dt.timedelta(days=1),
-                dt.datetime.fromtimestamp(filt.dhi),
-            ).date()
-            phase_cnt = math.ceil((dhi - dlo) / phase_time)
+            window = plots.hist_window(
+                all_times,
+                phase_time=phase_time,
+                before=dt.datetime.fromtimestamp(filt.dhi),
+                today=dt.datetime.today(),
+            )
 
             def draw_bars(ax: Axes) -> None:
                 ax.hist(
                     all_times,  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
-                    range=(dhi - phase_cnt * phase_time, dhi),  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
-                    bins=min(40 // len(handles), phase_cnt),
+                    range=(window.start, window.end),  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
+                    bins=plots.hist_bin_count(window.phases, len(handles)),
                 )
                 ax.legend(labels)
 
@@ -1190,11 +1177,9 @@ class Graphs(commands.Cog):
         all_ratings = self.bot.cf_cache.rating_changes_cache.get_all_ratings()
         if not all_ratings:
             raise GraphCogError(NO_RATINGS_MESSAGE)
-        ratings = np.array(sorted(all_ratings))
-        n = len(ratings)
-        perc = 100 * np.arange(n) / n
+        ratings, perc = plots.percentile_curve(all_ratings)
 
-        users_to_mark = {}
+        users_to_mark: dict[str, tuple[int, float]] = {}
         if not nomarker:
             handles = await cf_common.resolve_handles(
                 ctx, self.converter, remaining or (ctx.author,), mincnt=0, maxcnt=50
@@ -1204,31 +1189,17 @@ class Graphs(commands.Cog):
             for info in infos:
                 if info.rating is None:
                     raise GraphCogError(f'User `{info.handle}` is not rated')
-                ix = bisect.bisect_left(ratings, info.rating)
-                cent = 100 * ix / len(ratings)
-                users_to_mark[info.handle] = info.rating, cent
+                users_to_mark[info.handle] = (
+                    info.rating,
+                    plots.percentile_of(ratings, info.rating),
+                )
 
-        if users_to_mark:
-            ymin: float = min(point[1] for point in users_to_mark.values())
-            ymax: float = max(point[1] for point in users_to_mark.values())
-            if zoom:
-                ymargin = max(0.5, (ymax - ymin) * 0.1)
-                ymin -= ymargin
-                ymax += ymargin
-            else:
-                ymin = min(-1.5, ymin - 8)
-                ymax = max(101.5, ymax + 8)
-        else:
-            ymin, ymax = -1.5, 101.5
-
-        if users_to_mark and zoom:
-            xmin: float = min(point[0] for point in users_to_mark.values())
-            xmax: float = max(point[0] for point in users_to_mark.values())
-            xmargin = max(20, (xmax - xmin) * 0.1)
-            xmin -= xmargin
-            xmax += xmargin
-        else:
-            xmin, xmax = float(ratings[0]), float(ratings[-1])
+        limits = plots.centile_limits(
+            users_to_mark.values(),
+            zoom=zoom,
+            lowest=float(ratings[0]),
+            highest=float(ratings[-1]),
+        )
 
         def draw(fig: Figure, ax: Axes) -> None:
             ax.plot(ratings, perc, color='#00000099')
@@ -1250,24 +1221,21 @@ class Graphs(commands.Cog):
                 )
                 ax.add_patch(rect)
 
-            ax.set_xlim(xmin, xmax)
-            ax.set_ylim(ymin, ymax)
+            ax.set_xlim(limits.xmin, limits.xmax)
+            ax.set_ylim(limits.ymin, limits.ymax)
 
             # Mark users in plot
             for user, point in users_to_mark.items():
-                astr = f'{user} ({round(point[1], 2)})' if exact else user
-                apos = (
-                    ('left', 'top')
-                    if point[0] <= (xmax + xmin) // 2
-                    else ('right', 'bottom')
+                astr, ha, va = plots.centile_annotation(
+                    user, point, exact=exact, limits=limits
                 )
                 ax.annotate(
                     astr,
                     xy=point,
                     xytext=(0, 0),
                     textcoords='offset points',
-                    ha=apos[0],
-                    va=apos[1],
+                    ha=ha,
+                    va=va,
                 )
                 ax.plot(
                     *point,
@@ -1348,9 +1316,7 @@ class Graphs(commands.Cog):
             ;plot country Poland "United Kingdom"
         """
         # An empty argument says nothing, and a country given twice is one.
-        countries = tuple(
-            dict.fromkeys(country.title() for country in countries if country)
-        )
+        countries = plots.asked_countries(countries)
         max_countries = 8
         if len(countries) > max_countries:
             raise GraphCogError(f'At most {max_countries} countries may be specified.')
@@ -1362,8 +1328,7 @@ class Graphs(commands.Cog):
         if not country_list:
             if not counter:
                 raise GraphCogError(NO_COUNTRIES_MESSAGE)
-            # list because seaborn complains for tuple.
-            country_list, counts = map(list, zip(*counter.most_common(), strict=False))
+            country_list, counts = plots.country_bars(counter)
 
             def draw(fig: Figure, ax: Axes) -> None:
                 sns.barplot(x=country_list, y=counts, ax=ax)
@@ -1413,11 +1378,7 @@ class Graphs(commands.Cog):
                 for _, rating in data
             }
             df = pd.DataFrame(data, columns=['Country', 'Rating'])
-            column_order = sorted(
-                (c for c in country_list if counter[c]),
-                key=lambda c: counter[c],
-                reverse=True,
-            )
+            column_order = plots.country_order(country_list, counter)
 
             def draw(fig: Figure, ax: Axes) -> None:
                 sns.swarmplot(
@@ -1504,23 +1465,11 @@ class Graphs(commands.Cog):
             if rating_change.handle.lower() in marked:
                 users_to_mark[rating_change.handle] = (rating_change.rank, user_delta)
 
-        ymargin = 50
-        xmargin = 50
-        if users_to_mark and zoom:
-            xmin = min(point[0] for point in users_to_mark.values())
-            xmax = max(point[0] for point in users_to_mark.values())
-            ymin = min(point[1] for point in users_to_mark.values())
-            ymax = max(point[1] for point in users_to_mark.values())
-        else:
-            ylim = 0
-            if users_to_mark:
-                ylim = max(abs(point[1]) for point in users_to_mark.values())
-            ylim = max(ylim, 200)
-
-            xmin = 0
-            xmax = max(rating_change.rank for rating_change in rating_changes)
-            ymin = -ylim
-            ymax = ylim
+        limits = plots.visualrank_limits(
+            users_to_mark.values(),
+            max_rank=max(rating_change.rank for rating_change in rating_changes),
+            zoom=zoom,
+        )
 
         ranks = []
         delta = []
@@ -1528,10 +1477,7 @@ class Graphs(commands.Cog):
         for rating_change in rating_changes:
             user_delta = rating_change.newRating - rating_change.oldRating
 
-            if (
-                xmin - xmargin <= rating_change.rank <= xmax + xmargin
-                and ymin - ymargin <= user_delta <= ymax + ymargin
-            ):
+            if plots.in_visualrank_view(rating_change.rank, user_delta, limits):
                 ranks.append(rating_change.rank)
                 delta.append(user_delta)
                 rank_color = cf.rating2rank(rating_change.oldRating).color_graph
@@ -1547,8 +1493,9 @@ class Graphs(commands.Cog):
             ax.set_xlabel('Rank')
             ax.set_ylabel('Rating Changes')
 
-            ax.set_xlim(xmin - xmargin, xmax + xmargin)
-            ax.set_ylim(ymin - ymargin, ymax + ymargin)
+            margin = plots.VISUALRANK_MARGIN
+            ax.set_xlim(limits.xmin - margin, limits.xmax + margin)
+            ax.set_ylim(limits.ymin - margin, limits.ymax + margin)
             ax.scatter(ranks, delta, s=mark_size, c=color)
 
             for handle, point in users_to_mark.items():
@@ -1616,64 +1563,24 @@ class Graphs(commands.Cog):
         if not any(all_solved_subs):
             raise GraphCogError(NO_PROBLEMS_MESSAGE)
 
-        max_time: float = 0  # for ylim
         # Each handle's average line, and its solves if +scatter.
-        curves: list[tuple[list[int | None], list[float], list[list[float]]]] = []
-
-        for submissions in all_solved_subs:
-            scatter_points: list[list[float]] = []  # only matters if +scatter
-
-            solved_by_contest: dict[int | None, list[tuple[int, int | None, str]]] = (
-                collections.defaultdict(list)
-            )
-            for submission in submissions:
-                # (solve_time, problem rating, problem index) for each solved problem
-                solved_by_contest[submission.contestId].append(
-                    (
+        curves = [
+            plots.speed_curve(
+                (
+                    plots.Solve(
+                        submission.contestId,
                         submission.relativeTimeSeconds,
                         submission.problem.rating,
                         submission.problem.index,
                     )
-                )
-
-            time_by_rating: dict[int | None, list[float]] = collections.defaultdict(
-                list
+                    for submission in submissions
+                ),
+                use_median=use_median,
+                with_points=add_scatter,
             )
-            avg_by_rating: dict[int | None, float] = {}
-            for events in solved_by_contest.values():
-                sorted_events = sorted(events, key=lambda e: e[0])
-                solved_subproblems: dict[str, float] = {}
-                last_ac_time = 0
-
-                for current_ac_time, rating, problem_index in sorted_events:
-                    time_to_solve: float = current_ac_time - last_ac_time
-                    last_ac_time = current_ac_time
-
-                    # If there are subproblems, add total time for previous
-                    # subproblems to current one
-                    if len(problem_index) == 2 and problem_index[1].isdigit():
-                        time_to_solve += solved_subproblems.get(problem_index[0], 0)
-                        solved_subproblems[problem_index[0]] = time_to_solve
-
-                    time_by_rating[rating].append(time_to_solve / 60)  # in minutes
-
-            for rating in time_by_rating.keys():
-                times = time_by_rating[rating]
-                if use_median:
-                    avg_by_rating[rating] = float(np.median(times))
-                else:
-                    avg_by_rating[rating] = sum(times) / len(times)
-
-                if add_scatter:
-                    for t in times:
-                        scatter_points.append([float(rating or 0), t])
-                        max_time = max(max_time, t)
-
-            xs = sorted(avg_by_rating.keys(), key=lambda r: r if r is not None else 0)
-            ys = [avg_by_rating[rating] for rating in xs]
-
-            max_time = max(max_time, max(ys, default=0))
-            curves.append((xs, ys, scatter_points))
+            for submissions in all_solved_subs
+        ]
+        max_time = plots.speed_max_minutes(curves)  # for ylim
 
         labels = [gc.StrWrap(handle) for handle in handles]
 

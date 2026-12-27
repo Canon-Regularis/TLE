@@ -947,6 +947,7 @@ async def test_the_extremes_plot_of_contests_all_solved_or_none_solved(
     guild: MagicMock,
     events: list[str],
     posted: AsyncMock,
+    drawn: 'Drawn',
     monkeypatch: pytest.MonkeyPatch,
     legend: bool,
 ) -> None:
@@ -972,6 +973,16 @@ async def test_the_extremes_plot_of_contests_all_solved_or_none_solved(
     ]
     embed, _ = plot_sent(posted)
     assert embed.description is None
+    # The contest solved through is a star at its hardest problem, in the
+    # solved colour; the other a cross at its easiest, in the unsolved one.
+    # Each point is drawn over an outline of its own.
+    solved, unsolved = to_rgba('tab:orange'), to_rgba('tab:blue')
+    marked = {
+        colour: ys
+        for colour, ys in zip(drawn.scatter_colours, drawn.scatter_ys, strict=True)
+        if colour in (solved, unsolved)
+    }
+    assert marked == {solved: [2000.0], unsolved: [800.0]}
 
 
 # The help of the plot group
@@ -1077,6 +1088,9 @@ async def test_visualrank_matches_handles_whatever_their_case(
     assert drawn.scatter_xs == [[1, 2]]
     assert drawn.annotations == ['Carol']
     assert drawn.figsize == (12.0, 8.0)
+    # Every rank, and at least 200 either way, with a margin of 50.
+    assert drawn.xlim == (-50, 52)
+    assert drawn.ylim == (-250, 250)
 
 
 # The heaviest plots run one at a time in a server
@@ -1325,6 +1339,10 @@ class Drawn:
         self.x_label_alignments: list[str] = []
         # The thread each plot was drawn in.
         self.threads: list[str] = []
+        # The view's limits, and how many bars (and other patches) it has.
+        self.xlim: tuple[float, float] = (0, 0)
+        self.ylim: tuple[float, float] = (0, 0)
+        self.bars = 0
 
 
 def colour(artist: Any) -> tuple[float, ...]:
@@ -1384,6 +1402,9 @@ def drawn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drawn]:
             sorted(float(y) for _, y in points.get_offsets())
             for points in ax.collections
         ]
+        record.xlim = tuple(map(float, ax.get_xlim()))
+        record.ylim = tuple(map(float, ax.get_ylim()))
+        record.bars = len(ax.patches)
 
     def rendered(
         draw: gc.Draw, figsize: tuple[float, float] | None = None
@@ -1649,6 +1670,18 @@ async def test_a_plot_of_two_handles_labels_each_with_its_count(
 
 
 @with_codeforces
+async def test_a_histogram_of_two_handles_shares_its_bars(
+    bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
+) -> None:
+    await run_plot(bot, cog, guild, 'hist', 'alice', 'bob')
+
+    plot_sent(posted)
+    # The window runs from the first solve, in 2025, to tomorrow: far more
+    # than 20 days, so each handle gets 20 of the 40 bars.
+    assert drawn.bars == 40
+
+
+@with_codeforces
 async def test_the_curve_counts_up_each_solve(
     bot: GraphsBot, cog: Graphs, guild: MagicMock, posted: AsyncMock, drawn: Drawn
 ) -> None:
@@ -1755,15 +1788,21 @@ async def test_the_scatter_plot_says_so_when_there_is_nothing_to_plot(
     posted.assert_not_awaited()
 
 
+# What the percentile plot shows: every rating the bot knows and every
+# percentile, or with +zoom just around alice (1600, at 60%).
+WHOLE_VIEW = ((1200, 2400), (-1.5, 101.5))
+ALICE_VIEW = ((1580, 1620), (59.5, 60.5))
+
+
 @with_codeforces
 @pytest.mark.parametrize(
-    ('args', 'marked'),
+    ('args', 'marked', 'view'),
     [
-        ((), ['alice']),
-        (('alice', 'bob'), ['alice', 'bob']),
-        (('alice', 'bob', '+exact'), ['alice (60.0)', 'bob (80.0)']),
-        (('alice', '+zoom'), ['alice']),
-        (('+nomarker',), []),
+        ((), ['alice'], WHOLE_VIEW),
+        (('alice', 'bob'), ['alice', 'bob'], WHOLE_VIEW),
+        (('alice', 'bob', '+exact'), ['alice (60.0)', 'bob (80.0)'], WHOLE_VIEW),
+        (('alice', '+zoom'), ['alice'], ALICE_VIEW),
+        (('+nomarker',), [], WHOLE_VIEW),
     ],
     ids=['yours', 'two handles', 'exact', 'zoomed', 'nobody'],
 )
@@ -1776,6 +1815,7 @@ async def test_the_percentile_plot_marks_each_handle(
     codeforces: MagicMock,
     args: tuple[str, ...],
     marked: list[str],
+    view: tuple[tuple[float, float], tuple[float, float]],
 ) -> None:
     await run_plot(bot, cog, guild, 'centile', *args)
 
@@ -1784,6 +1824,7 @@ async def test_the_percentile_plot_marks_each_handle(
     assert drawn.annotations == marked
     # The percentile of each rating the bot knows.
     assert drawn.lines[0] == (ALL_RATINGS, [0.0, 20.0, 40.0, 60.0, 80.0])
+    assert (drawn.xlim, drawn.ylim) == view
     if not marked:
         codeforces.info.assert_not_awaited()
 
