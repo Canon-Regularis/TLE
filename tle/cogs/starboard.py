@@ -4,14 +4,18 @@ import contextlib
 import logging
 import re
 import unicodedata
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from tle import constants
-from tle.util import discord_common, markdown
+from tle.util import discord_common, hybrid, markdown
+from tle.util.context import GuildContext
+
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
 
 # A colour as admins type it: six hex digits, after an optional # or 0x.
 _COLOUR = re.compile(r'(?:#|0[xX])?([0-9a-fA-F]{6})')
@@ -267,7 +271,7 @@ class Starboard(commands.Cog):
     switch it off with /starboard follow_deletes.
     """
 
-    def __init__(self, bot: commands.Bot) -> None:
+    def __init__(self, bot: 'TLEBot') -> None:
         self.bot = bot
         self.locks: dict[int, asyncio.Lock] = {}
         # The messages most recently deleted, newest last.
@@ -296,6 +300,8 @@ class Starboard(commands.Cog):
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         """The server's starboard emojis, those with ``current`` in them first."""
+        if interaction.guild_id is None:
+            return []  # in a DM: no server, no emojis
         emojis = await self.bot.user_db.get_starboard_emojis(interaction.guild_id)
         # Discord takes no suggestion longer than 100 characters.
         emojis = [emoji for emoji in emojis if len(emoji) <= _CHOICE_LIMIT]
@@ -376,7 +382,9 @@ class Starboard(commands.Cog):
         if channel_id is None:
             entry = await self.bot.user_db.get_starboard_entry(guild_id, emoji)
             channel_id = None if entry is None else entry[0]
-        channel = None if channel_id is None else self.bot.get_channel(channel_id)
+        channel = discord_common.message_channel(
+            None if channel_id is None else self.bot.get_channel(channel_id)
+        )
         if channel is None:
             self.logger.info(f'Kept repost {repost_id}: its channel is unknown')
             return
@@ -392,7 +400,14 @@ class Starboard(commands.Cog):
     @staticmethod
     def prepare_embed(message: discord.Message, color: int) -> discord.Embed:
         embed = discord.Embed(color=color, timestamp=message.created_at)
-        embed.add_field(name='Channel', value=message.channel.mention)
+        channel = message.channel
+        # Always a server's channel; a direct message's would have no mention.
+        mention = (
+            f'<#{channel.id}>'
+            if isinstance(channel, (discord.DMChannel, discord.GroupChannel))
+            else channel.mention
+        )
+        embed.add_field(name='Channel', value=mention)
         embed.add_field(name='Jump to', value=f'[Original]({message.jump_url})')
 
         if message.content:
@@ -454,8 +469,14 @@ class Starboard(commands.Cog):
         emoji: str,
         payload: discord.RawReactionActionEvent,
     ) -> None:
-        guild = self.bot.get_guild(payload.guild_id)
-        starboard_channel = guild.get_channel(channel_id)
+        guild = (
+            None if payload.guild_id is None else self.bot.get_guild(payload.guild_id)
+        )
+        if guild is None:
+            return  # not a server's message, or one the bot has left
+        starboard_channel = discord_common.message_channel(
+            guild.get_channel(channel_id)
+        )
         if starboard_channel is None:
             self._report_once(
                 guild,
@@ -465,7 +486,9 @@ class Starboard(commands.Cog):
             )
             return
 
-        channel = self.bot.get_channel(payload.channel_id)
+        channel = discord_common.message_channel(
+            self.bot.get_channel(payload.channel_id)
+        )
         if channel is None:
             raise StarboardCogError('Channel of the message not found')
         kept = self._kept_from_starboard(guild, channel, starboard_channel)
@@ -520,7 +543,7 @@ class Starboard(commands.Cog):
             )
             return
 
-        lock = self.locks.setdefault(payload.guild_id, asyncio.Lock())
+        lock = self.locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
             if message.id in self.deleted:
                 return
@@ -549,7 +572,7 @@ class Starboard(commands.Cog):
                 ('repost them', starboard_channel.id),
             )
             await self.bot.user_db.add_starboard_message(
-                message.id, star_msg.id, payload.guild_id, emoji, starboard_channel.id
+                message.id, star_msg.id, guild.id, emoji, starboard_channel.id
             )
             self.logger.info(f'Added message {message.id} to starboard under {emoji}')
 
@@ -577,6 +600,7 @@ class Starboard(commands.Cog):
             settings = access.guild_access(guild.id)
             if settings.broken:
                 return "the server's access settings need repair"
+            place: int | None
             if isinstance(channel, discord.Thread):
                 place = channel.parent_id
             else:
@@ -595,8 +619,8 @@ class Starboard(commands.Cog):
             return 'not every reader of the starboard can see its channel'
         return None
 
-    @commands.hybrid_group(brief='Show the starboard commands', fallback='show')
-    async def starboard(self, ctx: commands.Context) -> None:
+    @hybrid.group(brief='Show the starboard commands', fallback='show')
+    async def starboard(self, ctx: GuildContext) -> None:
         """Show the starboard commands.
 
         Once a message gets enough reactions with a starboard emoji, the bot
@@ -626,7 +650,7 @@ class Starboard(commands.Cog):
     )
     async def add(
         self,
-        ctx: commands.Context,
+        ctx: GuildContext,
         emoji: str,
         threshold: Threshold,
         color: str | None = None,
@@ -666,7 +690,7 @@ class Starboard(commands.Cog):
     @starboard.command(brief='Delete a starboard emoji and its settings')
     @app_commands.describe(emoji='The starboard emoji to delete')
     @app_commands.autocomplete(emoji=emoji_autocomplete)
-    async def delete(self, ctx: commands.Context, emoji: str) -> None:
+    async def delete(self, ctx: GuildContext, emoji: str) -> None:
         """Delete a starboard emoji, with its channel, threshold and colour. Its
         reposts stay.
 
@@ -688,7 +712,7 @@ class Starboard(commands.Cog):
     )
     @app_commands.autocomplete(emoji=emoji_autocomplete)
     async def edit_threshold(
-        self, ctx: commands.Context, emoji: str, threshold: Threshold
+        self, ctx: GuildContext, emoji: str, threshold: Threshold
     ) -> None:
         """Change how many reactions with a starboard emoji a message needs to
         be reposted.
@@ -710,7 +734,7 @@ class Starboard(commands.Cog):
         color='The new colour of its reposts, as six hex digits such as #ffd700',
     )
     @app_commands.autocomplete(emoji=emoji_autocomplete)
-    async def edit_color(self, ctx: commands.Context, emoji: str, color: str) -> None:
+    async def edit_color(self, ctx: GuildContext, emoji: str, color: str) -> None:
         """Change the colour of a starboard emoji's reposts. Reposts made
         already keep their colour.
 
@@ -732,7 +756,7 @@ class Starboard(commands.Cog):
         emoji='The emoji whose starred messages are posted in this channel'
     )
     @app_commands.autocomplete(emoji=emoji_autocomplete)
-    async def here(self, ctx: commands.Context, emoji: str) -> None:
+    async def here(self, ctx: GuildContext, emoji: str) -> None:
         """Post an emoji's starred messages in this channel: a message that gets
         enough reactions with the emoji is reposted here. This replaces the
         emoji's earlier channel, if it had one.
@@ -743,16 +767,15 @@ class Starboard(commands.Cog):
             /starboard here ⭐
             ;starboard here ⭐
         """
-        if isinstance(ctx.channel, discord.Thread):
+        channel = discord_common.message_channel(ctx.channel)
+        if channel is None or isinstance(channel, discord.Thread):
             raise StarboardCogError(discord_common.NOT_IN_A_THREAD_MESSAGE)
         emoji = emoji.strip()
         if not is_emoji(emoji):
             raise StarboardCogError(BAD_EMOJI_TEXT)
-        await self.bot.user_db.set_starboard_channel(
-            ctx.guild.id, emoji, ctx.channel.id
-        )
-        text = HERE_TEXT.format(emoji=emoji, channel=ctx.channel.mention)
-        missing = _missing(ctx.channel, ctx.guild.me, _POST_PERMISSIONS)
+        await self.bot.user_db.set_starboard_channel(ctx.guild.id, emoji, channel.id)
+        text = HERE_TEXT.format(emoji=emoji, channel=channel.mention)
+        missing = _missing(channel, ctx.guild.me, _POST_PERMISSIONS)
         if not missing:
             await ctx.send(embed=discord_common.embed_success(text))
             return
@@ -768,7 +791,7 @@ class Starboard(commands.Cog):
     @starboard.command(brief="Stop posting an emoji's starred messages")
     @app_commands.describe(emoji='The emoji whose starred messages to stop posting')
     @app_commands.autocomplete(emoji=emoji_autocomplete)
-    async def clear(self, ctx: commands.Context, emoji: str) -> None:
+    async def clear(self, ctx: GuildContext, emoji: str) -> None:
         """Stop posting an emoji's starred messages, by clearing its channel. The
         emoji keeps its threshold and colour, so /starboard here starts posting
         them again.
@@ -794,7 +817,7 @@ class Starboard(commands.Cog):
         ),
     )
     @app_commands.autocomplete(emoji=emoji_autocomplete)
-    async def remove(self, ctx: commands.Context, emoji: str, message: str) -> None:
+    async def remove(self, ctx: GuildContext, emoji: str, message: str) -> None:
         """Forget that a message was reposted with a starboard emoji, so that it
         can be reposted again. The repost stays, but deleting it has the same
         effect. Give the link of the message or of its repost, from Copy Message
@@ -827,9 +850,7 @@ class Starboard(commands.Cog):
         on='True to delete the reposts of a deleted message, False to keep them; '
         'shows which it is if left out'
     )
-    async def follow_deletes(
-        self, ctx: commands.Context, on: bool | None = None
-    ) -> None:
+    async def follow_deletes(self, ctx: GuildContext, on: bool | None = None) -> None:
         """Choose whether deleting a message also deletes its reposts. It does,
         unless you switch it off. Leave the choice out to see which it is.
 
@@ -846,10 +867,10 @@ class Starboard(commands.Cog):
 
     @discord_common.send_error_if(StarboardCogError)
     async def cog_command_error(
-        self, ctx: commands.Context, error: commands.CommandError
+        self, ctx: commands.Context['TLEBot'], error: commands.CommandError
     ) -> None:
         pass
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     await bot.add_cog(Starboard(bot))

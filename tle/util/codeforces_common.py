@@ -7,7 +7,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord.ext import commands
@@ -16,13 +16,16 @@ from tle import constants
 from tle.util import codeforces_api as cf, db, events, markdown
 from tle.util.cache import CacheSystem, ContestNotFound
 
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
+    from tle.util.context import GuildContext
+
 logger = logging.getLogger(__name__)
 
-# Connection to database
-user_db: Any = None
-
-# Cache system
-cf_cache: Any = None
+# The user database and the Codeforces caches, once initialize has set them
+# up; get_user_db and get_cf_cache give them.
+user_db: db.UserDbConn | None = None
+cf_cache: CacheSystem | None = None
 
 # Event system
 event_sys = events.EventSystem()
@@ -32,7 +35,7 @@ _contest_id_to_writers_map: dict[int, list[str]] | None = None
 active_groups: defaultdict[str, set[int]] = defaultdict(set)
 
 
-async def initialize(bot: Any, nodb: bool) -> None:
+async def initialize(bot: 'TLEBot', nodb: bool) -> None:
     global cf_cache
     global user_db
     global event_sys
@@ -67,6 +70,20 @@ async def initialize(bot: Any, nodb: bool) -> None:
     bot.event_sys = event_sys
 
     _contest_id_to_writers_map = _load_contest_writers()
+
+
+def get_user_db() -> db.UserDbConn:
+    """The user database. ``RuntimeError`` before ``initialize``."""
+    if user_db is None:
+        raise RuntimeError('The user database is used before it is set up')
+    return user_db
+
+
+def get_cf_cache() -> CacheSystem:
+    """The Codeforces caches. ``RuntimeError`` before ``initialize``."""
+    if cf_cache is None:
+        raise RuntimeError('The Codeforces caches are used before they are set up')
+    return cf_cache
 
 
 def _load_contest_writers() -> dict[int, list[str]] | None:
@@ -115,8 +132,10 @@ def user_guard(
     return guard
 
 
-def is_contest_writer(contest_id: int, handle: str) -> bool:
-    if _contest_id_to_writers_map is None:
+def is_contest_writer(contest_id: int | None, handle: str) -> bool:
+    """Whether ``handle`` wrote the contest ``contest_id``; never for no
+    contest (None)."""
+    if _contest_id_to_writers_map is None or contest_id is None:
         return False
     writers = _contest_id_to_writers_map.get(contest_id)
     return bool(writers and handle.lower() in writers)
@@ -148,7 +167,7 @@ def is_nonstandard_contest(contest: cf.Contest) -> bool:
 
 def is_nonstandard_problem(problem: cf.Problem) -> bool:
     return is_nonstandard_contest(
-        cf_cache.contest_cache.get_contest(problem.contestId)
+        get_cf_cache().contest_cache.get_contest(problem.contestId)
     ) or problem.matches_all_tags(['*special'])
 
 
@@ -180,14 +199,14 @@ async def get_visited_contests(handles: list[str]) -> set[int]:
     refused as a queue of their own making (see cf.CodeforcesBusyError).
     """
     user_submissions = [await cf.user.status(handle=handle) for handle in handles]
-    problem_to_contests = cf_cache.problemset_cache.problem_to_contests
+    problem_to_contests = get_cf_cache().problemset_cache.problem_to_contests
 
     contest_ids = []
     for sub in itertools.chain.from_iterable(user_submissions):
         if sub.verdict == 'COMPILATION_ERROR':
             continue
         try:
-            contest = cf_cache.contest_cache.get_contest(sub.problem.contestId)
+            contest = get_cf_cache().contest_cache.get_contest(sub.problem.contestId)
             problem_id = (sub.problem.name, contest.startTimeSeconds)
             contest_ids += problem_to_contests[problem_id]
         except ContestNotFound:
@@ -234,7 +253,7 @@ class AmbiguousMemberError(ResolveHandleError):
 
 
 class HandleNotRegisteredError(ResolveHandleError):
-    def __init__(self, member: discord.Member) -> None:
+    def __init__(self, member: discord.abc.User) -> None:
         super().__init__(
             f'Codeforces handle for {member.mention} not found in database'
         )
@@ -311,7 +330,7 @@ def days_ago(t: float) -> str:
 
 
 async def _find_member(
-    ctx: commands.Context, converter: Any, name: str
+    ctx: 'GuildContext', converter: Any, name: str
 ) -> discord.Member:
     """The member that ``name`` means: an ID, a mention, or a name that only one
     member has, as username, global name or nickname.
@@ -332,21 +351,21 @@ async def _find_member(
 
 
 async def resolve_handle_pairs(
-    ctx: commands.Context,
+    ctx: 'GuildContext',
     converter: Any,
-    names: Iterable[str | discord.Member],
+    names: Iterable[str | discord.abc.User],
     *,
     mincnt: int = 1,
     maxcnt: int | None = 5,
     default_to_all_server: bool = False,
-) -> list[tuple[str | discord.Member, str]]:
+) -> list[tuple[str | discord.abc.User, str]]:
     """Pair each of ``names`` with the CF handle it means, in the order given and
     without duplicates.
 
-    A member means the handle they linked, and so does a string that begins with
-    ! and names a member. +server is paired with each handle linked in the server
-    that no other name means, after the rest. Any other string is a raw CF handle,
-    left unchanged.
+    A member, or a user such as a command's author, means the handle they linked
+    here, and so does a string that begins with ! and names a member. +server is
+    paired with each handle linked in the server that no other name means, after
+    the rest. Any other string is a raw CF handle, left unchanged.
     """
     unique = list(dict.fromkeys(names))
     if default_to_all_server and not unique:
@@ -354,14 +373,14 @@ async def resolve_handle_pairs(
     server_handles: list[str] = []
     if '+server' in unique:
         unique.remove('+server')
-        linked = await user_db.get_handles_for_guild(ctx.guild.id)
+        linked = await get_user_db().get_handles_for_guild(ctx.guild.id)
         server_handles = [handle for _, handle in linked if handle not in unique]
     # Counted before any lookup, so that a long list costs nothing.
     count = len(unique) + len(server_handles)
     if count < mincnt or (maxcnt is not None and maxcnt < count):
         raise HandleCountOutOfBoundsError(mincnt, maxcnt or 0)
 
-    pairs: list[tuple[str | discord.Member, str]] = []
+    pairs: list[tuple[str | discord.abc.User, str]] = []
     for name in unique:
         if isinstance(name, str) and not name.startswith('!'):
             pairs.append((name, name))
@@ -369,13 +388,13 @@ async def resolve_handle_pairs(
         if name == '!':
             # It names nobody; looked up, the empty name is an error of
             # discord.py's own, not a member not found.
-            raise FindMemberFailedError(name)
+            raise FindMemberFailedError('!')
         member = (
             await _find_member(ctx, converter, name[1:])
             if isinstance(name, str)
             else name
         )
-        handle = await user_db.get_handle(member.id, ctx.guild.id)
+        handle = await get_user_db().get_handle(member.id, ctx.guild.id)
         if handle is None:
             raise HandleNotRegisteredError(member)
         pairs.append((name, handle))
@@ -389,9 +408,9 @@ async def resolve_handle_pairs(
 
 
 async def resolve_handles(
-    ctx: commands.Context,
+    ctx: 'GuildContext',
     converter: Any,
-    names: Iterable[str | discord.Member],
+    names: Iterable[str | discord.abc.User],
     *,
     mincnt: int = 1,
     maxcnt: int | None = 5,
@@ -418,7 +437,7 @@ async def members_to_handles(
 ) -> list[str]:
     handles = []
     for member in members:
-        handle = await user_db.get_handle(member.id, guild_id)
+        handle = await get_user_db().get_handle(member.id, guild_id)
         if handle is None:
             raise HandleNotRegisteredError(member)
         handles.append(handle)
@@ -613,7 +632,12 @@ class SubFilter:
 
         for submission in submissions:
             problem = submission.problem
-            contest = cf_cache.contest_cache.contest_by_id.get(problem.contestId, None)
+            contest_id = problem.contestId
+            contest = (
+                None
+                if contest_id is None
+                else get_cf_cache().contest_cache.contest_by_id.get(contest_id)
+            )
             if submission.verdict == 'OK':
                 # Assume (name, contest start time) is a unique identifier for problems
                 problem_key = (problem.name, contest.startTimeSeconds if contest else 0)
@@ -627,7 +651,12 @@ class SubFilter:
         filtered_subs = []
         for submission in submissions:
             problem = submission.problem
-            contest = cf_cache.contest_cache.contest_by_id.get(problem.contestId, None)
+            contest_id = problem.contestId
+            contest = (
+                None
+                if contest_id is None
+                else get_cf_cache().contest_cache.contest_by_id.get(contest_id)
+            )
             type_ok = submission.author.participantType in self.types
             date_ok = self.dlo <= submission.creationTimeSeconds < self.dhi
             tag_ok = problem.matches_all_tags(self.tags)

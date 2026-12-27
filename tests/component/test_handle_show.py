@@ -203,6 +203,32 @@ async def test_show_is_refused_in_a_dm(cog: Any, ctx: MagicMock) -> None:
         await show(cog, ctx)
 
 
+async def test_your_own_handles_are_shown_just_after_you_left(
+    cog: Any, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    # A slash command run just after leaving: discord.py gives a User, and
+    # showing handles needs nothing a Member has.
+    ctx.author = MagicMock(spec=discord.User, id=MEMBER_ID, display_name='Fake Member')
+    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
+
+    embed = await show(cog, ctx)
+
+    assert embed.description == CODEFORCES_LINE
+    assert embed.title == 'Handles of Fake Member'
+
+
+async def test_a_member_you_name_is_shown_after_you_left(
+    cog: Any, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    ctx.author = MagicMock(spec=discord.User, id=MEMBER_ID)
+    other = make_member(OTHER_MEMBER_ID, 'Other Member')
+    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Fake_Coder')
+
+    embed = await show(cog, ctx, other)
+
+    assert embed.description == CODEFORCES_LINE
+
+
 async def test_the_group_on_its_own_shows_handles_too(
     cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:

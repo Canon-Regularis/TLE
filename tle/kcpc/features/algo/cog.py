@@ -194,7 +194,7 @@ class KcpcAlgo(KcpcCog):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects every callback; hence the type: ignores on them.
-    @commands.hybrid_group(fallback='current', brief=_CURRENT_BRIEF)  # type: ignore[arg-type]
+    @commands.hybrid_group(fallback='current', brief=_CURRENT_BRIEF)  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     async def algo(self, ctx: commands.Context[Any]) -> None:
         """Show this server's algorithm of the month, and where to read about
@@ -210,7 +210,7 @@ class KcpcAlgo(KcpcCog):
         await self._show_current(ctx)
 
     # The slash command is the group's fallback, which prefix commands lack.
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='current', with_app_command=False, brief=_CURRENT_BRIEF
     )
     async def current(self, ctx: commands.Context[Any]) -> None:
@@ -226,7 +226,7 @@ class KcpcAlgo(KcpcCog):
         """
         await self._show_current(ctx)
 
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='history', brief='List the earlier algorithms of the month'
     )
     async def history(self, ctx: commands.Context[Any]) -> None:
@@ -240,7 +240,7 @@ class KcpcAlgo(KcpcCog):
         picks = await self._service.history(guild.id)
         await send_pages(ctx, self._history_pages(picks))
 
-    @commands.hybrid_group(  # type: ignore[arg-type]
+    @commands.hybrid_group(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='algo', brief='Reroll, post or preview the algorithm of the month'
     )
     @kcpc_admin_only()
@@ -249,7 +249,7 @@ class KcpcAlgo(KcpcCog):
         # Only ;kcpc algo gets here: Discord can't run a slash group.
         await ctx.send_help(ctx.command)
 
-    @commands.hybrid_command(name='reroll', brief='Pick another topic for this month')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='reroll', brief='Pick another topic for this month')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @kcpc_admin_only()
     async def reroll(self, ctx: commands.Context[Any]) -> None:
         """Replace this month's topic with another, and post it.
@@ -272,7 +272,7 @@ class KcpcAlgo(KcpcCog):
         )
         await _reply(ctx, await self._post_reply(result))
 
-    @commands.hybrid_command(name='post-now', brief="Post this month's topic now")  # type: ignore[arg-type]
+    @commands.hybrid_command(name='post-now', brief="Post this month's topic now")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @kcpc_admin_only()
     async def post_now(self, ctx: commands.Context[Any]) -> None:
         """Post this month's topic now, if it hasn't gone out.
@@ -296,7 +296,7 @@ class KcpcAlgo(KcpcCog):
         )
         await _reply(ctx, await self._post_reply(result))
 
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='preview', brief="Preview the algorithm of the month's next post"
     )
     @kcpc_admin_only()

@@ -10,7 +10,7 @@ import re
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import aiohttp
 import discord
@@ -28,6 +28,7 @@ from tle.util import (
     discord_common,
     events,
     graph_common as gc,
+    hybrid,
     markdown,
     paginator,
     ranklist as rl,
@@ -35,7 +36,11 @@ from tle.util import (
     tasks,
 )
 from tle.util.cache import CacheError, ContestNotFound, RanklistNotMonitored
+from tle.util.context import NOT_A_MEMBER_TEXT, GuildContext
 from tle.util.ranklist import virtual
+
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
 
 _CONTESTS_PER_PAGE = 5
 _CONTEST_PAGINATE_WAIT_TIME = 5 * 60
@@ -498,16 +503,15 @@ class RatedVcLeaveView(discord.ui.View):
 
     async def on_timeout(self) -> None:
         self.cog.leave_views.discard(self)
-        for item in self.children:
-            item.disabled = True
+        discord_common.disable_items(self)
         if self.message is not None:
             with contextlib.suppress(discord.HTTPException):
                 await self.message.edit(view=self)
 
 
 class Contests(commands.Cog):
-    def __init__(self, bot: commands.Bot) -> None:
-        self.bot: commands.Bot = bot
+    def __init__(self, bot: 'TLEBot') -> None:
+        self.bot: 'TLEBot' = bot
 
         self.future_contests: list[Any] | None = None
         self.active_contests: list[Any] | None = None
@@ -903,7 +907,7 @@ class Contests(commands.Cog):
 
     async def _send_contest_list(
         self,
-        ctx: commands.Context,
+        ctx: GuildContext,
         contests: list[Any] | None,
         *,
         title: str,
@@ -925,17 +929,15 @@ class Contests(commands.Cog):
             ctx=ctx,
         )
 
-    @commands.hybrid_group(
-        brief='Show the Codeforces contest list commands', fallback='show'
-    )
-    async def clist(self, ctx: commands.Context) -> None:
+    @hybrid.group(brief='Show the Codeforces contest list commands', fallback='show')
+    async def clist(self, ctx: GuildContext) -> None:
         """Show the commands that list Codeforces contests: those to come, those
         running now and those that finished recently.
         """
         await ctx.send_help(ctx.command)
 
     @clist.command(brief='List upcoming Codeforces contests')
-    async def future(self, ctx: commands.Context) -> None:
+    async def future(self, ctx: GuildContext) -> None:
         """List the Codeforces contests that haven't started yet, soonest first.
 
         Examples:
@@ -950,7 +952,7 @@ class Contests(commands.Cog):
         )
 
     @clist.command(brief='List the Codeforces contests running now')
-    async def active(self, ctx: commands.Context) -> None:
+    async def active(self, ctx: GuildContext) -> None:
         """List the Codeforces contests running now, including those still in
         system testing.
 
@@ -966,7 +968,7 @@ class Contests(commands.Cog):
         )
 
     @clist.command(brief='List recently finished Codeforces contests')
-    async def finished(self, ctx: commands.Context) -> None:
+    async def finished(self, ctx: GuildContext) -> None:
         """List the 5 Codeforces contests that finished most recently, latest
         first.
 
@@ -981,10 +983,10 @@ class Contests(commands.Cog):
             empty_msg='No finished contests found',
         )
 
-    @commands.hybrid_group(
+    @hybrid.group(
         brief='Show the Codeforces contest reminder commands', fallback='show'
     )
-    async def remind(self, ctx: commands.Context) -> None:
+    async def remind(self, ctx: GuildContext) -> None:
         """Show the commands for contest reminders, which ping a role before each
         Codeforces contest. Take the role with /remind on to be pinged.
         """
@@ -995,9 +997,7 @@ class Contests(commands.Cog):
         usage='<role> <minutes...>',
         with_app_command=False,
     )
-    async def here(
-        self, ctx: commands.Context, role: discord.Role, *before: int
-    ) -> None:
+    async def here(self, ctx: GuildContext, role: discord.Role, *before: int) -> None:
         """Post Codeforces contest reminders in this channel, pinging the role
         you give. Each number after the role is a reminder, that many minutes
         before the contest. Members take the role themselves with /remind on,
@@ -1035,7 +1035,7 @@ class Contests(commands.Cog):
         await self._reschedule_tasks(ctx.guild.id)
 
     @remind.command(brief='Stop posting contest reminders in this server')
-    async def clear(self, ctx: commands.Context) -> None:
+    async def clear(self, ctx: GuildContext) -> None:
         """Stop posting contest reminders in this server, and forget their
         channel, role and times.
 
@@ -1047,7 +1047,7 @@ class Contests(commands.Cog):
         await self._reschedule_tasks(ctx.guild.id)
 
     @remind.command(brief='Show where and when contest reminders are posted')
-    async def settings(self, ctx: commands.Context) -> None:
+    async def settings(self, ctx: GuildContext) -> None:
         """Show the channel that contest reminders are posted in, the role they
         ping and how many minutes before each contest they come.
 
@@ -1103,7 +1103,7 @@ class Contests(commands.Cog):
         return problem
 
     @remind.command(brief='Get pinged before Codeforces contests')
-    async def on(self, ctx: commands.Context) -> None:
+    async def on(self, ctx: GuildContext) -> None:
         """Give yourself the role that contest reminders ping, so that they ping
         you before each Codeforces contest.
 
@@ -1117,14 +1117,17 @@ class Contests(commands.Cog):
             raise ContestCogError(
                 UNASSIGNABLE_REMINDER_ROLE_TEXT.format(problem=problem)
             )
-        if role in ctx.author.roles:
+        author = ctx.author
+        if not isinstance(author, discord.Member):
+            raise ContestCogError(NOT_A_MEMBER_TEXT)
+        if role in author.roles:
             embed = discord_common.embed_neutral(
                 'You are already subscribed to contest reminders'
             )
         else:
             try:
                 await discord_common.give_role(
-                    ctx.author,
+                    author,
                     role,
                     reason='User subscribed to contest reminders',
                     self_service=True,
@@ -1139,7 +1142,7 @@ class Contests(commands.Cog):
         await ctx.send(embed=embed)
 
     @remind.command(brief='Stop getting pinged before Codeforces contests')
-    async def off(self, ctx: commands.Context) -> None:
+    async def off(self, ctx: GuildContext) -> None:
         """Take away your contest reminder role, so that reminders stop pinging
         you.
 
@@ -1148,7 +1151,10 @@ class Contests(commands.Cog):
             ;remind off
         """
         role = await self._get_remind_role(ctx.guild)
-        if role not in ctx.author.roles:
+        author = ctx.author
+        if not isinstance(author, discord.Member):
+            raise ContestCogError(NOT_A_MEMBER_TEXT)
+        if role not in author.roles:
             embed = discord_common.embed_neutral(
                 'You are not subscribed to contest reminders'
             )
@@ -1160,7 +1166,7 @@ class Contests(commands.Cog):
                 raise ContestCogError(
                     UNASSIGNABLE_REMINDER_ROLE_TEXT.format(problem=problem)
                 )
-            await ctx.author.remove_roles(
+            await author.remove_roles(
                 role, reason='User unsubscribed from contest reminders'
             )
             embed = discord_common.embed_success(
@@ -1444,9 +1450,7 @@ class Contests(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, 30, commands.BucketType.guild)
-    async def ranklist(
-        self, ctx: commands.Context, contest_id: int, *args: str
-    ) -> None:
+    async def ranklist(self, ctx: GuildContext, contest_id: int, *args: str) -> None:
         """Show the standings of a Codeforces contest for this server's members,
         or for the handles you give. Name a member as !name, and add +server to
         include this server's members too. Add +official to leave out the
@@ -1478,7 +1482,7 @@ class Contests(commands.Cog):
             ctx=ctx,
         )
 
-    def _get_contest(self, ctx: commands.Context, contest_id: int) -> Any:
+    def _get_contest(self, ctx: GuildContext, contest_id: int) -> Any:
         """The contest ``contest_id`` in the bot's Codeforces contest list.
 
         If the list has no such contest, ``ContestNotFound``, and the use that
@@ -1491,7 +1495,7 @@ class Contests(commands.Cog):
             raise
 
     async def _get_ranklist(
-        self, ctx: commands.Context, contest: Any, show_official: bool
+        self, ctx: GuildContext, contest: Any, show_official: bool
     ) -> Any:
         """The ranklist of ``contest``: the one the cache keeps up to date, or
         else a new one from Codeforces.
@@ -1557,11 +1561,11 @@ class Contests(commands.Cog):
 
     async def _show_ranklist(
         self,
-        channel: discord.TextChannel,
+        channel: discord.abc.Messageable,
         contest_id: int,
         handles: list[str],
         ranklist: Any,
-        ctx: commands.Context | None = None,
+        ctx: GuildContext | None = None,
     ) -> None:
         contest = self.bot.cf_cache.contest_cache.get_contest(contest_id)
         if ranklist is None:
@@ -1579,7 +1583,7 @@ class Contests(commands.Cog):
             ctx=ctx,
         )
 
-    @commands.group(
+    @hybrid.prefix_group(
         brief='Post a sign-up for a rated virtual contest',
         usage='<contest_id>',
         invoke_without_command=True,
@@ -1603,7 +1607,7 @@ class Contests(commands.Cog):
     )
     @commands.cooldown(1, 60, commands.BucketType.user)
     async def ratedvc(
-        self, ctx: commands.Context, contest_id: int, *, members: str = ''
+        self, ctx: GuildContext, contest_id: int, *, members: str = ''
     ) -> None:
         ratedvc_channel_id = await self.bot.user_db.get_rated_vc_channel(ctx.guild.id)
         if not ratedvc_channel_id:
@@ -1670,7 +1674,7 @@ class Contests(commands.Cog):
         signup.task = asyncio.create_task(self._run_signup(signup))
 
     @ratedvc.command(name='leave', brief='Leave the rated virtual contest you joined')
-    async def ratedvc_leave(self, ctx: commands.Context) -> None:
+    async def ratedvc_leave(self, ctx: GuildContext) -> None:
         """Leave this server's sign-up that you joined, or the rated virtual
         contest of this server that you are in. Until its first standings, it
         then doesn't change your rating. After, it still rates you, on what
@@ -1849,7 +1853,9 @@ class Contests(commands.Cog):
         if vc.standings_message_id is None:
             return
         channel_id = await self.bot.user_db.get_rated_vc_channel(vc.guild_id)
-        channel = None if channel_id is None else self.bot.get_channel(int(channel_id))
+        channel = discord_common.message_channel(
+            None if channel_id is None else self.bot.get_channel(int(channel_id))
+        )
         if channel is None:
             return
         # Leaving matters more than tidying up.
@@ -1881,8 +1887,7 @@ class Contests(commands.Cog):
         if self._signups.get(signup.guild_id) is signup:
             del self._signups[signup.guild_id]
         if signup.view is not None:
-            for item in signup.view.children:
-                item.disabled = True
+            discord_common.disable_items(signup.view)
             signup.view.stop()
         contest = signup.contest
         name = markdown.code(contest.name)
@@ -2047,6 +2052,8 @@ class Contests(commands.Cog):
         after = dt.datetime.fromtimestamp(
             vc.finish_time - _RESULTS_HISTORY_MARGIN, dt.timezone.utc
         )
+        me = self.bot.user
+        assert me is not None  # logged in, as it reads the channel
         found: set[int] = set()
         seen = 0
         async for message in channel.history(
@@ -2055,7 +2062,7 @@ class Contests(commands.Cog):
             seen += 1
             if seen > _RESULTS_HISTORY_LIMIT:
                 return None
-            if message.author.id != self.bot.user.id:
+            if message.author.id != me.id:
                 continue
             for embed in message.embeds:
                 match = _RESULTS_FOOTER_RE.fullmatch(embed.footer.text or '')
@@ -2393,11 +2400,11 @@ class Contests(commands.Cog):
             f'Rated virtual contest {vc_id} {what} an hour after its end{last}'
         )
 
-    @commands.hybrid_command(brief='Take a member out of their rated virtual contest')
+    @hybrid.command(brief='Take a member out of their rated virtual contest')
     @app_commands.describe(
         user='The member to take out of the rated virtual contest they are in'
     )
-    async def _unregistervc(self, ctx: commands.Context, user: discord.Member) -> None:
+    async def _unregistervc(self, ctx: GuildContext, user: discord.Member) -> None:
         """Take a member out of the rated virtual contest they are in, if this
         server started it, so that it doesn't change their rating.
 
@@ -2418,10 +2425,8 @@ class Contests(commands.Cog):
             )
         )
 
-    @commands.hybrid_command(
-        brief='Make this channel the rated virtual contest channel'
-    )
-    async def set_ratedvc_channel(self, ctx: commands.Context) -> None:
+    @hybrid.command(brief='Make this channel the rated virtual contest channel')
+    async def set_ratedvc_channel(self, ctx: GuildContext) -> None:
         """Make this channel the one where ;ratedvc starts rated virtual
         contests and posts their standings. Choose a bot channel other than
         the staff channel: ;ratedvc works only in bot channels, and members
@@ -2458,8 +2463,8 @@ class Contests(commands.Cog):
             return None
         return RATED_VC_WARNING.format(channel=channel.mention)
 
-    @commands.hybrid_command(brief='Show the rated virtual contest channel')
-    async def get_ratedvc_channel(self, ctx: commands.Context) -> None:
+    @hybrid.command(brief='Show the rated virtual contest channel')
+    async def get_ratedvc_channel(self, ctx: GuildContext) -> None:
         """Show the channel where ;ratedvc starts rated virtual contests and
         posts their standings.
 
@@ -2468,17 +2473,15 @@ class Contests(commands.Cog):
             ;get_ratedvc_channel
         """
         channel_id = await self.bot.user_db.get_rated_vc_channel(ctx.guild.id)
-        channel = ctx.guild.get_channel(channel_id)
+        channel = None if channel_id is None else ctx.guild.get_channel(channel_id)
         if channel is None:
             raise ContestCogError('There is no rated virtual contest channel.')
         embed = discord_common.embed_success('Rated virtual contest channel')
         embed.add_field(name='Channel', value=channel.mention)
         await ctx.send(embed=embed)
 
-    @commands.hybrid_command(
-        brief="List this server's members by rated virtual contest rating"
-    )
-    async def vcratings(self, ctx: commands.Context) -> None:
+    @hybrid.command(brief="List this server's members by rated virtual contest rating")
+    async def vcratings(self, ctx: GuildContext) -> None:
         """List this server's members by their rated virtual contest rating,
         highest first. Members who haven't finished a rated virtual contest
         aren't listed.
@@ -2544,7 +2547,7 @@ class Contests(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
-    async def vcrating(self, ctx: commands.Context, *members: discord.Member) -> None:
+    async def vcrating(self, ctx: GuildContext, *members: discord.Member) -> None:
         """Plot the rated virtual contest ratings of up to 5 members over time,
         or yours if you name nobody.
 
@@ -2609,10 +2612,10 @@ class Contests(commands.Cog):
         cf_common.ResolveHandleError,
     )
     async def cog_command_error(
-        self, ctx: commands.Context, error: commands.CommandError
+        self, ctx: commands.Context['TLEBot'], error: commands.CommandError
     ) -> None:
         pass
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     await bot.add_cog(Contests(bot))

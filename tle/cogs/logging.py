@@ -6,11 +6,15 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import discord
 from discord.ext import commands
 
 from tle.util import ansi, discord_common, markdown
+
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
 
 root_logger = logging.getLogger()
 logger = logging.getLogger(__name__)
@@ -291,7 +295,7 @@ class Logging(commands.Cog, logging.Handler):
 
     def __init__(
         self,
-        bot: commands.Bot,
+        bot: 'TLEBot',
         channel_id: int,
         *,
         clock: Callable[[], float] = time.monotonic,
@@ -517,7 +521,7 @@ class Logging(commands.Cog, logging.Handler):
             self.task.cancel()
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     logging_cog_channel_id = os.environ.get('LOGGING_COG_CHANNEL_ID')
     if logging_cog_channel_id is None:
         logger.info(

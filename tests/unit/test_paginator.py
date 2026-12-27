@@ -390,6 +390,26 @@ class TestPaginateFunction:
         # Single page, set_pagenum_footers condition (len > 1) is false
         embed.set_footer.assert_not_called()
 
+    async def test_text_only_pages_get_no_footer_and_send_no_embed(self):
+        # A ranklist's pages are text alone.
+        channel = AsyncMock()
+        channel.send.return_value = MagicMock(spec=discord.Message)
+        embed = MagicMock()
+        pages = [('Page 1', None), ('Page 2', embed)]
+
+        await paginate(channel, pages, wait_time=60, set_pagenum_footers=True)
+
+        embed.set_footer.assert_called_once_with(text='Page 2 / 2')
+        channel.send.assert_awaited_once_with('Page 1', view=ANY)
+
+    async def test_a_reply_set_to_go_is_sent_so(self):
+        channel = AsyncMock()
+        embed = MagicMock()
+
+        await paginate(channel, [('content', embed)], wait_time=60, delete_after=30)
+
+        channel.send.assert_awaited_once_with('content', embed=embed, delete_after=30)
+
     async def test_single_page_sends_without_view(self):
         channel = AsyncMock()
         embed = MagicMock()
@@ -397,7 +417,7 @@ class TestPaginateFunction:
 
         await paginate(channel, pages, wait_time=60)
 
-        channel.send.assert_awaited_once_with('content', embed=embed, delete_after=None)
+        channel.send.assert_awaited_once_with('content', embed=embed)
 
     async def test_single_page_with_ctx(self):
         channel = AsyncMock()
@@ -407,7 +427,7 @@ class TestPaginateFunction:
 
         await paginate(channel, pages, wait_time=60, ctx=ctx)
 
-        ctx.send.assert_awaited_once_with('content', embed=embed, delete_after=None)
+        ctx.send.assert_awaited_once_with('content', embed=embed)
         channel.send.assert_not_awaited()
 
     async def test_multi_page_sends_with_view(self):
@@ -446,9 +466,7 @@ class TestPaginateFunction:
 
         view = mock_ctx.send.await_args.kwargs['view']
         # Exactly as before: no ephemeral argument at all.
-        mock_ctx.send.assert_awaited_once_with(
-            'Page 1', embed=pages[0][1], view=view, delete_after=None
-        )
+        mock_ctx.send.assert_awaited_once_with('Page 1', embed=pages[0][1], view=view)
 
     async def test_delete_after_is_passed_on(self):
         channel = AsyncMock()
@@ -498,8 +516,10 @@ class TestPaginatePrivate:
             ephemeral=True,
         )
 
+        # Passed only when set, as discord.py takes no None for it.
+        kept = {} if delete_after is None else {'delete_after': delete_after}
         mock_ctx.send.assert_awaited_once_with(
-            'Page 1', embed=page[1], delete_after=delete_after, ephemeral=True
+            'Page 1', embed=page[1], ephemeral=True, **kept
         )
 
     async def test_private_pages(self, mock_ctx):
@@ -516,7 +536,7 @@ class TestPaginatePrivate:
         )
 
         mock_ctx.send.assert_awaited_once_with(
-            'Page 1', embed=pages[0][1], view=ANY, delete_after=None, ephemeral=True
+            'Page 1', embed=pages[0][1], view=ANY, ephemeral=True
         )
         view = mock_ctx.send.await_args.kwargs['view']
         assert isinstance(view, PaginatorView)
@@ -564,7 +584,7 @@ class TestPaginateOnBothPaths:
 
         private = {'ephemeral': True} if ephemeral else {}
         ctx.send.assert_awaited_once_with(
-            'Page 1', embed=pages[0][1], view=ANY, delete_after=None, **private
+            'Page 1', embed=pages[0][1], view=ANY, **private
         )
         view = ctx.send.await_args.kwargs['view']
         assert view.owner_id == OWNER

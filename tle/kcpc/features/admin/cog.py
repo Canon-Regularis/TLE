@@ -93,7 +93,7 @@ class KcpcAdmin(KcpcCog):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects every callback; hence the type: ignores on them.
-    @commands.hybrid_group(  # type: ignore[arg-type]
+    @commands.hybrid_group(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         brief="Show this server's settings for every KCPC feature", fallback='show'
     )
     @app_commands.default_permissions(manage_guild=True)
@@ -126,7 +126,7 @@ class KcpcAdmin(KcpcCog):
         )
         await _reply(ctx, to_embed(message))
 
-    @kcpc.command(brief='Show KCPC health: post counts and skipped posts')  # type: ignore[arg-type]
+    @kcpc.command(brief='Show KCPC health: post counts and skipped posts')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @kcpc_status_only()
     async def status(self, ctx: commands.Context[Any]) -> None:
         """Show how KCPC is doing in this server.
@@ -185,7 +185,7 @@ class KcpcAdmin(KcpcCog):
             ),
         )
 
-    @kcpc.command(brief='Set the channel a feature posts in')  # type: ignore[arg-type]
+    @kcpc.command(brief='Set the channel a feature posts in')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(
         feature=_FEATURE_DESCRIPTION, channel='The channel its posts go to'
     )
@@ -218,7 +218,7 @@ class KcpcAdmin(KcpcCog):
         change = f'{spec.title} posts go to {channel.mention}.'
         await _reply(ctx, _updated(spec, settings, change, guild))
 
-    @kcpc.command(brief="Set or clear the role a feature's posts mention")  # type: ignore[arg-type]
+    @kcpc.command(brief="Set or clear the role a feature's posts mention")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(
         feature=_FEATURE_DESCRIPTION,
         role='A role just for pings, for its posts to mention; none if left out',
@@ -262,7 +262,7 @@ class KcpcAdmin(KcpcCog):
             )
         await _reply(ctx, _updated(spec, settings, change, guild))
 
-    @kcpc.command(brief='Turn a feature on')  # type: ignore[arg-type]
+    @kcpc.command(brief='Turn a feature on')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(feature=_FEATURE_DESCRIPTION)
     @app_commands.autocomplete(feature=feature_autocomplete)
     @kcpc_admin_only()
@@ -279,7 +279,7 @@ class KcpcAdmin(KcpcCog):
         )
         await _reply(ctx, _updated(spec, settings, f'{spec.title} is on.', guild))
 
-    @kcpc.command(brief='Turn a feature off')  # type: ignore[arg-type]
+    @kcpc.command(brief='Turn a feature off')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(feature=_FEATURE_DESCRIPTION)
     @app_commands.autocomplete(feature=feature_autocomplete)
     @kcpc_admin_only()

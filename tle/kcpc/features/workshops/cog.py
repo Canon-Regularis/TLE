@@ -115,7 +115,7 @@ class KcpcWorkshops(KcpcCog):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects every callback; hence the type: ignores on them.
-    @commands.hybrid_group(fallback='next', brief='Show the next KCPC workshop')  # type: ignore[arg-type]
+    @commands.hybrid_group(fallback='next', brief='Show the next KCPC workshop')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     async def event(self, ctx: commands.Context[Any]) -> None:
         """Show the next KCPC workshop: when and where it is.
@@ -146,7 +146,7 @@ class KcpcWorkshops(KcpcCog):
             )
         await ctx.send(embed=_synced_embed(message, last_synced))
 
-    @event.command(name='this-week', brief="Show this week's KCPC workshops")  # type: ignore[arg-type]
+    @event.command(name='this-week', brief="Show this week's KCPC workshops")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     async def this_week(self, ctx: commands.Context[Any]) -> None:
         """Show this week's KCPC workshops, Monday to Sunday in the club's time zone.
 
@@ -171,7 +171,7 @@ class KcpcWorkshops(KcpcCog):
         )
         await ctx.send(embed=_synced_embed(message, last_synced))
 
-    @commands.hybrid_group(  # type: ignore[arg-type]
+    @commands.hybrid_group(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='workshops', brief='Set or sync the Luma calendar that workshops come from'
     )
     @kcpc_admin_only()
@@ -182,7 +182,7 @@ class KcpcWorkshops(KcpcCog):
         # Only ;kcpc workshops gets here: Discord can't run a slash group.
         await ctx.send_help(ctx.command)
 
-    @workshops_admin.command(name='calendar', brief="Set this server's Luma calendar")  # type: ignore[arg-type]
+    @workshops_admin.command(name='calendar', brief="Set this server's Luma calendar")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(
         calendar='The calendar ID (cal-…), or its iCal link from "Add to calendar"'
     )
@@ -216,7 +216,7 @@ class KcpcWorkshops(KcpcCog):
             ctx, success_embed(f'{followed}\n{_describe_upcoming(report, upcoming)}')
         )
 
-    @workshops_admin.command(name='sync', brief="Sync this server's Luma calendar now")  # type: ignore[arg-type]
+    @workshops_admin.command(name='sync', brief="Sync this server's Luma calendar now")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @kcpc_admin_only()
     async def sync_now(self, ctx: commands.Context[Any]) -> None:
         """Sync this server's Luma calendar now, rather than within 10 minutes,

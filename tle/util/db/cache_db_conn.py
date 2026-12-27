@@ -1,13 +1,29 @@
-# mypy: disable-error-code="no-any-return"
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.migrations import open_database
 from tle.util import codeforces_api as cf
 from tle.util.db import cache_migrations
+
+
+class _TupleRowDatabase(Database):
+    """The cache database's connection, as the type checker sees it: it has
+    no row factory, so its rows are plain tuples.
+    """
+
+    if TYPE_CHECKING:
+
+        async def fetchone(  # type: ignore[override]  # no row factory: tuples, not Row
+            self, sql: str, params: Sequence[Any] = ()
+        ) -> tuple[Any, ...] | None: ...
+
+        async def fetchall(  # type: ignore[override]  # no row factory: tuples, not Row
+            self, sql: str, params: Sequence[Any] = ()
+        ) -> list[tuple[Any, ...]]: ...
+
 
 _PROBLEM2_UPSERT = """
     INSERT INTO problem2 (
@@ -45,13 +61,16 @@ class CacheDbConn:
         self._db: Database | None = None
 
     @property
-    def database(self) -> Database:
+    def database(self) -> _TupleRowDatabase:
         assert self._db is not None, 'Database not connected. Call connect() first.'
-        return self._db
+        return cast(_TupleRowDatabase, self._db)  # opened with no row factory
 
-    def transaction(self) -> AbstractAsyncContextManager[Database]:
+    def transaction(self) -> AbstractAsyncContextManager[_TupleRowDatabase]:
         """One transaction for the calls in the block (see ``Database``)."""
-        return self.database.transaction()
+        return cast(
+            AbstractAsyncContextManager[_TupleRowDatabase],
+            self.database.transaction(),  # which gives the database itself
+        )
 
     async def connect(self) -> None:
         """Open the database, bringing its schema up to date first (see
@@ -346,7 +365,9 @@ class CacheDbConn:
             """
             for row in await self.database.fetchall(query, chunk):
                 problem = self._unsquish_tags(row)
-                problemsets.setdefault(problem.contestId, []).append(problem)
+                contest_id = problem.contestId
+                assert contest_id is not None  # chosen by it
+                problemsets.setdefault(contest_id, []).append(problem)
         return problemsets
 
     async def fetch_problem_counts(self) -> dict[int, int]:

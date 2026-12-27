@@ -10,7 +10,7 @@ import logging
 import math
 import time
 from collections.abc import Collection
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import cairo
 import discord
@@ -29,6 +29,7 @@ from tle.util import (
     discord_common,
     events,
     handle_linking,
+    hybrid,
     markdown,
     oauth,
     paginator,
@@ -36,6 +37,10 @@ from tle.util import (
     tasks,
 )
 from tle.util.cache import ContestNotFound
+from tle.util.context import NOT_A_MEMBER_TEXT, GuildContext
+
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
 
 gi.require_version('Pango', '1.0')
 gi.require_version('PangoCairo', '1.0')
@@ -524,8 +529,8 @@ def _linked_handle_line(platform: str, handle: str, url: str) -> str:
 
 
 class Handles(commands.Cog):
-    def __init__(self, bot: commands.Bot) -> None:
-        self.bot: commands.Bot = bot
+    def __init__(self, bot: 'TLEBot') -> None:
+        self.bot: 'TLEBot' = bot
         self.logger: logging.Logger = logging.getLogger(self.__class__.__name__)
         self.converter: commands.MemberConverter = commands.MemberConverter()
         # Where rating changes come from, once loaded; none without TLE's
@@ -562,12 +567,12 @@ class Handles(commands.Cog):
     async def on_member_remove(self, member: discord.Member) -> None:
         await self.bot.user_db.set_inactive([(member.guild.id, member.id)])
 
-    @commands.hybrid_command(brief="Mark this server's current members as active")
+    @hybrid.command(brief="Mark this server's current members as active")
     @app_commands.describe(
         force='Mark them even if more than half the linked handles here would go '
         'inactive; no if left out'
     )
-    async def _updatestatus(self, ctx: commands.Context, force: bool = False) -> None:
+    async def _updatestatus(self, ctx: GuildContext, force: bool = False) -> None:
         """Mark the linked handles of this server's current members as active,
         and those of members who have left as inactive.
 
@@ -615,6 +620,8 @@ class Handles(commands.Cog):
         if not await self.bot.user_db.has_auto_role_update_enabled(member.guild.id):
             return
         handle = await self.bot.user_db.get_handle(member.id, member.guild.id)
+        if handle is None:  # unlinked since
+            return
         try:
             report = await self._update_ranks(member.guild, [(int(member.id), handle)])
         except cf.CodeforcesApiError as e:
@@ -957,6 +964,12 @@ class Handles(commands.Cog):
             embeds = await self._make_rankup_embeds(guild, contest, change_by_handle)
         except HandleCogError:
             return  # nobody here was rated
+        if not isinstance(channel, discord.abc.Messageable):
+            self.logger.warning(
+                f'Rank changes of contest {contest.id} not posted in {where}: its '
+                f"channel {channel_id} doesn't take messages."
+            )
+            return
         try:
             for batch in discord_common.embed_batches(embeds):
                 await channel.send(embeds=batch)
@@ -977,9 +990,9 @@ class Handles(commands.Cog):
             f'updated: {report.summary()}.'
         )
 
-    @commands.hybrid_group(brief='Link, show and look up Codeforces handles')
+    @hybrid.group(brief='Link, show and look up Codeforces handles')
     async def handle(
-        self, ctx: commands.Context, member: discord.Member | None = None
+        self, ctx: GuildContext, member: discord.Member | None = None
     ) -> None:
         """Show the handles a member has linked: yours, if you name no one.
 
@@ -1000,7 +1013,7 @@ class Handles(commands.Cog):
     @handle.command(name='show', brief="Show a member's linked handles")
     @app_commands.describe(member='Whose handles to show; yours if left out')
     async def show(
-        self, ctx: commands.Context, member: discord.Member | None = None
+        self, ctx: GuildContext, member: discord.Member | None = None
     ) -> None:
         """Show the handles a member has linked: yours, if you name no one.
 
@@ -1015,25 +1028,28 @@ class Handles(commands.Cog):
         await self._show_handles(ctx, member)
 
     async def _show_handles(
-        self, ctx: commands.Context, member: discord.Member | None
+        self, ctx: GuildContext, member: discord.Member | None
     ) -> None:
+        # The access check refuses DMs first; kept for a direct call.
         if ctx.guild is None:
             raise commands.NoPrivateMessage()
-        member = member or ctx.author
+        # Your own, also as a User just after leaving: nothing here needs a
+        # Member.
+        shown = ctx.author if member is None else member
         lines = []
-        handle = await self.bot.user_db.get_handle(member.id, ctx.guild.id)
+        handle = await self.bot.user_db.get_handle(shown.id, ctx.guild.id)
         if handle:
             url = f'{cf.PROFILE_BASE_URL}{handle}'
             lines.append(_linked_handle_line('Codeforces', handle, url))
-        lines += await self._kcpc_handle_lines(ctx.guild.id, member)
+        lines += await self._kcpc_handle_lines(ctx.guild.id, shown)
         if not lines:
-            raise HandleCogError(f'{member.mention} has not linked any handles.')
+            raise HandleCogError(f'{shown.mention} has not linked any handles.')
         embed = discord_common.embed_neutral('\n'.join(lines))
-        embed.title = f'Handles of {markdown.escape(member.display_name)}'
+        embed.title = f'Handles of {markdown.escape(shown.display_name)}'
         await ctx.send(embed=embed)
 
     async def _kcpc_handle_lines(
-        self, guild_id: int, member: discord.Member
+        self, guild_id: int, member: discord.Member | discord.User
     ) -> list[str]:
         """The accounts the member linked with KCPC's /link, if KCPC is running."""
         kcpc = getattr(self.bot, 'kcpc', None)
@@ -1092,9 +1108,7 @@ class Handles(commands.Cog):
     @app_commands.describe(
         member='The member to link', handle='Their Codeforces handle, such as tourist'
     )
-    async def set(
-        self, ctx: commands.Context, member: discord.Member, handle: str
-    ) -> None:
+    async def set(self, ctx: GuildContext, member: discord.Member, handle: str) -> None:
         """Link a member to a Codeforces handle, in place of any they had.
 
         They get the role for the handle's Codeforces rank instead of their
@@ -1132,7 +1146,7 @@ class Handles(commands.Cog):
             raise HandleCogError(str(e))
 
     async def _set(
-        self, ctx: commands.Context, member: discord.Member, user: cf.User
+        self, ctx: GuildContext, member: discord.Member, user: cf.User
     ) -> handle_linking.LinkResult:
         result = await self._set_from_oauth(ctx.guild, member, user)
         # Their sign-ins with /handle identify, started or waiting on the page,
@@ -1143,7 +1157,7 @@ class Handles(commands.Cog):
         return result
 
     @handle.command(brief='Sign in to Codeforces to link your account')
-    async def identify(self, ctx: commands.Context) -> None:
+    async def identify(self, ctx: GuildContext) -> None:
         """Link your Codeforces account by signing in to Codeforces.
 
         You get a sign-in link that works for 5 minutes. After you sign in, a
@@ -1207,7 +1221,7 @@ class Handles(commands.Cog):
 
     @handle.command(brief="Show a member's Codeforces handle, rating and rank")
     @app_commands.describe(member='The member whose handle to show')
-    async def get(self, ctx: commands.Context, member: discord.Member) -> None:
+    async def get(self, ctx: GuildContext, member: discord.Member) -> None:
         """Show the Codeforces handle a member has linked, with its rating and
         rank.
 
@@ -1224,7 +1238,7 @@ class Handles(commands.Cog):
 
     @handle.command(brief='Find who linked a Codeforces handle')
     @app_commands.describe(handle='A Codeforces handle, such as tourist')
-    async def rget(self, ctx: commands.Context, handle: str) -> None:
+    async def rget(self, ctx: GuildContext, handle: str) -> None:
         """Find the member of this server who linked a Codeforces handle.
 
         Examples:
@@ -1254,7 +1268,7 @@ class Handles(commands.Cog):
     @app_commands.describe(
         handle='The Codeforces handle, or ! and a member, such as !alice'
     )
-    async def remove(self, ctx: commands.Context, handle: str) -> None:
+    async def remove(self, ctx: GuildContext, handle: str) -> None:
         """Unlink a Codeforces handle from the member who linked it, who also
         loses their rank role.
 
@@ -1287,7 +1301,7 @@ class Handles(commands.Cog):
     @handle.command(brief='Update your handle after you change it on Codeforces')
     # Each use asks Codeforces; a handle changes about once a year.
     @commands.cooldown(1, UNMAGIC_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def unmagic(self, ctx: commands.Context) -> None:
+    async def unmagic(self, ctx: GuildContext) -> None:
         """Update your linked handle after you change it on Codeforces.
 
         Codeforces lets you change your handle around each New Year. This finds
@@ -1308,7 +1322,7 @@ class Handles(commands.Cog):
             await self._unmagic_handles(ctx, [(member.id, handle)])
 
     @handle.command(brief='Update every linked handle changed on Codeforces')
-    async def unmagic_all(self, ctx: commands.Context) -> None:
+    async def unmagic_all(self, ctx: GuildContext) -> None:
         """Update the linked handles of all members who have changed their
         handle on Codeforces, as many do around each New Year.
 
@@ -1331,7 +1345,7 @@ class Handles(commands.Cog):
         usage='<handles...> [+skip_filter]',
         with_app_command=False,
     )
-    async def unmagic_debug(self, ctx: commands.Context, *args: str) -> None:
+    async def unmagic_debug(self, ctx: GuildContext, *args: str) -> None:
         """Show the handle that each handle you give now leads to on
         Codeforces, as ;handle unmagic would see it, without linking anything.
 
@@ -1360,7 +1374,7 @@ class Handles(commands.Cog):
         await ctx.send(embed=discord_common.embed_success('\n'.join(lines)))
 
     async def _unmagic_handles(
-        self, ctx: commands.Context, pairs: builtins.list[tuple[int, str]]
+        self, ctx: GuildContext, pairs: builtins.list[tuple[int, str]]
     ) -> None:
         """Link each member of ``pairs``, as (member id, handle), whose account
         Codeforces now answers under another handle to that handle, each on
@@ -1430,11 +1444,11 @@ class Handles(commands.Cog):
             renames.changed.append(f'{old} \N{RIGHTWARDS ARROW} {new}{note}')
         await ctx.send(embed=renames.embed())
 
-    @commands.hybrid_command(
+    @hybrid.command(
         brief='Show the members with the most gitgud points', aliases=['gitgudders']
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
-    async def gudgitters(self, ctx: commands.Context) -> None:
+    async def gudgitters(self, ctx: GuildContext) -> None:
         """Show the 10 members of this server with the most gitgud points.
 
         You earn points by solving the problems that /gitgud gives you.
@@ -1455,6 +1469,8 @@ class Handles(commands.Cog):
                     continue
                 if score > 0:
                     handle = await self.bot.user_db.get_handle(user_id, ctx.guild.id)
+                    if handle is None:
+                        continue  # unlinked since
                     user = await self.bot.user_db.fetch_cf_user(handle)
                     if user is None:
                         continue
@@ -1477,7 +1493,7 @@ class Handles(commands.Cog):
         brief="List the server's members with their Codeforces handles",
         with_app_command=False,
     )
-    async def list(self, ctx: commands.Context, *countries: str) -> None:
+    async def list(self, ctx: GuildContext, *countries: str) -> None:
         """List the members of this server who have linked a Codeforces handle,
         highest rated first.
 
@@ -1493,14 +1509,10 @@ class Handles(commands.Cog):
         country_list = [country.title() for country in countries if country]
         res = await self.bot.user_db.get_cf_users_for_guild(ctx.guild.id)
         users = [
-            (ctx.guild.get_member(user_id), cf_user.handle, cf_user.rating)
+            (member, cf_user.handle, cf_user.rating)
             for user_id, cf_user in res
             if not country_list or cf_user.country in country_list
-        ]
-        users = [
-            (member, handle, rating)
-            for member, handle, rating in users
-            if member is not None
+            if (member := ctx.guild.get_member(user_id)) is not None
         ]
         if not users:
             if country_list:
@@ -1747,8 +1759,8 @@ class Handles(commands.Cog):
 
         return embeds
 
-    @commands.hybrid_group(brief='Show the rank role commands', fallback='show')
-    async def roleupdate(self, ctx: commands.Context) -> None:
+    @hybrid.group(brief='Show the rank role commands', fallback='show')
+    async def roleupdate(self, ctx: GuildContext) -> None:
         """Show the commands that update rank roles, the roles named after
         Codeforces ranks such as Expert, and post members' rank changes after
         contests.
@@ -1760,7 +1772,7 @@ class Handles(commands.Cog):
         await ctx.send_help(ctx.command)
 
     @roleupdate.command(brief="Update every member's rank role from Codeforces now")
-    async def now(self, ctx: commands.Context) -> None:
+    async def now(self, ctx: GuildContext) -> None:
         """Give every member with a linked handle the rank role for their
         current Codeforces rating, in place of any other rank role. The reply
         counts the members it couldn't update, and says why.
@@ -1791,7 +1803,7 @@ class Handles(commands.Cog):
     @app_commands.describe(
         arg='on to update rank roles after each rated contest; off to stop'
     )
-    async def auto(self, ctx: commands.Context, arg: Literal['on', 'off']) -> None:
+    async def auto(self, ctx: GuildContext, arg: Literal['on', 'off']) -> None:
         """Turn automatic rank role updates on or off. While they are on, every
         member's rank role is updated whenever Codeforces publishes the rating
         changes of a contest, and a linked member who rejoins gets theirs.
@@ -1832,7 +1844,7 @@ class Handles(commands.Cog):
         arg='here to post rank changes in this channel after each rated contest; '
         'off to stop'
     )
-    async def channel(self, ctx: commands.Context, arg: Literal['here', 'off']) -> None:
+    async def channel(self, ctx: GuildContext, arg: Literal['here', 'off']) -> None:
         """Choose where this server's rank changes and biggest rating gains
         are posted after each rated contest. With here, they come in this
         channel, until you use off.
@@ -1870,7 +1882,7 @@ class Handles(commands.Cog):
 
     @roleupdate.command(brief="Post one contest's rank changes here now")
     @app_commands.describe(arg='the ID of the contest whose rank changes to post')
-    async def publish(self, ctx: commands.Context, arg: str) -> None:
+    async def publish(self, ctx: GuildContext, arg: str) -> None:
         """Post this server's rank changes and biggest rating gains in one
         finished contest, in this channel, now. To post them after each rated
         contest, an admin uses /roleupdate channel.
@@ -1892,7 +1904,7 @@ class Handles(commands.Cog):
             raise HandleCogError(_CHOICES['roleupdate publish', 'arg'])
         await self._publish_now(ctx, contest_id)
 
-    async def _publish_now(self, ctx: commands.Context, contest_id: int) -> None:
+    async def _publish_now(self, ctx: GuildContext, contest_id: int) -> None:
         try:
             contest = self.bot.cf_cache.contest_cache.get_contest(contest_id)
         except ContestNotFound as e:
@@ -1930,14 +1942,12 @@ class Handles(commands.Cog):
         for batch in discord_common.embed_batches(rankup_embeds):
             await ctx.send(embeds=batch)
 
-    @commands.hybrid_command(
-        brief='Take or drop the ping role for duels or virtual contests'
-    )
+    @hybrid.command(brief='Take or drop the ping role for duels or virtual contests')
     @app_commands.describe(
         action='give to take the role, or remove to drop it',
         which='duel for duel pings, or vc for virtual contest pings',
     )
-    async def role(self, ctx: commands.Context, action: str, which: str) -> None:
+    async def role(self, ctx: GuildContext, action: str, which: str) -> None:
         """Take or drop the role that is pinged about duels, or the one pinged
         about virtual contests.
 
@@ -1958,7 +1968,10 @@ class Handles(commands.Cog):
             if e.kind == 'missing':
                 raise HandleCogError(f'This server has no role for {pings}.')
             raise HandleCogError(str(e))
-        has_it = role in ctx.author.roles
+        author = ctx.author
+        if not isinstance(author, discord.Member):
+            raise HandleCogError(NOT_A_MEMBER_TEXT)
+        has_it = role in author.roles
         if action == 'give':
             if has_it:
                 text = f'You already have the role for {pings}.'
@@ -1975,7 +1988,7 @@ class Handles(commands.Cog):
                 )
             try:
                 await discord_common.give_role(
-                    ctx.author,
+                    author,
                     role,
                     reason=f'Member asked for {pings}',
                     self_service=True,
@@ -1991,13 +2004,13 @@ class Handles(commands.Cog):
                 text = f"You don't have the role for {pings}."
                 await ctx.send(embed=discord_common.embed_neutral(text))
                 return
-            await ctx.author.remove_roles(role, reason=f'Member asked to stop {pings}')
+            await author.remove_roles(role, reason=f'Member asked to stop {pings}')
             text = f'You no longer have the role for {pings}.'
         await ctx.send(embed=discord_common.embed_success(text))
 
     @discord_common.send_error_if(HandleCogError, cf_common.ResolveHandleError)
     async def cog_command_error(
-        self, ctx: commands.Context, error: commands.CommandError
+        self, ctx: commands.Context['TLEBot'], error: commands.CommandError
     ) -> None:
         # An option that takes a choice, left out or given something else on
         # prefix, gets the choices: discord.py's own reply names the option.
@@ -2006,12 +2019,12 @@ class Handles(commands.Cog):
         ):
             choices = _CHOICES.get((ctx.command.qualified_name, error.param.name))
             if choices is not None:
-                error.handled = True
+                discord_common.mark_handled(error)
                 await self.cog_command_error(ctx, HandleCogError(choices))
 
     @handle.command(brief='Make another member trusted')
     @app_commands.describe(target_user='The member to make trusted')
-    async def refer(self, ctx: commands.Context, target_user: discord.Member) -> None:
+    async def refer(self, ctx: GuildContext, target_user: discord.Member) -> None:
         """Make another member trusted. Trusted members can then refer others
         too.
 
@@ -2026,8 +2039,11 @@ class Handles(commands.Cog):
         """
         guild = ctx.guild
         purgatory_role_name = constants.TLE_PURGATORY
+        author = ctx.author
+        if not isinstance(author, discord.Member):
+            raise HandleCogError(NOT_A_MEMBER_TEXT)
 
-        if target_user == ctx.author:
+        if target_user == author:
             raise HandleCogError("You can't refer yourself.")
         if target_user.bot:
             raise HandleCogError("Bots can't be made trusted.")
@@ -2041,7 +2057,7 @@ class Handles(commands.Cog):
                 f"Role '{purgatory_role_name}'"
                 f' not found in guild {guild.name} ({guild.id}).'
             )
-        elif discord_common.has_role(ctx.author, purgatory_role_name):
+        elif discord_common.has_role(author, purgatory_role_name):
             # A member put in purgatory may still have the trusted role.
             raise HandleCogError("You're in purgatory, so you can't refer anyone.")
         elif discord_common.has_role(target_user, purgatory_role_name):
@@ -2067,9 +2083,9 @@ class Handles(commands.Cog):
         # Recorded before the role is given, in one step with the count, so
         # that two referrals at once can't both take the last place; dropped
         # again if the role isn't given.
-        cap = None if self._is_staff(ctx.author) else _REFERRALS_PER_DAY
+        cap = None if self._is_staff(author) else _REFERRALS_PER_DAY
         claim = await self.bot.user_db.claim_referral(
-            guild.id, ctx.author.id, target_user.id, now=time.time(), cap=cap
+            guild.id, author.id, target_user.id, now=time.time(), cap=cap
         )
         if claim.referral_id is None:
             assert claim.free_at is not None
@@ -2118,7 +2134,7 @@ class Handles(commands.Cog):
     @handle.command(brief='Take the trusted role, and list who the member referred')
     @app_commands.describe(member='The member to take the trusted role from')
     async def untrust(
-        self, ctx: commands.Context, member: discord.Member | discord.User
+        self, ctx: GuildContext, member: discord.Member | discord.User
     ) -> None:
         """Take the trusted role from a member. Then list who made them
         trusted and the members they made trusted, who keep the role: take it
@@ -2173,7 +2189,7 @@ class Handles(commands.Cog):
     @handle.command(brief='Show who made a member trusted, and who they referred')
     @app_commands.describe(member='The member whose referrals to show')
     async def referrals(
-        self, ctx: commands.Context, member: discord.Member | discord.User
+        self, ctx: GuildContext, member: discord.Member | discord.User
     ) -> None:
         """Show who made a member trusted with `handle refer`, and the
         members they made trusted. For someone who has left the server, give
@@ -2198,7 +2214,7 @@ class Handles(commands.Cog):
 
     async def _send_referrals(
         self,
-        ctx: commands.Context,
+        ctx: GuildContext,
         member_id: int,
         headline: str,
         trusted_role: discord.Role,
@@ -2275,7 +2291,9 @@ class Handles(commands.Cog):
             or discord_common.has_staff_role(member, 'moderator')
         )
 
-    def _staff_channel(self, guild: discord.Guild) -> Any:
+    def _staff_channel(
+        self, guild: discord.Guild
+    ) -> discord.abc.GuildChannel | discord.Thread | None:
         """The server's staff channel, or None if it has none, it is gone, or
         its access settings need repair.
         """
@@ -2319,7 +2337,7 @@ class Handles(commands.Cog):
             )
 
     @handle.command(brief='Make members who joined before 21 April 2025 trusted')
-    async def grandfather(self, ctx: commands.Context) -> None:
+    async def grandfather(self, ctx: GuildContext) -> None:
         """Make every member who joined before 21 April 2025 trusted, unless
         they are in purgatory.
 
@@ -2461,5 +2479,5 @@ def _trusted_not_taken(problem: discord_common.RoleProblem) -> str:
     )
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     await bot.add_cog(Handles(bot))

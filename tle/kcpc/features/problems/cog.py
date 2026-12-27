@@ -439,7 +439,7 @@ class KcpcProblems(KcpcCog):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects every callback; hence the type: ignores on them.
-    @commands.hybrid_command(brief='Get a random problem by topic and difficulty')  # type: ignore[arg-type]
+    @commands.hybrid_command(brief='Get a random problem by topic and difficulty')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     @app_commands.describe(
         topic='any, a group such as graphs, or a Codeforces tag such as dp',
@@ -495,7 +495,7 @@ class KcpcProblems(KcpcCog):
         message = _picked_message(picked, wanted, exclusion.footer)
         await ctx.send(embed=to_embed(message))
 
-    @commands.hybrid_group(fallback='current', brief=_CURRENT_BRIEF)  # type: ignore[arg-type]
+    @commands.hybrid_group(fallback='current', brief=_CURRENT_BRIEF)  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     async def weekly(self, ctx: commands.Context[Any]) -> None:
         """Show this server's weekly problem, and its solution once it is out.
@@ -510,7 +510,7 @@ class KcpcProblems(KcpcCog):
         await self._show_current(ctx)
 
     # The slash command is the group's fallback, which prefix commands lack.
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='current', with_app_command=False, brief=_CURRENT_BRIEF
     )
     async def current(self, ctx: commands.Context[Any]) -> None:
@@ -525,7 +525,7 @@ class KcpcProblems(KcpcCog):
         """
         await self._show_current(ctx)
 
-    @commands.hybrid_command(name='history', brief='List the earlier weekly problems')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='history', brief='List the earlier weekly problems')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     async def history(self, ctx: commands.Context[Any]) -> None:
         """List this server's weekly problems, newest first, with their
         solutions.
@@ -539,7 +539,7 @@ class KcpcProblems(KcpcCog):
         now = self.services.clock.now()
         await send_pages(ctx, self._history_pages(rows, now))
 
-    @commands.hybrid_group(  # type: ignore[arg-type]
+    @commands.hybrid_group(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='weekly',
         brief='Queue weekly problems, set solutions and choose the rotation',
     )
@@ -551,7 +551,7 @@ class KcpcProblems(KcpcCog):
         # Only ;kcpc weekly gets here: Discord can't run a slash group.
         await ctx.send_help(ctx.command)
 
-    @commands.hybrid_command(name='queue', brief='Queue a problem for a coming week')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='queue', brief='Queue a problem for a coming week')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(
         problem='A Codeforces problem such as 1520D, an AtCoder one such as '
         'abc300_d, or its link',
@@ -614,7 +614,7 @@ class KcpcProblems(KcpcCog):
             ),
         )
 
-    @commands.hybrid_command(name='unqueue', brief='Take a problem out of the queue')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='unqueue', brief='Take a problem out of the queue')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(problem='The queued problem: pick one as you type')
     @app_commands.autocomplete(problem=queued_autocomplete)
     @kcpc_admin_only()
@@ -648,7 +648,7 @@ class KcpcProblems(KcpcCog):
         title = _bold(_queued_title(removed))
         await _reply(ctx, success_embed(f'Took {title} out of the queue.'))
 
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='solution', brief="Set a weekly problem's solution link"
     )
     @app_commands.describe(
@@ -696,7 +696,7 @@ class KcpcProblems(KcpcCog):
             text += f' It goes out {_when(due)}.'
         await _reply(ctx, success_embed(text))
 
-    @commands.hybrid_command(name='rotation', brief='Show or set the weekly rotation')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='rotation', brief='Show or set the weekly rotation')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(
         entries='Such as codeforces easy, atcoder hard, or default; the rotation '
         'is shown if left out'
@@ -751,7 +751,7 @@ class KcpcProblems(KcpcCog):
         lines = _rotation_lines(plan.rotation, plan.entry)
         await _reply(ctx, success_embed(f'{heading}\n{lines}'))
 
-    @commands.hybrid_command(name='preview', brief='Preview the next weekly post')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='preview', brief='Preview the next weekly post')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @kcpc_admin_only()
     async def preview(self, ctx: commands.Context[Any]) -> None:
         """Show when and where the next weekly post goes, and what it holds:
@@ -780,7 +780,7 @@ class KcpcProblems(KcpcCog):
         message = OutgoingMessage(title=_PREVIEW_TITLE, fields=fields)
         await _reply(ctx, to_embed(message))
 
-    @commands.hybrid_command(name='post-now', brief="Post this week's problem now")  # type: ignore[arg-type]
+    @commands.hybrid_command(name='post-now', brief="Post this week's problem now")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @kcpc_admin_only()
     async def post_now(self, ctx: commands.Context[Any]) -> None:
         """Post this week's problem now, after any solution that is due.

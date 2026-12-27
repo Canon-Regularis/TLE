@@ -772,7 +772,11 @@ def test_category_of(name: str, cog: str | None, key: str) -> None:
 
 # --- The table matches the cogs' source ---
 
-_DECORATORS = frozenset({'command', 'group', 'hybrid_command', 'hybrid_group'})
+_DECORATORS = frozenset(
+    {'command', 'group', 'hybrid_command', 'hybrid_group', 'prefix_group'}
+)
+# discord.py's own decorators, and tle/util/hybrid.py's typed ones for them.
+_DECORATOR_MODULES = frozenset({'commands', 'hybrid'})
 
 
 class UnreadableCog(Exception):
@@ -837,7 +841,7 @@ def _declaration(
         if not (isinstance(function, ast.Attribute) and function.attr in _DECORATORS):
             continue
         owner = function.value
-        if isinstance(owner, ast.Name) and owner.id == 'commands':
+        if isinstance(owner, ast.Name) and owner.id in _DECORATOR_MODULES:
             parent = None
         elif isinstance(owner, ast.Name) and owner.id in commands:
             parent = owner.id
@@ -846,7 +850,7 @@ def _declaration(
             raise UnreadableCog(f'{cog.name}.{method.name}: {ast.unparse(decorator)}')
         return {
             'name': _keyword(call, 'name', method.name),
-            'group': function.attr in ('group', 'hybrid_group'),
+            'group': function.attr in ('group', 'hybrid_group', 'prefix_group'),
             'fallback': _keyword(call, 'fallback', None),
             'slash': _keyword(call, 'with_app_command', True),
             'parent': parent,
@@ -1145,6 +1149,35 @@ def test_the_reader_finds_every_kind_of_declaration() -> None:
     assert not names['top sub-one'].slash and names['top'].slash
     assert names['top inner'].group and not names['top inner leaf'].group
     assert names['kcpc top'].attached and not names['top'].attached
+
+
+TYPED_SAMPLE = """
+class Typed(commands.Cog):
+    @hybrid.group(fallback='show')
+    async def outer(self, ctx): ...
+
+    @outer.command(name='child')
+    async def child(self, ctx): ...
+
+    @hybrid.command()
+    async def alone(self, ctx): ...
+
+    @hybrid.prefix_group(invoke_without_command=True)
+    async def prefixed(self, ctx): ...
+
+    @prefixed.command(name='under')
+    async def under(self, ctx): ...
+"""
+
+
+def test_the_reader_reads_tle_s_typed_decorators_as_discord_s() -> None:
+    # tle/util/hybrid.py's decorators are discord.py's, typed for mypy.
+    names = qualified_names(declared_commands(TYPED_SAMPLE), 'kcpc')
+
+    assert set(names) == {'outer', 'outer child', 'alone', 'prefixed', 'prefixed under'}
+    assert names['outer'].group and names['outer'].fallback == 'show'
+    assert names['prefixed'].group and not names['alone'].group
+    assert names['prefixed under'].parent == 'prefixed'
 
 
 @pytest.mark.parametrize(

@@ -895,6 +895,47 @@ async def test_two_challenges_at_once_with_one_member_make_one_duel(
     assert sorted(ctx.send.await_count for ctx in contexts) == [0, 1]
 
 
+async def test_a_challenger_who_just_left_still_challenges(
+    cog: Dueling,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    offer: Callable[..., CountingProblemCache],
+) -> None:
+    # A command run just after leaving: discord.py gives a User, and a
+    # challenge needs only the challenger's id and mention.
+    offer(1600)
+    ctx = make_ctx(members[ALICE])
+    ctx.author = MagicMock(spec=discord.User, id=ALICE, mention='<@alice>')
+
+    await challenge_bob(cog, ctx, '1600')
+
+    assert [name for name, _ in await stored_duels(user_db)] == ['P1600']
+
+
+async def test_a_handle_unlinked_during_a_challenge_is_named(
+    cog: Dueling,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    status: AsyncMock,
+    resolve_handles: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Bob's handle goes after it was resolved, before it is read again.
+    real = user_db.get_handle
+
+    async def get_handle(user_id: int, guild_id: int) -> str | None:
+        return None if user_id == BOB else await real(user_id, guild_id)
+
+    monkeypatch.setattr(user_db, 'get_handle', get_handle)
+    ctx = make_ctx(members[ALICE])
+
+    with pytest.raises(cf_common.HandleNotRegisteredError, match=str(BOB)):
+        await challenge_bob(cog, ctx)
+
+    status.assert_not_awaited()
+    assert await stored_duels(user_db) == []
+
+
 async def challenge_bob(cog: Dueling, ctx: MagicMock, *args: str) -> None:
     """Challenge Bob with the arguments ``args``."""
     bob = ctx.guild.get_member(BOB)

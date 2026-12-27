@@ -649,6 +649,27 @@ async def test_a_linked_member_who_joins_gets_their_rank_role(
     assert member.roles == [expert]
 
 
+async def test_a_member_unlinked_as_they_join_gets_no_rank_role(
+    cog: Any,
+    guild: MagicMock,
+    member: MagicMock,
+    user_db: UserDbConn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rank_roles(guild, 'Expert')
+    await link(user_db)
+    await user_db.enable_auto_role_update(GUILD_ID)
+    # Their handle goes between the status update and the lookup.
+    monkeypatch.setattr(user_db, 'get_handle', AsyncMock(return_value=None))
+    info = AsyncMock(return_value=[codeforces_user(rating=1700)])
+    monkeypatch.setattr(cf.user, 'info', info)
+
+    await cog.on_member_join(member)
+
+    info.assert_not_awaited()
+    assert member.roles == []
+
+
 async def test_a_member_who_joins_where_updates_are_off_gets_no_rank_role(
     cog: Any,
     guild: MagicMock,
@@ -1451,6 +1472,32 @@ async def test_handle_refer_without_a_trusted_role_names_no_id(
     assert str(raised.value) == NO_TRUSTED_ROLE
 
 
+async def test_role_give_needs_you_still_in_the_server(
+    handles: ModuleType, cog: Any, ctx: MagicMock
+) -> None:
+    ping_role(ctx.guild)
+    # A slash command run just after leaving: discord.py gives a User.
+    ctx.author = MagicMock(spec=discord.User, id=MEMBER_ID)
+
+    with pytest.raises(handles.HandleCogError, match='no longer a member'):
+        await type(cog).role.callback(cog, ctx, 'give', 'duel')
+
+
+@pytest.mark.usefixtures('trusted_by_id')
+async def test_handle_refer_needs_you_still_in_the_server(
+    handles: ModuleType, cog: Any, ctx: MagicMock
+) -> None:
+    trusted = make_role(ctx.guild, TRUSTED_ROLE_ID, 'Veterans', position=2)
+    ctx.guild.roles = [*ctx.guild.roles, trusted]
+    other = make_member(ctx.guild, OTHER_MEMBER_ID)
+    ctx.author = MagicMock(spec=discord.User, id=MEMBER_ID)
+
+    with pytest.raises(handles.HandleCogError, match='no longer a member'):
+        await type(cog).refer.callback(cog, ctx, other)
+
+    assert other.roles == []
+
+
 @pytest.mark.usefixtures('trusted_by_id')
 async def test_handle_refer_makes_another_member_trusted(
     cog: Any, ctx: MagicMock, member: MagicMock
@@ -1928,6 +1975,32 @@ async def test_rank_changes_for_a_channel_that_is_gone_are_warned(
             logging.WARNING,
             f'Rank changes of contest {CONTEST_ID} not posted in server Test Server '
             f'({GUILD_ID}): its channel {RANKUP_CHANNEL_ID} is gone.',
+            False,
+        )
+    ]
+
+
+async def test_rank_changes_for_a_channel_that_takes_no_messages_are_warned(
+    cog: Any,
+    bot: MagicMock,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Such as a category or a forum, if the channel's id now names one.
+    await linked_members(user_db, guild, ['Bob_E'])
+    await user_db.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
+    category = MagicMock(spec=discord.CategoryChannel, id=RANKUP_CHANNEL_ID)
+    guild.get_channel.side_effect = {RANKUP_CHANNEL_ID: category}.get
+    caplog.set_level(logging.WARNING, logger=cog.logger.name)
+
+    await after_contest(cog, bot, [guild], [change('Bob_E', 1500, 1700)])
+
+    assert records(caplog, cog) == [
+        (
+            logging.WARNING,
+            f'Rank changes of contest {CONTEST_ID} not posted in server Test Server '
+            f"({GUILD_ID}): its channel {RANKUP_CHANNEL_ID} doesn't take messages.",
             False,
         )
     ]

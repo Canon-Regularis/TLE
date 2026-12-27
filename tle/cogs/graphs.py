@@ -5,7 +5,7 @@ import itertools
 import math
 import time
 from collections.abc import Generator, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import discord
 import matplotlib
@@ -29,9 +29,14 @@ from tle.util import (
     codeforces_common as cf_common,
     discord_common,
     graph_common as gc,
+    hybrid,
     markdown,
 )
 from tle.util.cache import ContestNotFound
+from tle.util.context import GuildContext
+
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
 
 pd.plotting.register_matplotlib_converters()
 
@@ -322,7 +327,8 @@ def _plot_extreme(
 
     if solved and unsolved:
         for t, mn, mx in regular:
-            ax.add_line(mlines.Line2D((t, t), (mn, mx), color=linecolor))
+            span = mlines.Line2D((t, t), (mn, mx), color=linecolor)  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
+            ax.add_line(span)
 
     if fullsolves:
         scatter_outline(
@@ -380,7 +386,7 @@ def _plot_average(
         mean_ratings = _running_mean(ratings, bin_size)
 
         ax.plot(
-            mean_sub_times,
+            mean_sub_times,  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
             mean_ratings,
             linestyle='-',
             marker='',
@@ -391,12 +397,12 @@ def _plot_average(
 
 
 class Graphs(commands.Cog):
-    def __init__(self, bot: commands.Bot) -> None:
-        self.bot: commands.Bot = bot
+    def __init__(self, bot: 'TLEBot') -> None:
+        self.bot: 'TLEBot' = bot
         self.converter: commands.MemberConverter = commands.MemberConverter()
 
-    @commands.hybrid_group(brief='Show the graph commands', fallback='show')
-    async def plot(self, ctx: commands.Context) -> None:
+    @hybrid.group(brief='Show the graph commands', fallback='show')
+    async def plot(self, ctx: GuildContext) -> None:
         """Show the graph commands, which plot Codeforces ratings and solved problems.
 
         Of the plots, only /plot distrib and /plot cfdistrib are slash commands:
@@ -434,7 +440,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def rating(self, ctx: commands.Context, *args: str) -> None:
+    async def rating(self, ctx: GuildContext, *args: str) -> None:
         """Plot your Codeforces rating over time; name up to 5 handles to plot
         theirs instead. Add any of these:
         - `+zoom`: fit the graph to the ratings
@@ -525,7 +531,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def extreme(self, ctx: commands.Context, *args: str) -> None:
+    async def extreme(self, ctx: GuildContext, *args: str) -> None:
         """For each rated contest you took part in, plot the rating of the
         hardest problem you solved in it and of the easiest one you didn't.
         Name a handle to plot theirs instead. Add any of these:
@@ -619,7 +625,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def solved(self, ctx: commands.Context, *args: str) -> None:
+    async def solved(self, ctx: GuildContext, *args: str) -> None:
         """Plot how many problems of each rating you have solved; name up to 5
         handles to plot theirs instead. For a single handle, each bar shows how
         the problems were solved: in a contest, unofficially, virtually or in
@@ -647,8 +653,13 @@ class Graphs(commands.Cog):
                 handles[0],
                 _classify_submissions(all_solved_subs[0]),
             )
+            # An unrated problem has no place on a rating histogram.
             all_ratings = [
-                [sub.problem.rating for sub in solved_by_type[sub_type]]
+                [
+                    sub.problem.rating
+                    for sub in solved_by_type[sub_type]
+                    if sub.problem.rating is not None
+                ]
                 for sub_type in filt.types
             ]
 
@@ -675,7 +686,11 @@ class Graphs(commands.Cog):
 
         else:
             all_ratings = [
-                [sub.problem.rating for sub in solved_subs]
+                [
+                    sub.problem.rating
+                    for sub in solved_subs
+                    if sub.problem.rating is not None
+                ]
                 for solved_subs in all_solved_subs
             ]
             labels = [
@@ -709,7 +724,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def hist(self, ctx: commands.Context, *args: str) -> None:
+    async def hist(self, ctx: GuildContext, *args: str) -> None:
         """Plot how many problems you have solved over time; name up to 5
         handles to plot theirs instead. It takes the filters that /help plot
         lists, and `phase_days=7` to make each bar at least 7 days long rather
@@ -770,10 +785,10 @@ class Graphs(commands.Cog):
 
             def draw_bars(ax: Axes) -> None:
                 ax.hist(
-                    all_times,
+                    all_times,  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
                     stacked=True,
                     label=labels,
-                    range=(dhi - phase_cnt * phase_time, dhi),
+                    range=(dhi - phase_cnt * phase_time, dhi),  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
                     bins=min(40, phase_cnt),
                 )
                 ax.legend(
@@ -805,8 +820,8 @@ class Graphs(commands.Cog):
 
             def draw_bars(ax: Axes) -> None:
                 ax.hist(
-                    all_times,
-                    range=(dhi - phase_cnt * phase_time, dhi),
+                    all_times,  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
+                    range=(dhi - phase_cnt * phase_time, dhi),  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
                     bins=min(40 // len(handles), phase_cnt),
                 )
                 ax.legend(labels)
@@ -835,7 +850,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def curve(self, ctx: commands.Context, *args: str) -> None:
+    async def curve(self, ctx: GuildContext, *args: str) -> None:
         """Plot the running total of problems you have solved over time; name up
         to 5 handles to plot theirs instead. It takes the filters that /help
         plot lists.
@@ -870,8 +885,8 @@ class Graphs(commands.Cog):
             ax.set_ylabel('Cumulative solve count')
             for times in all_times:
                 cumulative_solve_count = list(range(1, len(times) + 1)) + [len(times)]
-                ax.plot(times + [end], cumulative_solve_count)
-            ax.legend(labels)
+                ax.plot(times + [end], cumulative_solve_count)  # type: ignore[arg-type]  # matplotlib takes dates through its unit converters
+            ax.legend(labels)  # type: ignore[arg-type]  # StrWrap keeps a label that begins with _ shown
             fig.autofmt_xdate()
 
         embed = discord_common.cf_color_embed(
@@ -887,7 +902,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def scatter(self, ctx: commands.Context, *args: str) -> None:
+    async def scatter(self, ctx: GuildContext, *args: str) -> None:
         """Plot a point for each problem you solved, at its rating and the date
         you solved it, over your rating graph; name a handle to plot theirs
         instead. A line shows the moving average of the ratings of your practice
@@ -976,7 +991,7 @@ class Graphs(commands.Cog):
 
     async def _rating_hist(
         self,
-        ctx: commands.Context,
+        ctx: GuildContext,
         ratings: list[int],
         mode: str,
         binsize: int,
@@ -1046,7 +1061,7 @@ class Graphs(commands.Cog):
 
     @plot.command(brief="Plot the rating distribution of this server's members")
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def distrib(self, ctx: commands.Context) -> None:
+    async def distrib(self, ctx: GuildContext) -> None:
         """Plot the Codeforces rating distribution of this server's members who
         have linked a rated handle.
 
@@ -1098,7 +1113,7 @@ class Graphs(commands.Cog):
     @discord_common.once_at_a_time_in_server()
     async def cfdistrib(
         self,
-        ctx: commands.Context,
+        ctx: GuildContext,
         mode: str = 'log',
         activity: str = 'active',
         contest_cutoff: commands.Range[int, 0, MAX_CONTEST_CUTOFF] = 5,
@@ -1130,7 +1145,11 @@ class Graphs(commands.Cog):
             )
             if not handles:
                 raise GraphCogError('No Codeforces users meet the specified criteria')
-            ratings = [cache.get_current_rating(handle) for handle in handles]
+            ratings = [
+                rating
+                for handle in handles
+                if (rating := cache.get_current_rating(handle)) is not None
+            ]
             title = f'Rating distribution of {activity} Codeforces users ({mode} scale)'
             await self._rating_hist(ctx, ratings, mode, binsize=100, title=title)
 
@@ -1142,7 +1161,7 @@ class Graphs(commands.Cog):
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
     @discord_common.once_at_a_time_in_server()
-    async def centile(self, ctx: commands.Context, *args: str) -> None:
+    async def centile(self, ctx: GuildContext, *args: str) -> None:
         """Plot the percentile of each Codeforces rating: the percentage of
         rated users below it. It marks you, or up to 50 handles you name. Add
         any of these:
@@ -1168,10 +1187,10 @@ class Graphs(commands.Cog):
             rank.color_graph for rank in cf.RATED_RANKS if rank.color_graph is not None
         ]
 
-        ratings = self.bot.cf_cache.rating_changes_cache.get_all_ratings()
-        if not ratings:
+        all_ratings = self.bot.cf_cache.rating_changes_cache.get_all_ratings()
+        if not all_ratings:
             raise GraphCogError(NO_RATINGS_MESSAGE)
-        ratings = np.array(sorted(ratings))
+        ratings = np.array(sorted(all_ratings))
         n = len(ratings)
         perc = 100 * np.arange(n) / n
 
@@ -1275,7 +1294,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def howgud(self, ctx: commands.Context, *members: discord.Member) -> None:
+    async def howgud(self, ctx: GuildContext, *members: discord.Member) -> None:
         """Plot how many gitgud problems you have solved at each difficulty: the
         problem's rating minus yours when you took it on. Name up to 5 members
         to plot theirs instead.
@@ -1307,7 +1326,7 @@ class Graphs(commands.Cog):
             ax.hist(deltas, bins=hist_bins, rwidth=1)
             ax.set_xlabel('Problem delta')
             ax.set_ylabel('Number solved')
-            ax.legend(labels, prop=gc.fontprop)
+            ax.legend(labels, prop=gc.fontprop)  # type: ignore[arg-type]  # StrWrap keeps a label that begins with _ shown
 
         embed = discord_common.cf_color_embed(title='Histogram of gudgitting')
         await gc.send_plot(ctx, draw, embed)
@@ -1319,7 +1338,7 @@ class Graphs(commands.Cog):
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
     @discord_common.once_at_a_time_in_server()
-    async def country(self, ctx: commands.Context, *countries: str) -> None:
+    async def country(self, ctx: GuildContext, *countries: str) -> None:
         """Plot how many of this server's members come from each country, as the
         Codeforces profiles they linked say. Name up to 8 countries to plot the
         ratings of their members instead.
@@ -1439,9 +1458,7 @@ class Graphs(commands.Cog):
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
     @discord_common.once_at_a_time_in_server()
-    async def visualrank(
-        self, ctx: commands.Context, contest_id: int, *args: str
-    ) -> None:
+    async def visualrank(self, ctx: GuildContext, contest_id: int, *args: str) -> None:
         """Plot each user's rating change in a Codeforces contest against their
         rank, marking up to 20 handles you name. Add any of these:
         - `+server`: plot only this server's members and the handles you name
@@ -1517,7 +1534,9 @@ class Graphs(commands.Cog):
             ):
                 ranks.append(rating_change.rank)
                 delta.append(user_delta)
-                color.append(cf.rating2rank(rating_change.oldRating).color_graph)
+                rank_color = cf.rating2rank(rating_change.oldRating).color_graph
+                assert rank_color is not None  # a rating always has a rank's colour
+                color.append(rank_color)
 
         title = rating_changes[0].contestName
 
@@ -1554,7 +1573,7 @@ class Graphs(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, PLOT_COOLDOWN_SECONDS, commands.BucketType.user)
-    async def speed(self, ctx: commands.Context, *args: str) -> None:
+    async def speed(self, ctx: GuildContext, *args: str) -> None:
         """Plot how many minutes you take, on average, to solve problems of each
         rating in contests; name up to 5 handles to plot theirs instead. Each
         solve's time runs from your previous solve in the contest, or from its
@@ -1663,18 +1682,19 @@ class Graphs(commands.Cog):
             ax.set_ylabel('Minutes spent')
             lines: list[mlines.Line2D] = []  # each handle's, for the legend
             for xs, ys, scatter_points in curves:
-                (line,) = ax.plot(xs, ys)
+                # An unrated problem's time is a gap in the line, as before.
+                xs_drawn = [math.nan if x is None else x for x in xs]
+                (line,) = ax.plot(xs_drawn, ys)
                 lines.append(line)
                 # Filters that leave no solve leave nothing to scatter. The
                 # points take their handle's colour, and the legend names only
                 # the lines.
                 if add_scatter and scatter_points:
+                    point_ratings, point_times = zip(*scatter_points, strict=True)
                     ax.scatter(
-                        *zip(*scatter_points, strict=False),
-                        s=point_size,
-                        color=line.get_color(),
+                        point_ratings, point_times, s=point_size, color=line.get_color()
                     )
-            ax.legend(lines, labels)
+            ax.legend(lines, labels)  # type: ignore[arg-type]  # StrWrap keeps a label that begins with _ shown
             ax.set_ylim(0, max_time + 5)
 
             # make xticks divisible by 100
@@ -1694,10 +1714,10 @@ class Graphs(commands.Cog):
         GraphCogError, cf_common.ResolveHandleError, cf_common.FilterError
     )
     async def cog_command_error(
-        self, ctx: commands.Context, error: commands.CommandError
+        self, ctx: commands.Context['TLEBot'], error: commands.CommandError
     ) -> None:
         pass
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     await bot.add_cog(Graphs(bot))

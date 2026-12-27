@@ -60,7 +60,7 @@ class KcpcNotify(KcpcCog):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects the callback; hence the type: ignore.
-    @commands.hybrid_command(brief="Turn a feature's pings on or off for yourself")  # type: ignore[arg-type]
+    @commands.hybrid_command(brief="Turn a feature's pings on or off for yourself")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     @app_commands.describe(
         feature='The feature whose posts should ping you, such as workshops',

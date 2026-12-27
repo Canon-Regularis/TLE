@@ -1042,6 +1042,11 @@ class TestRatedVC:
         rating = await user_db.get_vc_rating('nonexistent', default_if_not_exist=False)
         assert rating is None
 
+    async def test_vc_rating_of_no_member_is_the_starting_one(self, user_db):
+        # A handle in a rated ranklist that no member of the server links.
+        assert await user_db.get_vc_rating(None) == 1500
+        assert await user_db.get_vc_rating(None, default_if_not_exist=False) is None
+
     async def test_vc_rating_history(self, user_db):
         vc_id1 = await user_db.create_rated_vc(42, 1000.0, 2000.0, 'guild1', ['u1'])
         await user_db.update_vc_rating(vc_id1, 'u1', 1600)

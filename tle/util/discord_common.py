@@ -6,10 +6,11 @@ import math
 import random
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import discord
 from discord.ext import commands
+from discord.ui.select import BaseSelect
 
 from tle import constants
 from tle.util import codeforces_api as cf, db, markdown
@@ -785,7 +786,7 @@ def send_error_if(*error_cls: type[Exception]) -> Callable[..., Any]:
             if isinstance(error, error_cls):
                 # First, so that bot_error_handler never adds a second reply,
                 # even if this one fails.
-                error.handled = True
+                mark_handled(error)
                 if getattr(error, 'costs_no_wait', False):
                     # Refused before Codeforces was asked: a mistyped argument
                     # shouldn't hold the member back.
@@ -869,10 +870,9 @@ def _called_as(ctx: commands.Context[Any]) -> str:
     group ``clist``.
     """
     interaction = _interaction(ctx)
-    if interaction is None:
-        return f';{ctx.command.qualified_name}'
-    command = interaction.command or ctx.command
-    return f'/{command.qualified_name}'
+    command = ctx.command if interaction is None else interaction.command or ctx.command
+    name = ctx.invoked_with or '' if command is None else command.qualified_name
+    return f'{";" if interaction is None else "/"}{name}'
 
 
 async def _refuse(ctx: commands.Context[Any], denied: AccessDenied) -> None:
@@ -956,6 +956,40 @@ def input_error_text(error: commands.UserInputError) -> str:
                 typed = f'{typed[: _SHOWN_ARGUMENT - 1]}…'
             return text.format(markdown.code(typed))
     return str(error)
+
+
+# A server channel that holds messages, which the bot can post and delete.
+MessageChannel = (
+    discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.Thread
+)
+
+
+def message_channel(channel: object) -> MessageChannel | None:
+    """``channel``, if it holds messages; else None, as for a forum or a
+    category, or no channel."""
+    if isinstance(
+        channel,
+        (
+            discord.TextChannel,
+            discord.VoiceChannel,
+            discord.StageChannel,
+            discord.Thread,
+        ),
+    ):
+        return channel
+    return None
+
+
+def mark_handled(error: BaseException) -> None:
+    """Mark ``error`` as answered, so ``bot_error_handler`` adds no reply."""
+    cast(Any, error).handled = True
+
+
+def disable_items(view: discord.ui.View) -> None:
+    """Grey out each button and menu of ``view``."""
+    for item in view.children:
+        if isinstance(item, (discord.ui.Button, BaseSelect)):
+            item.disabled = True
 
 
 async def bot_error_handler(ctx: commands.Context, exception: Exception) -> None:

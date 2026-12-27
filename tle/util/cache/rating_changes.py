@@ -1,5 +1,6 @@
 import logging
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from tle.util import (
@@ -69,10 +70,10 @@ class RatingChangesCache:
         saved = await self.cache_master.conn.contests_with_rating_changes(
             contest.id for contest in contests
         )
-        contests = [contest for contest in contests if contest.id not in saved]
-        return await self._fetch_and_replace(contests)
+        missing = [contest for contest in contests if contest.id not in saved]
+        return await self._fetch_and_replace(missing)
 
-    async def _fetch_and_replace(self, contests: list[cf.Contest]) -> int:
+    async def _fetch_and_replace(self, contests: Sequence[cf.Contest]) -> int:
         """Fetch the rating changes of ``contests``, a batch at a time, and
         replace the stored changes of each contest whose new ones arrive; the
         number of changes fetched.

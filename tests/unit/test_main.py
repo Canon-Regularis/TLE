@@ -12,7 +12,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import discord
 import matplotlib
@@ -22,7 +22,12 @@ from discord.ext import commands
 from tle import __main__ as tle_main, constants
 from tle.config import Settings
 from tle.kcpc.core.errors import MigrationError
-from tle.util import codeforces_api as cf, private_files
+from tle.util import (
+    codeforces_api as cf,
+    db,
+    private_files,
+)
+from tle.util.cache import CacheSystem
 
 NEWER = (
     'The database data/db/user.db has schema version 3, newer than this code '
@@ -130,6 +135,95 @@ async def test_the_bot_counts_a_command_s_codeforces_calls_as_a_command_s() -> N
         return cf._from_a_command()
 
     assert await asyncio.create_task(run()) is True
+
+
+def _unset_bot() -> tle_main.TLEBot:
+    """A bot before setup."""
+    return tle_main.TLEBot(
+        nodb=True,
+        settings=Settings(),
+        command_prefix=';',
+        intents=discord.Intents.none(),
+    )
+
+
+async def test_the_bot_s_services_are_not_ready_before_setup() -> None:
+    bot = _unset_bot()
+
+    with pytest.raises(tle_main.ServiceNotReady, match='before it is set up'):
+        bot.user_db  # noqa: B018
+    with pytest.raises(tle_main.ServiceNotReady, match='before they are set up'):
+        bot.cf_cache  # noqa: B018
+    with pytest.raises(tle_main.ServiceNotReady, match='before it is set up'):
+        bot.event_sys  # noqa: B018
+    # An AttributeError, so code that asks with getattr still finds none, as
+    # the cogs ask for the event system before they listen.
+    assert getattr(bot, 'user_db', None) is None
+    assert getattr(bot, 'cf_cache', None) is None
+    assert getattr(bot, 'event_sys', None) is None
+
+
+async def test_the_bot_s_services_are_those_set_until_deleted() -> None:
+    bot = _unset_bot()
+    user_db = db.DummyUserDbConn()
+    cache = cast(CacheSystem, SimpleNamespace())
+
+    bot.user_db = user_db
+    bot.cf_cache = cache
+
+    assert bot.user_db is user_db
+    assert bot.cf_cache is cache
+    del bot.user_db
+    del bot.cf_cache
+    assert getattr(bot, 'user_db', None) is None
+    assert getattr(bot, 'cf_cache', None) is None
+
+
+async def test_a_patched_service_is_unset_again_when_the_patch_is_undone() -> None:
+    bot = _unset_bot()
+    patch = pytest.MonkeyPatch()
+    patch.setattr(bot, 'cf_cache', SimpleNamespace(), raising=False)
+
+    patch.undo()  # deletes it, as it wasn't there
+
+    assert getattr(bot, 'cf_cache', None) is None
+
+
+def _steps(bot: tle_main.TLEBot) -> list[str]:
+    return [step.description for step in bot._close_steps()]
+
+
+async def test_a_bot_closed_before_setup_closes_no_database() -> None:
+    steps = _steps(_unset_bot())
+
+    assert 'close user.db' not in steps
+    assert 'close cache.db' not in steps
+    assert 'close the Discord connection' in steps
+
+
+async def test_a_bot_closes_the_databases_it_set_up() -> None:
+    bot = _unset_bot()
+    bot.user_db = cast(db.UserDbConn, SimpleNamespace(close=lambda: None))
+    bot.cf_cache = cast(
+        CacheSystem, SimpleNamespace(conn=SimpleNamespace(close=lambda: None))
+    )
+
+    assert _steps(bot)[-2:] == ['close user.db', 'close cache.db']
+
+
+async def test_under_nodb_the_bot_closes_no_user_database() -> None:
+    bot = _unset_bot()
+    bot.user_db = db.DummyUserDbConn()
+
+    assert 'close user.db' not in _steps(bot)
+
+
+def test_under_nodb_the_user_database_is_typed_as_one_and_refuses_every_use() -> None:
+    user_db = db.DummyUserDbConn()
+
+    assert isinstance(user_db, db.UserDbConn)
+    with pytest.raises(db.DatabaseDisabledError):
+        user_db.get_handle  # noqa: B018
 
 
 def mode(path: Path) -> int:

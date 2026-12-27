@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, overload
 
 from discord.ext import commands
 
@@ -224,6 +224,12 @@ class ListenerSpec:
         self.event_cls = event_cls
         self.func = func
         self.with_lock = with_lock
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> 'ListenerSpec': ...
+
+    @overload
+    def __get__(self, instance: object, owner: type) -> 'Listener': ...
 
     def __get__(self, instance: Any, owner: type) -> 'ListenerSpec | Listener':
         if instance is None:

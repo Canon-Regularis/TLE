@@ -100,7 +100,7 @@ class KcpcCog(commands.Cog):
             text = UNEXPECTED_ERROR_MESSAGE
         # TLE's bot_error_handler skips errors marked handled, as TLE's own
         # cogs mark them, so the user gets exactly one reply.
-        error.handled = True  # type: ignore[attr-defined]
+        error.handled = True  # type: ignore[attr-defined]  # a flag discord.py errors lack
         await _send_alert(ctx, text)
 
 

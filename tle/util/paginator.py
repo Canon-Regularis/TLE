@@ -9,7 +9,8 @@ from tle.util import discord_common
 
 logger = logging.getLogger(__name__)
 
-Page = tuple[str | None, discord.Embed]
+# Text, an embed, or both; a ranklist's pages are text only.
+Page = tuple[str | None, discord.Embed | None]
 
 # The private reply to anyone who presses the buttons of someone else's pages.
 NOT_YOUR_PAGES = 'Only the person who asked can turn these pages.'
@@ -112,8 +113,7 @@ class PaginatorView(discord.ui.View):
         await self._show_page(interaction)
 
     async def on_timeout(self) -> None:
-        for item in self.children:
-            item.disabled = True
+        discord_common.disable_items(self)
         if self.message:
             try:
                 await self.message.edit(view=self)
@@ -146,24 +146,27 @@ async def paginate(
         raise NoPagesError()
     if len(pages) > 1 and set_pagenum_footers:
         for i, (_content, embed) in enumerate(pages):
+            if embed is None:
+                continue  # text only: no footer to number
             embed.set_footer(text=f'Page {i + 1} / {len(pages)}')
 
-    # Passed only when set, so that public replies are sent exactly as before.
-    private: dict[str, Any] = {'ephemeral': True} if ephemeral else {}
     content, embed = pages[0]
+    # Passed only when set, so that replies are sent exactly as before.
+    private: dict[str, Any] = {'ephemeral': True} if ephemeral else {}
+    sent: dict[str, Any] = {}
+    if embed is not None:
+        sent['embed'] = embed
+    if delete_after is not None:
+        sent['delete_after'] = delete_after
     if len(pages) == 1:
         if ctx is not None:
-            await ctx.send(content, embed=embed, delete_after=delete_after, **private)
+            await ctx.send(content, **sent, **private)
         else:
-            await channel.send(content, embed=embed, delete_after=delete_after)
+            await channel.send(content, **sent)
     else:
         owner_id = None if ctx is None else ctx.author.id
         view = PaginatorView(pages, timeout=wait_time, owner_id=owner_id)
         if ctx is not None:
-            view.message = await ctx.send(
-                content, embed=embed, view=view, delete_after=delete_after, **private
-            )
+            view.message = await ctx.send(content, view=view, **sent, **private)
         else:
-            view.message = await channel.send(
-                content, embed=embed, view=view, delete_after=delete_after
-            )
+            view.message = await channel.send(content, view=view, **sent)

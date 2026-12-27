@@ -499,7 +499,7 @@ class Access(commands.Cog):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects every callback; hence the type: ignores on them.
-    @commands.hybrid_group(  # type: ignore[arg-type]
+    @commands.hybrid_group(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='access', brief="Show this server's access settings", fallback='show'
     )
     @app_commands.default_permissions(manage_guild=True)
@@ -555,7 +555,7 @@ class Access(commands.Cog):
             )
             return None
 
-    @access.group(  # type: ignore[arg-type]
+    @access.group(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='bot-channels', brief='Show or change the bot channels'
     )
     async def channels(self, ctx: commands.Context[Any]) -> None:
@@ -577,7 +577,7 @@ class Access(commands.Cog):
             )
         await _send(ctx, discord.Embed(title='Bot channels', description=text))
 
-    @channels.command(  # type: ignore[arg-type]
+    @channels.command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='add', brief='Add a bot channel, where member commands answer publicly'
     )
     @app_commands.describe(
@@ -620,7 +620,7 @@ class Access(commands.Cog):
         lines.append(BOT_CHANNELS_TEXT.format(channels=channels))
         await _send(ctx, self._changed('Bot channel added', lines))
 
-    @channels.command(  # type: ignore[arg-type]
+    @channels.command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='remove', brief='Remove a bot channel'
     )
     @app_commands.describe(channel='The bot channel to remove')
@@ -666,7 +666,7 @@ class Access(commands.Cog):
             lines.append(_no_bot_channel_warning(after))
         await _send(ctx, self._changed('Bot channel removed', lines))
 
-    @access.command(  # type: ignore[arg-type]
+    @access.command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='role', brief='Choose a role the bot gives'
     )
     @app_commands.describe(
@@ -775,7 +775,7 @@ class Access(commands.Cog):
             lines += _left_on_members(guild, before.id, role)
         await _send(ctx, _role_changed('Role chosen', lines))
 
-    @access.command(  # type: ignore[arg-type]
+    @access.command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='staff-channel', brief='Set or clear the staff channel'
     )
     @app_commands.describe(
@@ -825,7 +825,7 @@ class Access(commands.Cog):
             lines.append(PUBLIC_STAFF_CHANNEL_WARNING.format(channel=channel.mention))
         await _send(ctx, self._changed('Staff channel set', lines))
 
-    @access.command(  # type: ignore[arg-type]
+    @access.command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='staff-role',
         brief='Choose the role that makes members admins, moderators or trusted',
     )
@@ -949,7 +949,7 @@ class Access(commands.Cog):
             if stored.get(spec.key) == role.id
         ]
 
-    @access.command(  # type: ignore[arg-type]
+    @access.command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='limit',
         brief='Limit who may use a command, where, and who sees its answers',
     )
@@ -1011,7 +1011,7 @@ class Access(commands.Cog):
         _add_rules(embed, self._rules(covered, after))
         await _send(ctx, embed)
 
-    @access.command(  # type: ignore[arg-type]
+    @access.command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='reset', brief="Clear a command's limits, or every limit"
     )
     @app_commands.describe(

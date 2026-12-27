@@ -491,6 +491,16 @@ class TestLoadContestWriters:
 
         assert caplog.messages == ['Contest writers loaded from JSON file']
 
+    def test_no_contest_has_writers(self, monkeypatch):
+        monkeypatch.setattr(
+            codeforces_common, '_contest_id_to_writers_map', {2273: ['alice']}
+        )
+
+        assert codeforces_common.is_contest_writer(2273, 'Alice')
+        assert not codeforces_common.is_contest_writer(2273, 'bob')
+        # A problem of no contest, as an acmsguru one, has no contestId.
+        assert not codeforces_common.is_contest_writer(None, 'alice')
+
     def test_a_broken_file_raises_without_saying_it_loaded(
         self, tmp_path, monkeypatch, caplog
     ):

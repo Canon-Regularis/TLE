@@ -266,7 +266,7 @@ async def exchange_code(
         body = await resp.json()
         if resp.status != 200:
             raise ValueError(f'Token exchange failed: {body}')
-        return body  # type: ignore[no-any-return]
+        return body  # type: ignore[no-any-return]  # Codeforces' token answer, a JSON object
 
 
 def decode_id_token(
@@ -410,7 +410,9 @@ class _Reply:
 def _cookie_is(request: web.Request, token: str) -> bool:
     """Whether ``request`` comes with the cookie of ``token``."""
     cookie = request.cookies.get(CONFIRM_COOKIE)
-    return bool(cookie) and secrets.compare_digest(cookie.encode(), token.encode())
+    if not cookie:
+        return False
+    return secrets.compare_digest(cookie.encode(), token.encode())
 
 
 class OAuthServer:

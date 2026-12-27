@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING
 import discord
 from discord.ext import commands
 
-from tle.util import discord_common, markdown, shutdown
+from tle.util import discord_common, hybrid, markdown, shutdown
 from tle.util.codeforces_common import pretty_time_format
+from tle.util.context import GuildContext
 
 if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
     from tle.util.tasks import TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -138,19 +140,19 @@ def _code_blocks(lines: Iterable[str]) -> list[str]:
 
 
 class Meta(commands.Cog):
-    def __init__(self, bot: commands.Bot) -> None:
+    def __init__(self, bot: 'TLEBot') -> None:
         self.bot = bot
         self.start_time = time.time()
 
-    @commands.hybrid_group(brief='Show the bot status commands', fallback='show')
-    async def meta(self, ctx: commands.Context) -> None:
+    @hybrid.group(brief='Show the bot status commands', fallback='show')
+    async def meta(self, ctx: GuildContext) -> None:
         """Check how the bot is doing, such as whether it is up and how long it
         has been running.
         """
         await ctx.send_help(ctx.command)
 
     @meta.command(brief='Shut the bot down')
-    async def kill(self, ctx: commands.Context) -> None:
+    async def kill(self, ctx: GuildContext) -> None:
         """Shut the bot down, in every server. Under Docker Compose it then
         starts again, so this restarts it. To stop it for good, use
         `docker compose stop`. If part of the bot fails to close, it is
@@ -179,7 +181,7 @@ class Meta(commands.Cog):
         sys.exit(0)
 
     @meta.command(brief='Check that the bot is up, and how fast it answers')
-    async def ping(self, ctx: commands.Context) -> None:
+    async def ping(self, ctx: GuildContext) -> None:
         """Check that the bot is up. Its answer shows two delays in
         milliseconds: how long sending a message took, and the delay of the
         bot's live connection to Discord.
@@ -196,7 +198,7 @@ class Meta(commands.Cog):
         )
 
     @meta.command(brief="Show the bot's git branch and latest commits")
-    async def git(self, ctx: commands.Context) -> None:
+    async def git(self, ctx: GuildContext) -> None:
         """Show which version of the bot's code is running: its git branch and
         its last five commits. It needs git and the bot's repository where the
         bot runs.
@@ -210,13 +212,13 @@ class Meta(commands.Cog):
         await ctx.send(f'```yaml\n{markdown.code_block_text(history)}```')
 
     @meta.command(brief='Show how long the bot has been running')
-    async def uptime(self, ctx: commands.Context) -> None:
+    async def uptime(self, ctx: GuildContext) -> None:
         """Show how long the bot has been running since it last started."""
         running = pretty_time_format(time.time() - self.start_time)
         await ctx.send(f'The bot has been running for {running}.')
 
     @meta.command(brief='Back up the databases now')
-    async def backup(self, ctx: commands.Context) -> None:
+    async def backup(self, ctx: GuildContext) -> None:
         """Copy user.db and kcpc.db now, and check each copy. The answer names
         each copy and its size, or says why it failed. The bot also copies them
         every day, into a `backups` folder next to each (`data/db/backups` by
@@ -250,7 +252,7 @@ class Meta(commands.Cog):
     @meta.command(
         name='tasks', brief="Show the bot's background tasks and how they are doing"
     )
-    async def tasks_(self, ctx: commands.Context) -> None:
+    async def tasks_(self, ctx: GuildContext) -> None:
         """Show each of TLE's background tasks, such as the updates of the
         Codeforces caches: whether it runs or waits, when it next runs, when it
         last ran, how many times in a row it has failed, and its last error.
@@ -276,7 +278,7 @@ class Meta(commands.Cog):
             await ctx.send(embeds=batch)
 
     @meta.command(brief="Send you a direct message listing the bot's servers")
-    async def guilds(self, ctx: commands.Context) -> None:
+    async def guilds(self, ctx: GuildContext) -> None:
         """Send you a direct message listing every server the bot is in. The
         list never goes to a channel: if the bot can't message you, you get
         only a short note, deleted after 20 seconds.
@@ -305,5 +307,5 @@ class Meta(commands.Cog):
             await ctx.send(GUILDS_SENT_TEXT, ephemeral=True)
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     await bot.add_cog(Meta(bot))
