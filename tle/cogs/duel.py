@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import math
 import random
 import time
 from collections import defaultdict, namedtuple
@@ -19,6 +18,7 @@ from tle.util import (
     codeforces_api as cf,
     codeforces_common as cf_common,
     discord_common,
+    duel_rules,
     graph_common as gc,
     hybrid,
     markdown,
@@ -35,6 +35,7 @@ from tle.util.db.user_db_conn import (
     DuelistBusyError,
     Winner,
 )
+from tle.util.duel_rules import elo_delta
 
 if TYPE_CHECKING:
     from tle.__main__ import TLEBot
@@ -52,7 +53,6 @@ _DUEL_START_DELAY = 15
 _NOT_PENDING = 'This challenge was already accepted, declined, withdrawn or expired.'
 _DUEL_RATING_DELTA = -400
 _DUEL_NO_DRAW_TIME = 10 * 60
-_ELO_CONSTANT = 60
 # The lowest and highest ratings that Codeforces gives a problem, and every
 # rating that a challenge accepts, by its text: the rule ;gimme follows too.
 _MIN_PROBLEM_RATING = cf_common.MIN_PROBLEM_RATING
@@ -86,14 +86,6 @@ def rating2rank(rating: int) -> DuelRank | None:
 
 class DuelCogError(commands.CommandError):
     pass
-
-
-def elo_prob(player: float, opponent: float) -> float:
-    return (1 + 10 ** ((opponent - player) / 400)) ** -1
-
-
-def elo_delta(player: float, opponent: float, win: float) -> float:
-    return _ELO_CONSTANT * (win - elo_prob(player, opponent))
 
 
 def _parse_challenge_rating(args: Iterable[str]) -> int | None:
@@ -716,11 +708,11 @@ class Dueling(commands.Cog):
         ended = await self.bot.user_db.last_unaccepted_challenge(
             challenger_id, challengee_id
         )
-        if ended is not None and (wait := ended + _RECHALLENGE_WAIT - time.time()) > 0:
+        wait = duel_rules.rechallenge_wait(ended, time.time(), _RECHALLENGE_WAIT)
+        if wait is not None:
             # By name, not mention: the wait is there so they aren't pinged.
             name = markdown.escape(opponent.display_name)
-            # Rounded up, to the minute once it is a minute or more.
-            shown = math.ceil(wait) if wait < 60 else math.ceil(wait / 60) * 60
+            shown = duel_rules.shown_wait(wait)
             discord_common.undo_cooldown(ctx)  # Codeforces wasn't asked
             raise DuelCogError(
                 f'You can challenge {name} again in'
@@ -730,22 +722,18 @@ class Dueling(commands.Cog):
         # Only now, so that a refused challenge asks Codeforces nothing.
         submissions = [await cf.user.status(handle=handle) for handle in handles]
         users = [await self.bot.user_db.fetch_cf_user(handle) for handle in handles]
-        lowest_rating = min(user.rating or 0 for user in users)
-        suggested_rating = min(
-            max(round(lowest_rating, -2) + _DUEL_RATING_DELTA, _MIN_PROBLEM_RATING),
+        suggested = duel_rules.suggested_rating(
+            (user.rating for user in users),
+            _DUEL_RATING_DELTA,
+            _MIN_PROBLEM_RATING,
             _MAX_PROBLEM_RATING,
         )
         if rating is None:
-            rating = suggested_rating
-        unofficial = rating > suggested_rating or tags or bantags
-        dtype = DuelType.UNOFFICIAL if unofficial else DuelType.OFFICIAL
+            rating = suggested
+        dtype = duel_rules.duel_type(rating, suggested, tags, bantags)
+        unofficial = dtype is DuelType.UNOFFICIAL
 
-        solved = {
-            sub.problem.name
-            for subs in submissions
-            for sub in subs
-            if sub.verdict != 'COMPILATION_ERROR'
-        }
+        tried = duel_rules.tried_problem_names(submissions)
         seen = {
             name
             for userid in userids
@@ -753,30 +741,21 @@ class Dueling(commands.Cog):
         }
 
         def is_candidate(prob: cf.Problem) -> bool:
+            # In this order: whether a problem is nonstandard is looked up
+            # in the contest cache, which raises for a contest it lacks.
             return (
-                prob.name not in solved
-                and prob.name not in seen
+                duel_rules.is_fresh(prob, tried=tried, seen=seen)
                 and not any(
                     cf_common.is_contest_writer(prob.contestId, handle)
                     for handle in handles
                 )
                 and not cf_common.is_nonstandard_problem(prob)
-                and prob.matches_all_tags(tags)
-                and not prob.matches_any_tag(bantags)
+                and duel_rules.has_tags(prob, tags, bantags)
             )
 
-        by_rating: defaultdict[int, list[cf.Problem]] = defaultdict(list)
-        for prob in self.bot.cf_cache.problem_cache.problems:
-            if prob.rating is not None and prob.rating <= rating:
-                by_rating[prob.rating].append(prob)
-
-        # The hardest rating that has a candidate.
-        problems: list[cf.Problem] = []
-        for _, rated in sorted(by_rating.items(), reverse=True):
-            problems = [prob for prob in rated if is_candidate(prob)]
-            if problems:
-                break
-
+        problems = duel_rules.hardest_candidates(
+            self.bot.cf_cache.problem_cache.problems, rating, is_candidate
+        )
         if not problems:
             raise DuelCogError(
                 f'No unsolved {rating} rated problems left for'
@@ -792,8 +771,8 @@ class Dueling(commands.Cog):
             )
         )
 
-        choice = max(random.randrange(len(problems)) for _ in range(2))
-        problem = problems[choice]
+        # Through the module, so a test can fix the draw.
+        problem = problems[duel_rules.pick_index(len(problems), random.randrange)]
 
         issue_time = time.time()
         try:
@@ -940,29 +919,14 @@ class Dueling(commands.Cog):
             challengee
         )
 
-        UNSOLVED = 0
-        TESTING = -1
-
-        async def get_solve_time(handle: str) -> int:
-            # Only what was sent once the duel began. The index is stored in
-            # a column of numbers, so it is compared as text.
+        async def get_solve_time(handle: str) -> duel_rules.SolveTime:
             _, submissions = await cf_common.submissions_following_renames(handle)
-            subs = [
-                sub
-                for sub in submissions
-                if (sub.verdict == 'OK' or sub.verdict == 'TESTING')
-                and str(sub.problem.contestId) == str(active.contest_id)
-                and str(sub.problem.index) == str(active.p_index)
-                and sub.creationTimeSeconds >= active.start_time
-            ]
-
-            if not subs:
-                return UNSOLVED
-            if 'TESTING' in [sub.verdict for sub in subs]:
-                return TESTING
-            return min(
-                subs, key=lambda sub: sub.creationTimeSeconds
-            ).creationTimeSeconds
+            return duel_rules.first_solve_time(
+                submissions,
+                contest_id=active.contest_id,
+                index=active.p_index,
+                start_time=active.start_time,
+            )
 
         # Codeforces can take longer to answer than the 3 seconds a slash
         # command has, so the answer is deferred first.
@@ -970,82 +934,45 @@ class Dueling(commands.Cog):
             challenger_time = await get_solve_time(challenger_handle)
             challengee_time = await get_solve_time(challengee_handle)
 
-        if challenger_time == TESTING or challengee_time == TESTING:
+        result = duel_rules.judge(challenger_time, challengee_time)
+        if result == duel_rules.JUDGING:
             await ctx.send(
                 f'Wait a bit, {ctx.author.mention}. A submission is still being judged.'
             )
             return
+        if result is None:
+            await ctx.send('Nobody solved the problem yet.')
+            return
 
-        if challenger_time and challengee_time:
-            if challenger_time != challengee_time:
-                diff = cf_common.pretty_time_format(
-                    abs(challengee_time - challenger_time), always_seconds=True
-                )
-                first = challenger_time < challengee_time
-                winner, loser = (
-                    (challenger, challengee) if first else (challengee, challenger)
-                )
-                win_status = Winner.CHALLENGER if first else Winner.CHALLENGEE
-                embed = await self._complete_duel(
-                    active.id,
-                    win_status,
-                    winner,
-                    loser,
-                    min(challenger_time, challengee_time),
-                    1,
-                    active.type,
-                )
-                await ctx.send(
-                    f'Both {challenger.mention} and {challengee.mention}'
-                    f' solved it but {winner.mention} was {diff} faster!',
-                    embed=embed,
-                )
-            else:
-                embed = await self._complete_duel(
-                    active.id,
-                    Winner.DRAW,
-                    challenger,
-                    challengee,
-                    challenger_time,
-                    0.5,
-                    active.type,
-                )
-                await ctx.send(
-                    f'{challenger.mention} and {challengee.mention} solved the problem'
-                    " in the exact same amount of time! It's a draw!",
-                    embed=embed,
-                )
-
-        elif challenger_time:
-            embed = await self._complete_duel(
-                active.id,
-                Winner.CHALLENGER,
-                challenger,
-                challengee,
-                challenger_time,
-                1,
-                active.type,
+        # A draw changes the ratings from the challenger's side.
+        winner, loser = (
+            (challengee, challenger)
+            if result.winner is Winner.CHALLENGEE
+            else (challenger, challengee)
+        )
+        embed = await self._complete_duel(
+            active.id,
+            result.winner,
+            winner,
+            loser,
+            result.finish_time,
+            duel_rules.score_for(result.winner),
+            active.type,
+        )
+        if result.winner is Winner.DRAW:
+            text = (
+                f'{challenger.mention} and {challengee.mention} solved the problem'
+                " in the exact same amount of time! It's a draw!"
             )
-            await ctx.send(
-                f'{challenger.mention} beat {challengee.mention} in a duel!',
-                embed=embed,
-            )
-        elif challengee_time:
-            embed = await self._complete_duel(
-                active.id,
-                Winner.CHALLENGEE,
-                challengee,
-                challenger,
-                challengee_time,
-                1,
-                active.type,
-            )
-            await ctx.send(
-                f'{challengee.mention} beat {challenger.mention} in a duel!',
-                embed=embed,
+        elif result.both_solved:
+            diff = cf_common.pretty_time_format(result.margin, always_seconds=True)
+            text = (
+                f'Both {challenger.mention} and {challengee.mention}'
+                f' solved it but {winner.mention} was {diff} faster!'
             )
         else:
-            await ctx.send('Nobody solved the problem yet.')
+            text = f'{winner.mention} beat {loser.mention} in a duel!'
+        await ctx.send(text, embed=embed)
 
     # The help quotes a constant above, as challenge's does.
     @duel.command(
@@ -1069,19 +996,16 @@ class Dueling(commands.Cog):
         )
 
         now = time.time()
-        if now - active.start_time < _DUEL_NO_DRAW_TIME:
-            draw_time = cf_common.pretty_time_format(
-                active.start_time + _DUEL_NO_DRAW_TIME - now
-            )
+        wait = duel_rules.draw_wait(active.start_time, now, _DUEL_NO_DRAW_TIME)
+        if wait is not None:
+            draw_time = cf_common.pretty_time_format(wait)
             await ctx.send(
                 f'Think more {ctx.author.mention}. You can offer a draw in {draw_time}.'
             )
             return
 
-        opponent_id = (
-            active.challengee
-            if ctx.author.id == active.challenger
-            else active.challenger
+        opponent_id = duel_rules.opponent_id(
+            active.challenger, active.challengee, ctx.author.id
         )
         me = await self._duelist(ctx.guild, ctx.author.id)
         opponent = await self._duelist(ctx.guild, opponent_id)
@@ -1100,7 +1024,13 @@ class Dueling(commands.Cog):
             return
 
         embed = await self._complete_duel(
-            active.id, Winner.DRAW, opponent, me, now, 0.5, active.type
+            active.id,
+            Winner.DRAW,
+            opponent,
+            me,
+            now,
+            duel_rules.score_for(Winner.DRAW),
+            active.type,
         )
         await ctx.send(
             f'{me.mention} accepted draw offer by {opponent.mention}.', embed=embed
@@ -1510,7 +1440,9 @@ class Dueling(commands.Cog):
             self.bot, active.guild_id, ctx.guild, 'Your duel', ctx.author.id
         )
 
-        if time.time() - active.start_time > _DUEL_INVALIDATE_TIME:
+        if not duel_rules.may_invalidate(
+            active.start_time, time.time(), _DUEL_INVALIDATE_TIME
+        ):
             window = cf_common.pretty_time_format(_DUEL_INVALIDATE_TIME)
             raise DuelCogError(
                 f'{ctx.author.mention}, you can invalidate a duel only in its'
@@ -1574,12 +1506,8 @@ class Dueling(commands.Cog):
         for challenger, challengee, winner, _finish_time in duels:
             challenger_r = rating.get(challenger, 1500)
             challengee_r = rating.get(challengee, 1500)
-            if winner == Winner.CHALLENGER:
-                delta = round(elo_delta(challenger_r, challengee_r, 1))
-            elif winner == Winner.CHALLENGEE:
-                delta = round(elo_delta(challenger_r, challengee_r, 0))
-            else:
-                delta = round(elo_delta(challenger_r, challengee_r, 0.5))
+            score = duel_rules.challenger_score(winner)
+            delta = round(elo_delta(challenger_r, challengee_r, score))
 
             rating[challenger] = challenger_r + delta
             rating[challengee] = challengee_r - delta

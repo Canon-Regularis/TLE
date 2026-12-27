@@ -1095,6 +1095,95 @@ async def test_tags_go_before_or_after_the_rating(
     assert await stored_duels(user_db) == [('wanted', DuelType.UNOFFICIAL)]
 
 
+def contests_by_id(bot: DuelBot, make_contest: Any, **by_id: tuple[str, int]) -> None:
+    """Make the contest cache give contest ``c<id>`` the name and start given."""
+
+    def get_contest(contest_id: int | None) -> cf.Contest:
+        name, start = by_id[f'c{contest_id}']
+        contest: cf.Contest = make_contest(
+            id=contest_id, name=name, startTimeSeconds=start
+        )
+        return contest
+
+    bot.cf_cache.contest_cache.get_contest = get_contest
+
+
+@pytest.mark.parametrize(
+    ('draw', 'chosen'),
+    [(lambda stop: stop - 1, 'newest'), (lambda stop: 0, 'oldest')],
+    ids=['last', 'first'],
+)
+async def test_the_draw_picks_among_candidates_by_contest_start(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    offer: Callable[..., CountingProblemCache],
+    make_problem: Any,
+    make_contest: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    draw: Callable[[int], int],
+    chosen: str,
+) -> None:
+    # Sorted by their contests' start, oldest first; the draw leans to the
+    # end, so newer problems are likelier.
+    monkeypatch.setattr(duel.random, 'randrange', draw)
+    contests_by_id(
+        bot,
+        make_contest,
+        c1=('Round 1', 300),
+        c2=('Round 2', 100),
+        c3=('Round 3', 200),
+    )
+    offer().problems.extend(
+        [
+            make_problem(name='newest', contestId=1, rating=1600),
+            make_problem(name='oldest', contestId=2, rating=1600),
+            make_problem(name='middle', contestId=3, rating=1600),
+        ]
+    )
+
+    await challenge_bob(cog, make_ctx(members[ALICE]), '1600')
+
+    assert await stored_duels(user_db) == [(chosen, DuelType.OFFICIAL)]
+
+
+@pytest.mark.parametrize('excluded', ['written', 'nonstandard'])
+async def test_a_challenge_skips_its_duelists_contests_and_odd_ones(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    members: dict[int, Any],
+    offer: Callable[..., CountingProblemCache],
+    make_problem: Any,
+    make_contest: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    excluded: str,
+) -> None:
+    # The excluded problem is the newest, so it would be drawn if let through.
+    monkeypatch.setattr(duel.random, 'randrange', lambda stop: stop - 1)
+    monkeypatch.setattr(cf_common, '_contest_id_to_writers_map', {2: ['bob']})
+    contests_by_id(
+        bot,
+        make_contest,
+        c1=('Round 1', 100),
+        c2=('Round 2', 300),  # Bob wrote it
+        c3=('April Fools Day Contest', 300),
+    )
+    offer().problems.extend(
+        [
+            make_problem(name='fine', contestId=1, rating=1600),
+            make_problem(
+                name=excluded, contestId=2 if excluded == 'written' else 3, rating=1600
+            ),
+        ]
+    )
+
+    await challenge_bob(cog, make_ctx(members[ALICE]), '1600')
+
+    assert await stored_duels(user_db) == [('fine', DuelType.OFFICIAL)]
+
+
 @pytest.mark.parametrize(
     ('lower', 'rating'),
     [
@@ -2517,6 +2606,121 @@ async def test_only_what_was_sent_once_the_duel_began_counts(
     )
     assert row is not None
     assert (Duel(row[0]), row[1], row[2]) == (Duel.COMPLETE, Winner.CHALLENGEE, 10_000)
+
+
+@pytest.mark.parametrize(
+    ('alice_at', 'bob_at', 'winner', 'text'),
+    [
+        (
+            120,
+            60,
+            Winner.CHALLENGEE,
+            f'Both <@{ALICE}> and <@{BOB}> solved it but <@{BOB}> was'
+            f' {cf_common.pretty_time_format(60, always_seconds=True)} faster!',
+        ),
+        (
+            60,
+            60,
+            Winner.DRAW,
+            f'<@{ALICE}> and <@{BOB}> solved the problem in the exact same amount'
+            " of time! It's a draw!",
+        ),
+        (None, 60, Winner.CHALLENGEE, f'<@{BOB}> beat <@{ALICE}> in a duel!'),
+    ],
+    ids=['both solved', 'same second', 'challengee alone'],
+)
+async def test_complete_names_the_result_and_rates_it(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    make_submission: Any,
+    alice_at: int | None,
+    bob_at: int,
+    winner: Winner,
+    text: str,
+) -> None:
+    duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.ONGOING, start=10_000)
+    times = {'alice': alice_at, 'bob': bob_at}
+    status.side_effect = lambda handle: (
+        []
+        if times[handle] is None
+        else [solved(make_submission, problem, 10_000 + times[handle])]
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).complete.callback(cog, ctx)
+
+    [call] = ctx.send.await_args_list
+    assert call.args[0] == text
+    row = await user_db.database.fetchone(
+        'SELECT status, winner, finish_time FROM duel WHERE id = ?', (duelid,)
+    )
+    assert row is not None
+    assert (Duel(row[0]), row[1], row[2]) == (Duel.COMPLETE, winner, 10_060)
+    alice = await user_db.get_duel_rating(ALICE)
+    bob = await user_db.get_duel_rating(BOB)
+    if winner is Winner.DRAW:
+        assert alice == bob == 1500  # an even draw moves neither
+    else:
+        assert bob > 1500 > alice  # the challengee won
+
+
+async def test_complete_waits_for_a_submission_being_judged(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    status: AsyncMock,
+    make_submission: Any,
+) -> None:
+    # Even though Bob solved it: Alice's submission may have been first.
+    duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.ONGOING, start=10_000)
+    status.side_effect = lambda handle: (
+        [
+            make_submission(
+                problem=problem, verdict='TESTING', creationTimeSeconds=10_030
+            )
+        ]
+        if handle == 'alice'
+        else [solved(make_submission, problem, 10_060)]
+    )
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).complete.callback(cog, ctx)
+
+    ctx.send.assert_awaited_once_with(
+        f'Wait a bit, <@{ALICE}>. A submission is still being judged.'
+    )
+    assert await status_of(user_db, duelid) is Duel.ONGOING
+
+
+async def test_a_draw_can_t_be_offered_at_first(
+    cog: Dueling,
+    bot: DuelBot,
+    user_db: UserDbConn,
+    problem: cf.Problem,
+    members: dict[int, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 50_000.0
+    monkeypatch.setattr(duel.time, 'time', lambda: now)
+    duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.ONGOING, start=now - 60)
+    ctx = make_context(bot, members[ALICE], [], slash=False)
+
+    await type(cog).draw.callback(cog, ctx)
+
+    left = cf_common.pretty_time_format(duel._DUEL_NO_DRAW_TIME - 60)
+    ctx.send.assert_awaited_once_with(
+        f'Think more <@{ALICE}>. You can offer a draw in {left}.'
+    )
+    offered = await user_db.database.fetchone(
+        'SELECT draw_offered_by FROM duel WHERE id = ?', (duelid,)
+    )
+    assert offered is not None and offered[0] is None
 
 
 async def test_an_index_kept_as_a_number_still_matches(
