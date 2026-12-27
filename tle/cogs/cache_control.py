@@ -1,7 +1,7 @@
 import functools
 import time
 from collections.abc import Callable, Coroutine
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from discord import app_commands
 from discord.ext import commands
@@ -11,8 +11,13 @@ from tle.util import (  # noqa: F401
     codeforces_api as cf,
     codeforces_common,
     discord_common,
+    hybrid,
 )
 from tle.util.cache import CacheError
+from tle.util.context import GuildContext
+
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
 
 # The replies when the contest given isn't one that the commands can fetch.
 NOT_A_RATING_CHANGES_MODE = 'Give a contest ID, `all` or `missing`.'
@@ -58,7 +63,7 @@ def timed_command(
     """
 
     @functools.wraps(coro)
-    async def wrapper(cog: commands.Cog, ctx: commands.Context, *args: Any) -> None:
+    async def wrapper(cog: commands.Cog, ctx: GuildContext, *args: Any) -> None:
         await ctx.send('Running...')
         begin = time.time()
         with cf.waiting_its_turn():
@@ -75,7 +80,7 @@ class CacheControl(commands.Cog):
     Every server shares the caches.
     """
 
-    def __init__(self, bot: commands.Bot) -> None:
+    def __init__(self, bot: 'TLEBot') -> None:
         self.bot = bot
 
     def _contest_id(self, text: str, not_a_number: str) -> int:
@@ -92,8 +97,8 @@ class CacheControl(commands.Cog):
             raise commands.BadArgument(UNKNOWN_CONTEST_TEXT)
         return contest_id
 
-    @commands.hybrid_group(brief='Show the Codeforces cache commands', fallback='show')
-    async def cache(self, ctx: commands.Context) -> None:
+    @hybrid.group(brief='Show the Codeforces cache commands', fallback='show')
+    async def cache(self, ctx: GuildContext) -> None:
         """Update the bot's copies of Codeforces data now, instead of at their
         next scheduled update. Every server shares them.
         """
@@ -101,7 +106,7 @@ class CacheControl(commands.Cog):
 
     @cache.command(brief='Reload the Codeforces contest list')
     @timed_command
-    async def contests(self, ctx: commands.Context) -> None:
+    async def contests(self, ctx: GuildContext) -> None:
         """Reload the list of Codeforces contests now. The bot otherwise reloads
         it every 30 minutes, and more often around contests.
         """
@@ -109,7 +114,7 @@ class CacheControl(commands.Cog):
 
     @cache.command(brief='Reload the Codeforces problem list')
     @timed_command
-    async def problems(self, ctx: commands.Context) -> None:
+    async def problems(self, ctx: GuildContext) -> None:
         """Reload the list of Codeforces problems now, with their ratings and
         tags. The bot otherwise reloads it every 6 hours.
         """
@@ -122,7 +127,7 @@ class CacheControl(commands.Cog):
     )
     @timed_command
     async def ratingchanges(
-        self, ctx: commands.Context, contest_id: str = 'missing'
+        self, ctx: GuildContext, contest_id: str = 'missing'
     ) -> None:
         """Fetch the rating changes of finished Codeforces contests, then update
         the ratings the bot keeps for handles. By default, or with `missing`,
@@ -154,7 +159,7 @@ class CacheControl(commands.Cog):
         contest_id='A contest ID, or all for every finished contest that the bot lacks'
     )
     @timed_command
-    async def problemsets(self, ctx: commands.Context, contest_id: str) -> None:
+    async def problemsets(self, ctx: GuildContext, contest_id: str) -> None:
         """Fetch the problems of one Codeforces contest again, or with `all`
         those of every finished contest that the bot lacks. Every hour the bot
         updates them from Codeforces' problem list itself, and fetches the
@@ -183,12 +188,12 @@ class CacheControl(commands.Cog):
 
     @discord_common.send_error_if(CacheError)
     async def cog_command_error(
-        self, ctx: commands.Context, error: commands.CommandError
+        self, ctx: commands.Context['TLEBot'], error: commands.CommandError
     ) -> None:
         # Such as the problem list asked for before the contest list: the
         # cache's reason, rather than an error logged as unexpected.
         pass
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     await bot.add_cog(CacheControl(bot))

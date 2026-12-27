@@ -202,7 +202,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects every callback; hence the type: ignores on them.
-    @commands.hybrid_group(name='link', brief='Link your Codeforces or AtCoder account')  # type: ignore[arg-type]
+    @commands.hybrid_group(name='link', brief='Link your Codeforces or AtCoder account')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     async def link(self, ctx: commands.Context[Any]) -> None:
         """Link your Codeforces or AtCoder account, to show it on /profile and
@@ -215,7 +215,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         await ctx.send_help(ctx.command)
 
     @commands.cooldown(1, _LINK_COOLDOWN, commands.BucketType.user)
-    @link.command(name='codeforces', brief='Link your Codeforces account')  # type: ignore[arg-type]
+    @link.command(name='codeforces', brief='Link your Codeforces account')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(handle='Your Codeforces handle')
     async def link_codeforces(
         self,
@@ -234,7 +234,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         await self._start_link(ctx, CODEFORCES, handle)
 
     @commands.cooldown(1, _LINK_COOLDOWN, commands.BucketType.user)
-    @link.command(name='atcoder', brief='Link your AtCoder account')  # type: ignore[arg-type]
+    @link.command(name='atcoder', brief='Link your AtCoder account')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(handle='Your AtCoder username')
     async def link_atcoder(
         self,
@@ -251,7 +251,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         await self._start_link(ctx, ATCODER, handle)
 
     @commands.cooldown(1, _LINK_COOLDOWN, commands.BucketType.user)
-    @link.command(name='verify', brief='Verify the account you are linking')  # type: ignore[arg-type]
+    @link.command(name='verify', brief='Verify the account you are linking')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(platform='The platform of the account you are linking')
     async def link_verify(
         self, ctx: commands.Context[Any], platform: Literal['codeforces', 'atcoder']
@@ -327,7 +327,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
             raise KcpcUserError(_VERIFY_AGAIN_TEXT.format(seconds=seconds, unit=unit))
         self._verified_at[member_id] = now
 
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         brief='Unlink your AtCoder account; a moderator unlinks Codeforces handles'
     )
     @commands.guild_only()
@@ -351,7 +351,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         handle = markdown.escape(removed.handle)
         await _reply(ctx, success_embed(f'Unlinked your AtCoder account {handle}.'))
 
-    @commands.hybrid_group(  # type: ignore[arg-type]
+    @commands.hybrid_group(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='accounts', brief='Manage the AtCoder accounts that members linked'
     )
     @kcpc_admin_only()
@@ -360,7 +360,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         # Only ;kcpc accounts gets here: Discord can't run a slash group.
         await ctx.send_help(ctx.command)
 
-    @accounts_admin.command(name='unlink', brief="Unlink a member's AtCoder account")  # type: ignore[arg-type]
+    @accounts_admin.command(name='unlink', brief="Unlink a member's AtCoder account")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(handle='The AtCoder username to unlink')
     @kcpc_admin_only()
     async def admin_unlink(
@@ -398,7 +398,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
             ),
         )
 
-    @commands.hybrid_command(brief="Show a member's linked accounts and ratings")  # type: ignore[arg-type]
+    @commands.hybrid_command(brief="Show a member's linked accounts and ratings")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     @app_commands.describe(member='Whose accounts to show; yours if left out')
     async def profile(
@@ -433,7 +433,7 @@ class KcpcAccounts(KcpcCog, name=ACCOUNTS_COG):
         ]
         await ctx.send(embeds=embeds)
 
-    @commands.hybrid_command(brief="Rank this server's members by rating")  # type: ignore[arg-type]
+    @commands.hybrid_command(brief="Rank this server's members by rating")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     @app_commands.describe(
         platform='The platform whose ratings to rank by; Codeforces if left out'

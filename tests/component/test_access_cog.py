@@ -914,9 +914,7 @@ async def test_access_by_prefix_works_anywhere_until_there_is_a_staff_channel(
         f'{STAFF_CHANNEL_TEXT} {SLASH_HINT.format(path="/access show")}'
     )
     ctx = await invoke(bot, 'access', admin, channel(guild, STAFF_CHANNEL_ID))
-    cast(AsyncMock, ctx.send).assert_awaited_once_with(
-        None, embed=ANY, delete_after=None, ephemeral=True
-    )
+    cast(AsyncMock, ctx.send).assert_awaited_once_with(None, embed=ANY, ephemeral=True)
 
 
 async def test_access_by_prefix_shows_no_settings_until_there_is_a_staff_channel(
@@ -946,7 +944,7 @@ def shown(ctx: Context) -> discord.Embed:
     admin sees on slash.
     """
     send = cast(AsyncMock, ctx.send)
-    send.assert_awaited_once_with(None, embed=ANY, delete_after=None, ephemeral=True)
+    send.assert_awaited_once_with(None, embed=ANY, ephemeral=True)
     assert send.await_args is not None
     embed = send.await_args.kwargs['embed']
     assert isinstance(embed, discord.Embed)
@@ -1399,9 +1397,7 @@ async def test_show_puts_many_limits_on_pages_only_the_admin_can_turn(
     await run(bot, ctx)
 
     send = cast(AsyncMock, ctx.send)
-    send.assert_awaited_once_with(
-        None, embed=ANY, view=ANY, delete_after=None, ephemeral=True
-    )
+    send.assert_awaited_once_with(None, embed=ANY, view=ANY, ephemeral=True)
     assert send.await_args is not None
     view = send.await_args.kwargs['view']
     assert isinstance(view, PaginatorView)

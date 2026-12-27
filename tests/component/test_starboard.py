@@ -365,6 +365,21 @@ async def test_here_refuses_a_thread(
     assert await user_db.get_starboard_entry(GUILD_ID, STAR) is None
 
 
+async def test_here_refuses_a_channel_the_bot_does_not_know(
+    cog: Starboard, ctx: MagicMock, user_db: UserDbConn
+) -> None:
+    # A slash command in a channel missing from discord.py's cache, such as a
+    # thread it hasn't seen, comes with a PartialMessageable: no channel the
+    # listener could find.
+    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    ctx.channel = MagicMock(
+        spec=discord.PartialMessageable, id=THREAD_ID, mention=f'<#{THREAD_ID}>'
+    )
+
+    assert await refusal(cog, 'here', ctx, STAR) == NOT_IN_A_THREAD_MESSAGE
+    assert await user_db.get_starboard_entry(GUILD_ID, STAR) is None
+
+
 def test_here_takes_an_emoji_alone_as_its_help_says() -> None:
     # Its help used to offer a colour, which it never took.
     here = Starboard.here
@@ -649,6 +664,34 @@ async def test_a_message_that_some_readers_of_the_starboard_cannot_see_stays_put
 
     channels[STARBOARD_ID].send.assert_not_awaited()
     channel.fetch_message.assert_not_awaited()
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_reaction_in_a_server_the_bot_has_left_reposts_nothing(
+    cog: Starboard, bot: MagicMock, channels: dict[int, MagicMock], user_db: UserDbConn
+) -> None:
+    bot.get_guild.return_value = None  # gone from discord.py's cache
+    starred(channels[GENERAL_ID], reactions=10)
+
+    await react(cog, GENERAL_ID)
+
+    channels[STARBOARD_ID].send.assert_not_awaited()
+    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+
+
+@pytest.mark.usefixtures('star', 'staff_channel')
+async def test_a_starboard_channel_that_takes_no_messages_gets_no_repost(
+    cog: Starboard, channels: dict[int, MagicMock], user_db: UserDbConn
+) -> None:
+    # Its id now names a category, which holds no messages.
+    send = channels[STARBOARD_ID].send
+    channels[STARBOARD_ID] = MagicMock(spec=discord.CategoryChannel, id=STARBOARD_ID)
+    starred(channels[GENERAL_ID], reactions=10)
+
+    await react(cog, GENERAL_ID)
+
+    send.assert_not_awaited()
     assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
@@ -1516,6 +1559,15 @@ async def test_the_emoji_is_suggested_from_the_server_s_own(
         [(STAR, STAR), (HEART, HEART), (':kcpc:', '<:kcpc:1500000000000000001>')]
     )
     assert typed[0].value == HEART and len(typed) == 3
+
+
+async def test_no_emoji_is_suggested_outside_a_server(
+    cog: Starboard, user_db: UserDbConn
+) -> None:
+    await user_db.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
+    interaction = MagicMock(spec=discord.Interaction, guild_id=None)
+
+    assert await cog.emoji_autocomplete(interaction, '') == []
 
 
 async def test_at_most_25_emojis_are_suggested(

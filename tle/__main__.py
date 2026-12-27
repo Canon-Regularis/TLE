@@ -21,6 +21,7 @@ from tle.access.slash import apply_visibility
 from tle.config import Settings
 from tle.kcpc.core.backups import Backups
 from tle.kcpc.core.clock import SystemClock
+from tle.kcpc.core.db import Database
 from tle.kcpc.core.errors import ConfigError, MigrationError
 from tle.util import (
     codeforces_api as cf,
@@ -31,6 +32,8 @@ from tle.util import (
     shutdown,
     tasks,
 )
+from tle.util.cache import CacheSystem
+from tle.util.events import EventSystem
 
 if TYPE_CHECKING:
     from tle.kcpc.services import KcpcServices
@@ -155,6 +158,13 @@ async def _count_calls_as_command(ctx: commands.Context) -> None:
     cf.calls_from_command()
 
 
+class ServiceNotReady(AttributeError):
+    """A service of the bot used before the bot set it up. An
+    ``AttributeError``, so ``getattr(bot, name, None)`` still gives None, as
+    it did when the bot had no such attribute yet.
+    """
+
+
 class TLEBot(commands.Bot):
     """The bot: TLE's cogs, KCPC's features, and the access rules over them.
 
@@ -163,9 +173,6 @@ class TLEBot(commands.Bot):
     /help and /access belong to the bot itself rather than to an extension,
     so DISABLED_EXTENSIONS never turns them off.
     """
-
-    # The user database, which cf_common.initialize attaches to the bot.
-    user_db: Any
 
     def __init__(
         self,
@@ -218,6 +225,64 @@ class TLEBot(commands.Bot):
         # The error that ended the bot's run, if one did, such as a failed
         # start: logged before a hard exit, which would lose it.
         self._exit_error: BaseException | None = None
+        # The user database, the Codeforces caches and the event system, which
+        # cf_common.initialize sets: None until then, and reading one raises
+        # ServiceNotReady, which close() and getattr(bot, name, None) allow
+        # for. A cog asks for the event system so, and listens only once it
+        # is set up.
+        self._user_db: db.UserDbConn | None = None
+        self._cf_cache: CacheSystem | None = None
+        self._event_sys: EventSystem | None = None
+
+    @property
+    def user_db(self) -> db.UserDbConn:
+        """The user database. ``ServiceNotReady`` before setup."""
+        if self._user_db is None:
+            raise ServiceNotReady('The user database is used before it is set up')
+        return self._user_db
+
+    @user_db.setter
+    def user_db(self, user_db: db.UserDbConn) -> None:
+        self._user_db = user_db
+
+    @user_db.deleter
+    def user_db(self) -> None:
+        # Not set up again, as before setup; a test's patch undoes itself so.
+        self._user_db = None
+
+    @property
+    def cf_cache(self) -> CacheSystem:
+        """The Codeforces caches. ``ServiceNotReady`` before setup."""
+        if self._cf_cache is None:
+            raise ServiceNotReady(
+                'The Codeforces caches are used before they are set up'
+            )
+        return self._cf_cache
+
+    @cf_cache.setter
+    def cf_cache(self, cf_cache: CacheSystem) -> None:
+        self._cf_cache = cf_cache
+
+    @cf_cache.deleter
+    def cf_cache(self) -> None:
+        self._cf_cache = None  # not set up again, as for user_db
+
+    @property
+    def event_sys(self) -> EventSystem:
+        """The events the cogs announce and listen for. ``ServiceNotReady``
+        before setup.
+        """
+        if self._event_sys is None:
+            raise ServiceNotReady('The event system is used before it is set up')
+        return self._event_sys
+
+    @event_sys.setter
+    def event_sys(self, event_sys: EventSystem) -> None:
+        self._event_sys = event_sys
+
+    @event_sys.deleter
+    def event_sys(self) -> None:
+        self._event_sys = None  # not set up again, as for user_db
 
     async def get_context(
         self,
@@ -379,7 +444,7 @@ class TLEBot(commands.Bot):
         """
         if self.nodb:
             return
-        databases = [self.user_db.database]
+        databases: list[Database] = [self.user_db.database]
         if self.kcpc is not None:
             databases.append(self.kcpc.db)
         try:
@@ -482,16 +547,16 @@ class TLEBot(commands.Bot):
             steps.append(shutdown.Step('stop the OAuth server', self.oauth_server.stop))
         steps.append(shutdown.Step('close the Discord connection', super().close))
         steps.append(shutdown.Step('close the Codeforces connection', cf.close))
+        # Either may be missing, if the bot closes before it was set up.
         try:
-            user_db = getattr(self, 'user_db', None)
+            user_db = self._user_db
             close_user_db = None if user_db is None else user_db.close
         except db.DatabaseDisabledError:
             close_user_db = None  # --nodb
         if close_user_db is not None:
             steps.append(shutdown.Step('close user.db', close_user_db))
-        cf_cache = getattr(self, 'cf_cache', None)
-        if cf_cache is not None:
-            steps.append(shutdown.Step('close cache.db', cf_cache.conn.close))
+        if self._cf_cache is not None:
+            steps.append(shutdown.Step('close cache.db', self._cf_cache.conn.close))
         return steps
 
     async def _stop_tasks(self) -> None:

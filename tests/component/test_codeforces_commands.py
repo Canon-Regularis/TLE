@@ -1007,6 +1007,30 @@ async def test_gimme_names_each_matched_tag_once(
     assert errors_logged(caplog) == []
 
 
+async def test_mashup_leaves_out_problems_with_no_rating(
+    bot: TLEBot,
+    guild: MagicMock,
+    codeforces: AsyncMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # An unrated problem in the cache made the rating comparison fail.
+    rated = [PROBLEM._replace(index=index, name=f'Rated {index}') for index in 'ABCD']
+    unrated = PROBLEM._replace(index='E', name='Unrated', rating=None)
+    bot.cf_cache.problem_cache.problems = [unrated, *rated]
+    monkeypatch.setattr(
+        cf.user, 'info', AsyncMock(return_value=[codeforces_user(HANDLE)])
+    )
+
+    await use_prefix(bot, make_member(guild, MEMBER_ID), BOT_CHANNEL_ID, ';mashup')
+
+    listed = posted.await_args.kwargs['embed'].description
+    assert 'Unrated' not in listed
+    assert all(f'Rated {index}' in listed for index in 'ABCD')
+    assert errors_logged(caplog) == []
+
+
 @pytest.mark.parametrize(
     ('backslash_at', 'kept'),
     # Escaped, the title's 255th character is the backslash before an _,

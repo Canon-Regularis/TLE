@@ -513,6 +513,25 @@ async def test_remind_on_gives_you_the_reminder_role(
     member.add_roles.assert_awaited_once_with(pings_role, reason=ANY)
 
 
+@pytest.mark.parametrize('command', ['on', 'off'])
+async def test_remind_on_and_off_need_you_still_in_the_server(
+    cog: Contests,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+    command: str,
+) -> None:
+    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, '[60]')
+    # A slash command run just after leaving: discord.py gives a User.
+    user = MagicMock(spec=discord.User, id=MEMBER_ID)
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), user)
+
+    with pytest.raises(ContestCogError, match='no longer a member'):
+        await getattr(type(cog), command).callback(cog, ctx)
+
+    ctx.send.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     ('make', 'problem'),
     [(role_with_permissions, EXTRA_PERMISSIONS), (tle_role, TLE_ROLE)],

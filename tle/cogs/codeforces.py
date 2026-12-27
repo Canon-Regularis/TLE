@@ -2,6 +2,7 @@ import datetime
 import random
 from collections import defaultdict
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
@@ -11,11 +12,16 @@ from tle.util import (
     codeforces_api as cf,
     codeforces_common as cf_common,
     discord_common,
+    hybrid,
     markdown,
     paginator,
 )
 from tle.util.cache import ContestNotFound
+from tle.util.context import GuildContext
 from tle.util.db.user_db_conn import ActiveChallenge, Gitgud
+
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
 
 _GITGUD_NO_SKIP_TIME = 3 * 60 * 60
 _GITGUD_SCORE_DISTRIB = (2, 3, 5, 8, 12, 17, 23)
@@ -57,12 +63,12 @@ def _solves(sub: cf.Submission, challenge: ActiveChallenge) -> bool:
 
 
 class Codeforces(commands.Cog):
-    def __init__(self, bot: commands.Bot) -> None:
+    def __init__(self, bot: 'TLEBot') -> None:
         self.bot = bot
         self.converter = commands.MemberConverter()
 
     async def _validate_gitgud_status(
-        self, ctx: commands.Context, delta: int | None
+        self, ctx: GuildContext, delta: int | None
     ) -> None:
         # Codeforces hasn't been asked anything yet, so a refusal here gives
         # back the use that the command's cooldown counted.
@@ -88,7 +94,7 @@ class Codeforces(commands.Cog):
             )
 
     async def _gitgud(
-        self, ctx: commands.Context, handle: str, problem: cf.Problem, delta: int
+        self, ctx: GuildContext, handle: str, problem: cf.Problem, delta: int
     ) -> None:
         # The caller of this function is responsible for calling
         # `_validate_gitgud_status` first.
@@ -114,7 +120,7 @@ class Codeforces(commands.Cog):
 
     # The cooldowns of the commands below count a use only once the command's
     # arguments are parsed, so that a mistyped command costs no wait.
-    @commands.hybrid_command(
+    @hybrid.command(
         brief='Upsolve a problem from a contest you took part in, for gitgud points',
         cooldown_after_parsing=True,
     )
@@ -124,7 +130,7 @@ class Codeforces(commands.Cog):
     )
     @commands.cooldown(1, 10, commands.BucketType.user)
     @cf_common.user_guard(group='gitgud', get_exception=_gitgud_running)
-    async def upsolve(self, ctx: commands.Context, choice: int | None = None) -> None:
+    async def upsolve(self, ctx: GuildContext, choice: int | None = None) -> None:
         """Upsolve a problem from a rated contest you took part in, for gitgud points.
 
         Without a number, it lists the newest problems you haven't solved from
@@ -167,6 +173,7 @@ class Codeforces(commands.Cog):
                 self.bot.cf_cache.contest_cache.get_contest(
                     problem.contestId
                 ).startTimeSeconds
+                or 0  # not yet scheduled: last
             ),
             reverse=True,
         )
@@ -190,7 +197,7 @@ class Codeforces(commands.Cog):
     )
     @commands.cooldown(1, 10, commands.BucketType.user)
     @cf_common.user_guard(group='gitgud', get_exception=_gitgud_running)
-    async def gimme(self, ctx: commands.Context, *args: str) -> None:
+    async def gimme(self, ctx: GuildContext, *args: str) -> None:
         """Get a random Codeforces problem you haven't solved, at your rating.
 
         Add a rating, a multiple of 100 from 800 to 3500 such as 1800, for a
@@ -231,6 +238,7 @@ class Codeforces(commands.Cog):
                 self.bot.cf_cache.contest_cache.get_contest(
                     problem.contestId
                 ).startTimeSeconds
+                or 0  # not yet scheduled: first
             )
         )
 
@@ -255,7 +263,7 @@ class Codeforces(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
-    async def stalk(self, ctx: commands.Context, *args: str) -> None:
+    async def stalk(self, ctx: GuildContext, *args: str) -> None:
         """List the problems you or other Codeforces users solved, newest first.
 
         Give up to 5 Codeforces handles, or members' names after `!`; without
@@ -334,7 +342,7 @@ class Codeforces(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
-    async def mashup(self, ctx: commands.Context, *args: str) -> None:
+    async def mashup(self, ctx: GuildContext, *args: str) -> None:
         """Pick four problems that none of you has tried, for a mashup contest.
 
         Give up to 5 Codeforces handles, or members' names after `!`; without
@@ -362,7 +370,8 @@ class Codeforces(commands.Cog):
         problems = [
             prob
             for prob in self.bot.cf_cache.problem_cache.problems
-            if abs(prob.rating - rating) <= 100
+            if prob.rating is not None
+            and abs(prob.rating - rating) <= 100
             and prob.name not in solved
             and not any(
                 cf_common.is_contest_writer(prob.contestId, handle)
@@ -381,6 +390,7 @@ class Codeforces(commands.Cog):
                 self.bot.cf_cache.contest_cache.get_contest(
                     problem.contestId
                 ).startTimeSeconds
+                or 0  # not yet scheduled: first
             )
         )
 
@@ -402,7 +412,7 @@ class Codeforces(commands.Cog):
         embed = discord_common.cf_color_embed(description=msg)
         await ctx.send(f'Mashup contest for {str_handles}', embed=embed)
 
-    @commands.hybrid_command(
+    @hybrid.command(
         brief='Get a problem to solve for gitgud points', cooldown_after_parsing=True
     )
     @app_commands.describe(
@@ -411,7 +421,7 @@ class Codeforces(commands.Cog):
     )
     @commands.cooldown(1, 10, commands.BucketType.user)
     @cf_common.user_guard(group='gitgud', get_exception=_gitgud_running)
-    async def gitgud(self, ctx: commands.Context, delta: int = 0) -> None:
+    async def gitgud(self, ctx: GuildContext, delta: int = 0) -> None:
         """Get a problem to solve for gitgud points.
 
         It is one you haven't tried, rated your rating plus delta, and is worth
@@ -465,18 +475,19 @@ class Codeforces(commands.Cog):
                 self.bot.cf_cache.contest_cache.get_contest(
                     problem.contestId
                 ).startTimeSeconds
+                or 0  # not yet scheduled: first
             )
         )
 
         choice = max(random.randrange(len(problems)) for _ in range(2))
         await self._gitgud(ctx, handle, problems[choice], delta)
 
-    @commands.hybrid_command(brief="Show your gitgud history, or another member's")
+    @hybrid.command(brief="Show your gitgud history, or another member's")
     @app_commands.describe(
         member='The member whose gitgud history to show; you if left out'
     )
     async def gitlog(
-        self, ctx: commands.Context, member: discord.Member | None = None
+        self, ctx: GuildContext, member: discord.Member | None = None
     ) -> None:
         """Show your gitgud history, or another member's, newest first.
 
@@ -488,6 +499,9 @@ class Codeforces(commands.Cog):
             /gitlog member:@alice
             ;gitlog @alice
         """
+
+        assert isinstance(ctx.author, discord.Member)
+        shown = member or ctx.author
 
         def make_line(entry: tuple) -> str:
             issue, finish, name, contest, index, delta, status = entry
@@ -508,16 +522,14 @@ class Codeforces(commands.Cog):
             return line
 
         def make_page(chunk: Sequence[tuple]) -> tuple[str, discord.Embed]:
-            message = f'gitgud log for {markdown.escape(member.display_name)}'
+            message = f'gitgud log for {markdown.escape(shown.display_name)}'
             log_str = '\n'.join(make_line(entry) for entry in chunk)
             embed = discord_common.cf_color_embed(description=log_str)
             return message, embed
 
-        assert isinstance(ctx.author, discord.Member)
-        member = member or ctx.author
-        data = await self.bot.user_db.gitlog(member.id)
+        data = await self.bot.user_db.gitlog(shown.id)
         if not data:
-            raise CodeforcesCogError(f'{member.mention} has no gitgud history.')
+            raise CodeforcesCogError(f'{shown.mention} has no gitgud history.')
 
         pages = [make_page(chunk) for chunk in paginator.chunkify(data, 7)]
         await paginator.paginate(
@@ -528,11 +540,11 @@ class Codeforces(commands.Cog):
             ctx=ctx,
         )
 
-    @commands.hybrid_command(
+    @hybrid.command(
         brief='Claim the points for your gitgud challenge once you have solved it'
     )
     @cf_common.user_guard(group='gitgud', get_exception=_gitgud_running)
-    async def gotgud(self, ctx: commands.Context) -> None:
+    async def gotgud(self, ctx: GuildContext) -> None:
         """Claim the points for your gitgud challenge once you have solved it.
 
         It counts as solved once Codeforces has accepted a solution of yours,
@@ -589,9 +601,9 @@ class Codeforces(commands.Cog):
         else:
             await ctx.send('You have already claimed your points')
 
-    @commands.hybrid_command(brief='Skip your gitgud challenge, without points')
+    @hybrid.command(brief='Skip your gitgud challenge, without points')
     @cf_common.user_guard(group='gitgud', get_exception=_gitgud_running)
-    async def nogud(self, ctx: commands.Context) -> None:
+    async def nogud(self, ctx: GuildContext) -> None:
         """Skip your gitgud challenge, without points.
 
         You can skip it once 3 hours have passed since you got it, and gitgud
@@ -627,10 +639,10 @@ class Codeforces(commands.Cog):
         await self.bot.user_db.skip_challenge(user_id, challenge_id, Gitgud.NOGUD)
         await ctx.send('Challenge skipped.')
 
-    @commands.hybrid_command(brief="Skip a member's gitgud challenge for them")
+    @hybrid.command(brief="Skip a member's gitgud challenge for them")
     @app_commands.describe(member='The member whose gitgud challenge to skip')
     @cf_common.user_guard(group='gitgud', get_exception=_gitgud_running)
-    async def _nogud(self, ctx: commands.Context, member: discord.Member) -> None:
+    async def _nogud(self, ctx: GuildContext, member: discord.Member) -> None:
         """Skip a member's gitgud challenge for them, at once and without points.
 
         The challenge leaves their gitgud history, and gitgud may give them the
@@ -682,7 +694,7 @@ class Codeforces(commands.Cog):
     @commands.cooldown(1, 20, commands.BucketType.user)
     # One at a time in a server: each asks Codeforces about up to 25 handles.
     @discord_common.once_at_a_time_in_server()
-    async def vc(self, ctx: commands.Context, *args: str) -> None:
+    async def vc(self, ctx: GuildContext, *args: str) -> None:
         """Suggest past contests that none of you has tried, for a virtual contest.
 
         Give up to 25 Codeforces handles, or members' names after `!`; without
@@ -733,7 +745,7 @@ class Codeforces(commands.Cog):
 
         rec_list = list(recommendations)
         random.shuffle(rec_list)
-        contests = [
+        chosen = [
             self.bot.cf_cache.contest_cache.get_contest(contest_id)
             for contest_id in rec_list[:25]
         ]
@@ -749,7 +761,7 @@ class Codeforces(commands.Cog):
             embed = discord_common.cf_color_embed(description=vc_str)
             return message, embed
 
-        pages = [make_page(chunk) for chunk in paginator.chunkify(contests, 5)]
+        pages = [make_page(chunk) for chunk in paginator.chunkify(chosen, 5)]
         await paginator.paginate(
             ctx.channel,
             pages,
@@ -764,7 +776,7 @@ class Codeforces(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
-    async def fullsolve(self, ctx: commands.Context, *args: str) -> None:
+    async def fullsolve(self, ctx: GuildContext, *args: str) -> None:
         """List the contests you have partly solved, fewest problems left first.
 
         Add `+text` to list only the contests whose names contain that text, such
@@ -873,7 +885,7 @@ class Codeforces(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
-    async def teamrate(self, ctx: commands.Context, *args: str) -> None:
+    async def teamrate(self, ctx: GuildContext, *args: str) -> None:
         """Work out a team's rating from its members' ratings.
 
         Give their Codeforces handles, or members' names after `!`; without any,
@@ -932,17 +944,17 @@ class Codeforces(commands.Cog):
                 ctx, self.converter, [name for name, _ in team], maxcnt=1000
             )
             handles: dict[str | discord.abc.User, list[str]] = defaultdict(list)
-            for name, handle in pairs:
-                handles[name].append(handle.lower())
+            for named, handle in pairs:
+                handles[named].append(handle.lower())
             # A player named twice counts with the last multiplier given. +server
             # gives its own to the players named through it alone.
             handle_counts: dict[str, int] = {}
             server_count = 1
-            for name, count in team:
-                if name == '+server':
+            for named, count in team:
+                if named == '+server':
                     server_count = count
                 else:
-                    handle_counts[handles[name][0]] = count
+                    handle_counts[handles[named][0]] = count
             for handle in handles['+server']:
                 handle_counts.setdefault(handle, server_count)
             # Codeforces answers in the order asked.
@@ -979,10 +991,10 @@ class Codeforces(commands.Cog):
         CodeforcesCogError, cf_common.ResolveHandleError, cf_common.FilterError
     )
     async def cog_command_error(
-        self, ctx: commands.Context, error: commands.CommandError
+        self, ctx: commands.Context['TLEBot'], error: commands.CommandError
     ) -> None:
         pass
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     await bot.add_cog(Codeforces(bot))

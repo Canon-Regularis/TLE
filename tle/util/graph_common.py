@@ -124,6 +124,8 @@ def plot_rating_bg(ax: Axes, ranks: Sequence[cf.Rank]) -> None:
     ymin, ymax = ax.get_ylim()
     bgcolor = ax.get_facecolor()
     for rank in ranks:
+        if rank.low is None or rank.high is None:
+            continue  # unrated: no band
         ax.axhspan(
             rank.low,
             rank.high,

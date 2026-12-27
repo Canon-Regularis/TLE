@@ -6,7 +6,7 @@ import time
 from collections import defaultdict, namedtuple
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import discord
 from discord import app_commands
@@ -20,11 +20,13 @@ from tle.util import (
     codeforces_common as cf_common,
     discord_common,
     graph_common as gc,
+    hybrid,
     markdown,
     paginator,
     table,
 )
 from tle.util.cache import ContestNotFound
+from tle.util.context import GuildContext
 from tle.util.db.user_db_conn import (
     DUEL_EXPIRY_TIME,
     DatabaseDisabledError,
@@ -33,6 +35,9 @@ from tle.util.db.user_db_conn import (
     DuelistBusyError,
     Winner,
 )
+
+if TYPE_CHECKING:
+    from tle.__main__ import TLEBot
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +114,7 @@ def _parse_challenge_rating(args: Iterable[str]) -> int | None:
     return _PROBLEM_RATINGS[words[0]]
 
 
-def check_if_allow_self_register(ctx: commands.Context) -> bool:
+def check_if_allow_self_register(ctx: GuildContext) -> bool:
     if not constants.ALLOW_DUEL_SELF_REGISTER:
         raise DuelCogError(
             'Self-registration is switched off. Ask a moderator to register you.'
@@ -118,7 +123,7 @@ def check_if_allow_self_register(ctx: commands.Context) -> bool:
 
 
 async def _refuse_elsewhere(
-    bot: commands.Bot,
+    bot: 'TLEBot',
     origin_guild_id: int | None,
     guild: discord.Guild,
     what: str,
@@ -181,7 +186,7 @@ class _Duelist:
 
 
 def _duel_problem(
-    bot: commands.Bot, name: str, contest_id: int | None, index: Any
+    bot: 'TLEBot', name: str, contest_id: int | None, index: Any
 ) -> cf.Problem:
     """The problem of a duel: from the cache, or, if the cache no longer has
     it, from what the duel stored, without a rating.
@@ -207,7 +212,7 @@ def _problem_link(problem: cf.Problem, *, bold: bool = False) -> str:
     return shown if problem.rating is None else f'{shown} [{problem.rating}]'
 
 
-def _problem_embed(bot: commands.Bot, problem: cf.Problem) -> discord.Embed:
+def _problem_embed(bot: 'TLEBot', problem: cf.Problem) -> discord.Embed:
     """The embed that starts a duel: the problem, its contest and rating, each
     if it is known.
     """
@@ -260,8 +265,7 @@ class DuelChallengeView(discord.ui.View):
         self.message: discord.Message | None = None
 
     async def _disable_all(self, interaction: discord.Interaction) -> None:
-        for item in self.children:
-            item.disabled = True
+        discord_common.disable_items(self)
         await interaction.response.edit_message(view=self)
         self.stop()
 
@@ -272,7 +276,16 @@ class DuelChallengeView(discord.ui.View):
         try:
             await flow
         except DuelCogError as refused:
-            await interaction.channel.send(embed=discord_common.embed_alert(refused))
+            await interaction.channel.send(  # type: ignore[union-attr]  # a button is on a message, whose channel takes messages
+                embed=discord_common.embed_alert(refused)
+            )
+
+    @staticmethod
+    def _guild(interaction: discord.Interaction) -> discord.Guild:
+        """The server of the challenge, whose message the button is on."""
+        guild = interaction.guild
+        assert guild is not None  # a duel's view is only ever posted in a server
+        return guild
 
     @discord.ui.button(label='Accept', style=discord.ButtonStyle.success)
     async def accept_button(
@@ -286,17 +299,18 @@ class DuelChallengeView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        guild = self._guild(interaction)
         await self._disable_all(interaction)
         await self._run(
             interaction,
             self.cog.accept_challenge(
-                interaction.guild,
+                guild,
                 self.duelid,
                 self.challenger_id,
                 self.challengee_id,
                 self.problem,
                 self.expires_at,
-                interaction.channel.send,
+                interaction.channel.send,  # type: ignore[union-attr]  # a button is on a message, whose channel takes messages
             ),
         )
 
@@ -312,16 +326,17 @@ class DuelChallengeView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        guild = self._guild(interaction)
         await self._disable_all(interaction)
         await self._run(
             interaction,
             self.cog.end_challenge(
-                interaction.guild,
+                guild,
                 self.duelid,
                 self.challenger_id,
                 self.challengee_id,
                 Duel.DECLINED,
-                interaction.channel.send,
+                interaction.channel.send,  # type: ignore[union-attr]  # a button is on a message, whose channel takes messages
             ),
         )
 
@@ -337,22 +352,22 @@ class DuelChallengeView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        guild = self._guild(interaction)
         await self._disable_all(interaction)
         await self._run(
             interaction,
             self.cog.end_challenge(
-                interaction.guild,
+                guild,
                 self.duelid,
                 self.challenger_id,
                 self.challengee_id,
                 Duel.WITHDRAWN,
-                interaction.channel.send,
+                interaction.channel.send,  # type: ignore[union-attr]  # a button is on a message, whose channel takes messages
             ),
         )
 
     async def on_timeout(self) -> None:
-        for item in self.children:
-            item.disabled = True
+        discord_common.disable_items(self)
         if self.message:
             try:
                 await self.message.edit(view=self)
@@ -374,8 +389,8 @@ class _Expiry:
 
 
 class Dueling(commands.Cog):
-    def __init__(self, bot: commands.Bot) -> None:
-        self.bot: commands.Bot = bot
+    def __init__(self, bot: 'TLEBot') -> None:
+        self.bot: 'TLEBot' = bot
         self.converter: commands.MemberConverter = commands.MemberConverter()
         # The timer of each pending challenge, by duel id.
         self._expiries: dict[int, _Expiry] = {}
@@ -589,8 +604,8 @@ class Dueling(commands.Cog):
         )
         return embed
 
-    @commands.hybrid_group(brief='Show the duel commands', fallback='show')
-    async def duel(self, ctx: commands.Context) -> None:
+    @hybrid.group(brief='Show the duel commands', fallback='show')
+    async def duel(self, ctx: GuildContext) -> None:
         """Show the duel commands.
 
         In a duel, two members race to solve the same Codeforces problem, and
@@ -606,7 +621,7 @@ class Dueling(commands.Cog):
 
     @duel.command(brief='Register a member as a duelist')
     @app_commands.describe(member='The member to register')
-    async def register(self, ctx: commands.Context, member: discord.Member) -> None:
+    async def register(self, ctx: GuildContext, member: discord.Member) -> None:
         """Register a member as a duelist, so that they can take part in duels.
 
         Examples:
@@ -619,7 +634,7 @@ class Dueling(commands.Cog):
 
     @duel.command(brief='Register yourself as a duelist')
     @commands.check(check_if_allow_self_register)
-    async def selfregister(self, ctx: commands.Context) -> None:
+    async def selfregister(self, ctx: GuildContext) -> None:
         """Register yourself as a duelist, so that you can take part in duels,
         if the bot allows it; otherwise ask a moderator to register you. Link
         your Codeforces account with /link codeforces first.
@@ -661,7 +676,7 @@ class Dueling(commands.Cog):
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
     async def challenge(
-        self, ctx: commands.Context, opponent: discord.Member, *args: str
+        self, ctx: GuildContext, opponent: discord.Member, *args: str
     ) -> None:
         try:
             rating = _parse_challenge_rating(args)
@@ -672,15 +687,19 @@ class Dueling(commands.Cog):
         tags = cf_common.parse_tags(args, prefix='+')
         bantags = cf_common.parse_tags(args, prefix='~')
 
-        challenger_id = ctx.author.id
+        # Also a User, just after leaving: only its id and mention are used.
+        challenger = ctx.author
+        challenger_id = challenger.id
         challengee_id = opponent.id
-
-        await cf_common.resolve_handles(ctx, self.converter, (ctx.author, opponent))
         userids = [challenger_id, challengee_id]
-        handles = [
-            await self.bot.user_db.get_handle(userid, ctx.guild.id)
-            for userid in userids
-        ]
+
+        await cf_common.resolve_handles(ctx, self.converter, (challenger, opponent))
+        handles: list[str] = []
+        for member in (challenger, opponent):
+            handle = await self.bot.user_db.get_handle(member.id, ctx.guild.id)
+            if handle is None:  # unlinked since
+                raise cf_common.HandleNotRegisteredError(member)
+            handles.append(handle)
 
         if not await self.bot.user_db.is_duelist(challenger_id):
             raise DuelCogError(
@@ -769,6 +788,7 @@ class Dueling(commands.Cog):
                 self.bot.cf_cache.contest_cache.get_contest(
                     problem.contestId
                 ).startTimeSeconds
+                or 0  # not yet scheduled: first
             )
         )
 
@@ -822,7 +842,7 @@ class Dueling(commands.Cog):
         )
 
     @duel.command(brief='Decline a challenge to a duel')
-    async def decline(self, ctx: commands.Context) -> None:
+    async def decline(self, ctx: GuildContext) -> None:
         """Decline the challenge to a duel that you received, in any server.
         The Decline button under the challenge does the same.
 
@@ -842,7 +862,7 @@ class Dueling(commands.Cog):
         )
 
     @duel.command(brief='Withdraw your challenge to a duel')
-    async def withdraw(self, ctx: commands.Context) -> None:
+    async def withdraw(self, ctx: GuildContext) -> None:
         """Withdraw your challenge to a duel before it is accepted, in any
         server. The Withdraw button under the challenge does the same.
 
@@ -862,7 +882,7 @@ class Dueling(commands.Cog):
         )
 
     @duel.command(brief='Accept a challenge to a duel')
-    async def accept(self, ctx: commands.Context) -> None:
+    async def accept(self, ctx: GuildContext) -> None:
         """Accept the challenge to a duel that you received. The duel and its
         problem start 15 seconds later. The Accept button under the challenge
         does the same. Use it in the server where you were challenged, unless
@@ -889,7 +909,7 @@ class Dueling(commands.Cog):
 
     @duel.command(brief='End your duel once one of you has solved its problem')
     @commands.cooldown(1, 10, commands.BucketType.user)
-    async def complete(self, ctx: commands.Context) -> None:
+    async def complete(self, ctx: GuildContext) -> None:
         """End your duel once one of you has solved its problem on Codeforces:
         the first to solve it wins. Only solutions sent once the duel began
         count, from the accounts linked when it was given. Use it in the
@@ -1040,7 +1060,7 @@ class Dueling(commands.Cog):
             /duel draw
         """,
     )
-    async def draw(self, ctx: commands.Context) -> None:
+    async def draw(self, ctx: GuildContext) -> None:
         active = await self.bot.user_db.check_duel_draw(ctx.author.id)
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not in a duel.')
@@ -1089,7 +1109,7 @@ class Dueling(commands.Cog):
     @duel.command(brief="Show a duelist's duel rating and record")
     @app_commands.describe(member='The duelist whose profile to show; you if left out')
     async def profile(
-        self, ctx: commands.Context, member: discord.Member | None = None
+        self, ctx: GuildContext, member: discord.Member | None = None
     ) -> None:
         """Show a duelist's duel rating, their wins, losses and draws, and their
         fastest and slowest wins.
@@ -1216,7 +1236,7 @@ class Dueling(commands.Cog):
     )
     async def vshistory(
         self,
-        ctx: commands.Context,
+        ctx: GuildContext,
         member1: discord.Member | None = None,
         member2: discord.Member | None = None,
     ) -> None:
@@ -1265,7 +1285,7 @@ class Dueling(commands.Cog):
     @duel.command(brief="Show a member's finished duels")
     @app_commands.describe(member='The member whose duels to show; you if left out')
     async def history(
-        self, ctx: commands.Context, member: discord.Member | None = None
+        self, ctx: GuildContext, member: discord.Member | None = None
     ) -> None:
         """Show a member's finished duels, the newest first.
 
@@ -1309,7 +1329,7 @@ class Dueling(commands.Cog):
         return newest[:_RECENT_DUELS]
 
     @duel.command(brief="Show this server's most recent duels")
-    async def recent(self, ctx: commands.Context) -> None:
+    async def recent(self, ctx: GuildContext) -> None:
         """Show the latest finished duels between members of this server.
 
         Examples:
@@ -1332,7 +1352,7 @@ class Dueling(commands.Cog):
         member='The member whose duel to show; every duel in this server if left out'
     )
     async def ongoing(
-        self, ctx: commands.Context, member: discord.Member | None = None
+        self, ctx: GuildContext, member: discord.Member | None = None
     ) -> None:
         """Show the duels going on between members of this server, or only a
         given member's duel.
@@ -1395,7 +1415,7 @@ class Dueling(commands.Cog):
         )
 
     @duel.command(brief="Rank this server's duelists by duel rating")
-    async def ranklist(self, ctx: commands.Context) -> None:
+    async def ranklist(self, ctx: GuildContext) -> None:
         """Rank this server's duelists by duel rating. Only those who have
         finished a duel are listed.
 
@@ -1446,7 +1466,7 @@ class Dueling(commands.Cog):
         )
 
     async def _invalidate_duel(
-        self, ctx: commands.Context, duel: Any, *, linked_here: bool
+        self, ctx: GuildContext, duel: Any, *, linked_here: bool
     ) -> None:
         """Invalidate an ongoing duel. With ``linked_here``, as a moderator does
         outside the server the duel was given in, only one whose duelists both
@@ -1482,7 +1502,7 @@ class Dueling(commands.Cog):
             /duel invalidate
         """,
     )
-    async def invalidate(self, ctx: commands.Context) -> None:
+    async def invalidate(self, ctx: GuildContext) -> None:
         active = await self.bot.user_db.check_duel_complete(ctx.author.id)
         if not active:
             raise DuelCogError(f'{ctx.author.mention}, you are not in a duel.')
@@ -1500,7 +1520,7 @@ class Dueling(commands.Cog):
 
     @duel.command(brief="Invalidate a member's ongoing duel")
     @app_commands.describe(member='A member in the duel to invalidate')
-    async def _invalidate(self, ctx: commands.Context, member: discord.Member) -> None:
+    async def _invalidate(self, ctx: GuildContext, member: discord.Member) -> None:
         """Invalidate a member's ongoing duel: it ends with no winner and
         changes no ratings. Only in the server where it was given, while the
         member is a member of it and the bot works there; otherwise, as for a
@@ -1533,7 +1553,7 @@ class Dueling(commands.Cog):
         cooldown_after_parsing=True,
     )
     @commands.cooldown(1, 20, commands.BucketType.user)
-    async def rating(self, ctx: commands.Context, *members: discord.Member) -> None:
+    async def rating(self, ctx: GuildContext, *members: discord.Member) -> None:
         """Plot how the duel ratings of up to 5 members changed over their
         official duels; yours if you name nobody.
 
@@ -1612,10 +1632,10 @@ class Dueling(commands.Cog):
         DuelCogError, cf_common.ResolveHandleError, cf_common.FilterError
     )
     async def cog_command_error(
-        self, ctx: commands.Context, error: commands.CommandError
+        self, ctx: commands.Context['TLEBot'], error: commands.CommandError
     ) -> None:
         pass
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: 'TLEBot') -> None:
     await bot.add_cog(Dueling(bot))

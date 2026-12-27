@@ -203,7 +203,7 @@ class Problem(NamedTuple):
 
     contestId: int | None
     problemsetName: str | None
-    index: str
+    index: str  # type: ignore[assignment]  # Codeforces' name; shadows tuple.index
     name: str
     type: str
     points: float | None
@@ -262,7 +262,7 @@ class ProblemStatistics(NamedTuple):
     """Codeforces problem statistics."""
 
     contestId: int | None
-    index: str
+    index: str  # type: ignore[assignment]  # Codeforces' name; shadows tuple.index
     solvedCount: int
 
 
@@ -919,6 +919,7 @@ async def _query_api(
     read = functools.partial(
         _read, status, body, encoding, build, in_a_thread=in_a_thread
     )
+    error: Exception | None
     try:
         reading = await asyncio.to_thread(read) if in_a_thread else read()
     except _BuildFailed as failed:

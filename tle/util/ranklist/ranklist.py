@@ -217,7 +217,7 @@ class Ranklist:
         """
         assert self.standing_by_id is not None
         try:
-            return self.standing_by_id[handle]  # type: ignore[no-any-return]
+            return self.standing_by_id[handle]  # type: ignore[no-any-return]  # standing_by_id holds RanklistRows
         except KeyError:
             pass
         try:

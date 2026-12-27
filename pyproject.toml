@@ -49,34 +49,8 @@ ignore_missing_imports = true
 follow_imports = "normal"
 show_error_codes = true
 show_column_numbers = true
-
-[[tool.mypy.overrides]]
-module = "tle.cogs.*"
-disable_error_code = [
-    "arg-type",
-    "assignment",
-    "attr-defined",
-    "dict-item",
-    "index",
-    "method-assign",
-    "misc",
-    "override",
-    "return-value",
-    "union-attr",
-]
-
-[[tool.mypy.overrides]]
-module = "tle.util.*"
-disable_error_code = [
-    "arg-type",
-    "assignment",
-    "attr-defined",
-    "index",
-    "method-assign",
-    "override",
-    "return-value",
-    "union-attr",
-]
+# Every ignore names its code; tests/unit/test_typing_rules.py wants a reason too.
+enable_error_code = ["ignore-without-code"]
 
 [[tool.mypy.overrides]]
 module = "tle.__main__"

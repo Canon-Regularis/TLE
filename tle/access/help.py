@@ -992,7 +992,7 @@ class Help(commands.Cog):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects every callback; hence the type: ignore.
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='help', brief='Show the commands you can use, or how to use one'
     )
     @app_commands.describe(

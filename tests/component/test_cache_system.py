@@ -175,6 +175,13 @@ class TestContestCache:
         with pytest.raises(ContestNotFound):
             cache_system.contest_cache.get_contest(999)
 
+    async def test_no_contest_is_found_for_none(self, cache_system):
+        from tle.util.cache.contest import ContestNotFound
+
+        # A problem of no contest, as an acmsguru one, has no contestId.
+        with pytest.raises(ContestNotFound):
+            cache_system.contest_cache.get_contest(None)
+
     async def test_running_phase_grouping(self, cache_system):
         c_coding = _make_contest(id=1, phase='CODING', start=1_000_000)
         c_system = _make_contest(id=2, phase='SYSTEM_TEST', start=2_000_000)

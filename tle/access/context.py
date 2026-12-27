@@ -50,7 +50,7 @@ class TLEContext(commands.Context[Any]):
 
     # discord.py's own signature, which mypy finds incompatible with the
     # Messageable.typing that it overrides.
-    def typing(  # type: ignore[override]
+    def typing(  # type: ignore[override]  # discord.py's own signature
         self, *, ephemeral: bool = False
     ) -> Typing | DeferTyping[Any]:
         # A slash command's typing defers it, and the deferral decides whether

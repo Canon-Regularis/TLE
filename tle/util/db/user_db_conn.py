@@ -1,12 +1,11 @@
-# mypy: disable-error-code="no-any-return"
 import dataclasses
 import sqlite3
 import time
 from collections import namedtuple
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from enum import IntEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from discord.ext import commands
 
@@ -78,11 +77,6 @@ class UserDbError(commands.CommandError):
 
 class DatabaseDisabledError(UserDbError):
     pass
-
-
-class DummyUserDbConn:
-    def __getattribute__(self, item: str) -> Any:
-        raise DatabaseDisabledError
 
 
 class UniqueConstraintFailed(UserDbError):
@@ -226,7 +220,7 @@ def namedtuple_factory(cursor: Any, row: tuple[Any, ...]) -> Any:
     for f in fields:
         if not f.isidentifier():
             raise ValueError(f'Column name {f!r} is not a valid identifier')
-    Row = namedtuple('Row', fields)  # type: ignore[misc]
+    Row = namedtuple('Row', fields)  # type: ignore[misc]  # its fields are known only at runtime
     return Row(*row)
 
 
@@ -239,6 +233,19 @@ def _guild_id_from_text(value: object) -> int | None:
     except ValueError:
         return None
     return guild_id if str(guild_id) == value else None
+
+
+class _NamedRowDatabase(Database):
+    """The user database's connection, as the type checker sees it. Its rows
+    are named tuples of each query's columns (``namedtuple_factory``), with
+    no type to check their fields against, so they are ``Any``.
+    """
+
+    if TYPE_CHECKING:
+
+        async def fetchone(self, sql: str, params: Sequence[Any] = ()) -> Any: ...
+
+        async def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[Any]: ...
 
 
 class UserDbConn:
@@ -254,18 +261,21 @@ class UserDbConn:
         self._db: Database | None = None
 
     @property
-    def database(self) -> Database:
+    def database(self) -> _NamedRowDatabase:
         assert self._db is not None, 'Database not connected. Call connect() first.'
-        return self._db
+        return cast(_NamedRowDatabase, self._db)  # whose rows are named tuples
 
-    def transaction(self) -> AbstractAsyncContextManager[Database]:
+    def transaction(self) -> AbstractAsyncContextManager[_NamedRowDatabase]:
         """One transaction for the calls in the block: all of them or none.
 
         Every other task waits meanwhile, so keep Discord and Codeforces out
         of it, and never await a task that uses the database (see
         ``Database.transaction``).
         """
-        return self.database.transaction()
+        return cast(
+            AbstractAsyncContextManager[_NamedRowDatabase],
+            self.database.transaction(),  # which gives the database itself
+        )
 
     async def connect(self) -> None:
         """Open the database, bringing its schema up to date first (see
@@ -551,7 +561,7 @@ class UserDbConn:
             )
         return result.rowcount == 1
 
-    async def set_inactive(self, guild_id_user_id_pairs: list[tuple[str, str]]) -> int:
+    async def set_inactive(self, guild_id_user_id_pairs: list[tuple[int, int]]) -> int:
         query = """
             UPDATE user_handle SET active = 0
             WHERE guild_id = ? AND user_id = ?
@@ -662,13 +672,13 @@ class UserDbConn:
         await self.database.execute(query, (guild_id,))
 
     async def get_starboard_entry(
-        self, guild_id: str, emoji: str
+        self, guild_id: int | str, emoji: str
     ) -> tuple[int, int, int] | None:
         async with self.transaction():  # both reads see the same data
             return await self._get_starboard_entry(guild_id, emoji)
 
     async def _get_starboard_entry(
-        self, guild_id: str, emoji: str
+        self, guild_id: int | str, emoji: str
     ) -> tuple[int, int, int] | None:
         cfg = await self.database.fetchone(
             """
@@ -693,7 +703,7 @@ class UserDbConn:
         return (int(cfg[0]), int(emo[0]), int(emo[1]))
 
     async def add_starboard_emoji(
-        self, guild_id: str, emoji: str, threshold: int, color: int
+        self, guild_id: int | str, emoji: str, threshold: int, color: int
     ) -> int:
         query = """
             INSERT INTO starboard_emoji_v1 (guild_id, emoji, threshold, color)
@@ -704,7 +714,7 @@ class UserDbConn:
         result = await self.database.execute(query, (guild_id, emoji, threshold, color))
         return result.rowcount
 
-    async def delete_starboard_emoji(self, guild_id: str, emoji: str) -> bool:
+    async def delete_starboard_emoji(self, guild_id: int | str, emoji: str) -> bool:
         """Delete the emoji and its channel, together; whether there was
         either.
         """
@@ -720,7 +730,7 @@ class UserDbConn:
             return bool(removed.rowcount or cleared.rowcount)
 
     async def update_starboard_threshold(
-        self, guild_id: str, emoji: str, threshold: int
+        self, guild_id: int | str, emoji: str, threshold: int
     ) -> int:
         result = await self.database.execute(
             """
@@ -733,7 +743,7 @@ class UserDbConn:
         return result.rowcount
 
     async def update_starboard_color(
-        self, guild_id: str, emoji: str, color: int
+        self, guild_id: int | str, emoji: str, color: int
     ) -> int:
         result = await self.database.execute(
             """
@@ -746,7 +756,7 @@ class UserDbConn:
         return result.rowcount
 
     async def set_starboard_channel(
-        self, guild_id: str, emoji: str, channel_id: str
+        self, guild_id: int | str, emoji: str, channel_id: int | str
     ) -> int:
         query = """
             INSERT INTO starboard_config_v1 (guild_id, emoji, channel_id)
@@ -757,7 +767,7 @@ class UserDbConn:
         result = await self.database.execute(query, (guild_id, emoji, channel_id))
         return result.rowcount
 
-    async def clear_starboard_channel(self, guild_id: str, emoji: str) -> int:
+    async def clear_starboard_channel(self, guild_id: int | str, emoji: str) -> int:
         result = await self.database.execute(
             """
             DELETE FROM starboard_config_v1
@@ -769,11 +779,11 @@ class UserDbConn:
 
     async def add_starboard_message(
         self,
-        original_msg_id: str,
-        starboard_msg_id: str,
-        guild_id: str,
+        original_msg_id: int | str,
+        starboard_msg_id: int | str,
+        guild_id: int | str,
         emoji: str,
-        starboard_channel_id: str | None = None,
+        starboard_channel_id: int | str | None = None,
     ) -> None:
         await self.database.execute(
             """
@@ -851,7 +861,7 @@ class UserDbConn:
         )
 
     async def check_exists_starboard_message(
-        self, original_msg_id: str, emoji: str
+        self, original_msg_id: int | str, emoji: str
     ) -> bool:
         row = await self.database.fetchone(
             """
@@ -866,9 +876,9 @@ class UserDbConn:
     async def remove_starboard_message(
         self,
         *,
-        original_msg_id: str | None = None,
+        original_msg_id: int | str | None = None,
         emoji: str | None = None,
-        starboard_msg_id: str | None = None,
+        starboard_msg_id: int | str | None = None,
     ) -> int:
         if original_msg_id is not None and emoji is not None:
             result = await self.database.execute(
@@ -1197,7 +1207,9 @@ class UserDbConn:
             FROM duel
             WHERE (challengee = ? OR challenger = ?) AND status == ?
         """
-        return (await self.database.fetchone(query, (userid, userid, Duel.COMPLETE)))[0]
+        return int(
+            (await self.database.fetchone(query, (userid, userid, Duel.COMPLETE)))[0]
+        )
 
     async def get_num_duel_draws(self, userid: int) -> int:
         query = """
@@ -1205,7 +1217,9 @@ class UserDbConn:
             FROM duel
             WHERE (challengee = ? OR challenger = ?) AND winner == ?
         """
-        return (await self.database.fetchone(query, (userid, userid, Winner.DRAW)))[0]
+        return int(
+            (await self.database.fetchone(query, (userid, userid, Winner.DRAW)))[0]
+        )
 
     async def get_num_duel_losses(self, userid: int) -> int:
         query = """
@@ -1216,12 +1230,11 @@ class UserDbConn:
                 OR (challenger = ? AND winner == ?)
             ) AND status = ?
         """
-        return (
-            await self.database.fetchone(
-                query,
-                (userid, Winner.CHALLENGER, userid, Winner.CHALLENGEE, Duel.COMPLETE),
-            )
-        )[0]
+        row = await self.database.fetchone(
+            query,
+            (userid, Winner.CHALLENGER, userid, Winner.CHALLENGEE, Duel.COMPLETE),
+        )
+        return int(row[0])
 
     async def get_num_duel_declined(self, userid: int) -> int:
         query = """
@@ -1229,7 +1242,7 @@ class UserDbConn:
             FROM duel
             WHERE challengee = ? AND status == ?
         """
-        return (await self.database.fetchone(query, (userid, Duel.DECLINED)))[0]
+        return int((await self.database.fetchone(query, (userid, Duel.DECLINED)))[0])
 
     async def get_num_duel_rdeclined(self, userid: int) -> int:
         query = """
@@ -1237,7 +1250,7 @@ class UserDbConn:
             FROM duel
             WHERE challenger = ? AND status == ?
         """
-        return (await self.database.fetchone(query, (userid, Duel.DECLINED)))[0]
+        return int((await self.database.fetchone(query, (userid, Duel.DECLINED)))[0])
 
     async def get_duel_rating(self, userid: int) -> int:
         query = """
@@ -1245,7 +1258,7 @@ class UserDbConn:
             FROM duelist
             WHERE user_id = ?
         """
-        return (await self.database.fetchone(query, (userid,)))[0]
+        return int((await self.database.fetchone(query, (userid,)))[0])
 
     async def is_duelist(self, userid: int) -> Any:
         query = """
@@ -1368,7 +1381,7 @@ class UserDbConn:
         query = 'SELECT 1 AS x FROM auto_role_update WHERE guild_id = ?'
         return await self.database.fetchone(query, (guild_id,)) is not None
 
-    async def update_status(self, guild_id: str, active_ids: list[str]) -> int:
+    async def update_status(self, guild_id: int, active_ids: list[int]) -> int:
         placeholders = ', '.join(['?'] * len(active_ids))
         if not active_ids:
             return 0
@@ -1428,7 +1441,7 @@ class UserDbConn:
         contest_id: int,
         start_time: float,
         finish_time: float,
-        guild_id: str,
+        guild_id: int | str,
         user_ids: Collection[int | str],
     ) -> int:
         """Store an ongoing rated vc of the members ``user_ids``; its id.
@@ -1659,9 +1672,22 @@ class UserDbConn:
             if row.rating is not None
         ]
 
+    @overload
     async def get_vc_rating(
-        self, user_id: str, default_if_not_exist: bool = True
+        self, user_id: int | str | None, default_if_not_exist: Literal[True] = True
+    ) -> int: ...
+
+    @overload
+    async def get_vc_rating(
+        self, user_id: int | str | None, default_if_not_exist: bool
+    ) -> int | None: ...
+
+    async def get_vc_rating(
+        self, user_id: int | str | None, default_if_not_exist: bool = True
     ) -> int | None:
+        """The member's latest rated VC rating. With none, or no member (None),
+        the starting rating, or None if ``default_if_not_exist`` is False.
+        """
         query = """
             SELECT
                 MAX(vc_id) AS latest_vc_id,
@@ -1675,9 +1701,9 @@ class UserDbConn:
             if default_if_not_exist:
                 return DEFAULT_VC_RATING
             return None
-        return rating
+        return int(rating)
 
-    async def get_vc_rating_history(self, user_id: str) -> list[Any]:
+    async def get_vc_rating_history(self, user_id: int | str) -> list[Any]:
         """Return [vc_id, rating]."""
         query = """
             SELECT
@@ -1908,3 +1934,16 @@ class UserDbConn:
     async def close(self) -> None:
         if self._db is not None:
             await self._db.close()
+
+
+class DummyUserDbConn(UserDbConn):
+    """The user database under --nodb: any use raises
+    ``DatabaseDisabledError``. A ``UserDbConn`` to the type checker, as the
+    bot's user_db is one.
+    """
+
+    def __init__(self) -> None:
+        pass  # nothing to open
+
+    def __getattribute__(self, item: str) -> Any:
+        raise DatabaseDisabledError

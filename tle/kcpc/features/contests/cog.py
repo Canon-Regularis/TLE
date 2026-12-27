@@ -366,7 +366,7 @@ class KcpcContests(KcpcCog):
 
     # mypy solves the types of discord.py's hybrid command decorators to Never,
     # so it rejects every callback; hence the type: ignores on them.
-    @commands.hybrid_group(fallback='upcoming', brief=_UPCOMING_BRIEF)  # type: ignore[arg-type]
+    @commands.hybrid_group(fallback='upcoming', brief=_UPCOMING_BRIEF)  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @commands.guild_only()
     @app_commands.describe(
         platform="The platform whose contests to show; this server's platforms if "
@@ -388,7 +388,7 @@ class KcpcContests(KcpcCog):
         await self._show_upcoming(ctx, platform)
 
     # The slash command is the group's fallback, which prefix commands lack.
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='upcoming', with_app_command=False, brief=_UPCOMING_BRIEF
     )
     async def upcoming(
@@ -404,7 +404,7 @@ class KcpcContests(KcpcCog):
         """
         await self._show_upcoming(ctx, platform)
 
-    @commands.hybrid_command(name='live', brief='Show the contests running now')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='live', brief='Show the contests running now')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     async def live(self, ctx: commands.Context[Any]) -> None:
         """Show the contests running now on this server's platforms, and when
         each ends.
@@ -426,7 +426,7 @@ class KcpcContests(KcpcCog):
         )
         await ctx.send(embed=to_embed(message))
 
-    @commands.hybrid_group(  # type: ignore[arg-type]
+    @commands.hybrid_group(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='contests',
         brief='Set up contest reminders, results posts and club contests',
     )
@@ -439,7 +439,7 @@ class KcpcContests(KcpcCog):
         # Only ;kcpc contests gets here: Discord can't run a slash group.
         await ctx.send_help(ctx.command)
 
-    @commands.hybrid_command(name='add', brief='Add a club contest')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='add', brief='Add a club contest')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(
         name="The contest's name",
         start='When it starts, in club time: YYYY-MM-DD HH:MM',
@@ -485,7 +485,7 @@ class KcpcContests(KcpcCog):
             ),
         )
 
-    @commands.hybrid_command(name='settime', brief="Set a contest's start time")  # type: ignore[arg-type]
+    @commands.hybrid_command(name='settime', brief="Set a contest's start time")  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(
         contest='The contest: pick one as you type',
         start='When it starts, in club time: YYYY-MM-DD HH:MM',
@@ -528,7 +528,7 @@ class KcpcContests(KcpcCog):
         name = markdown.escape(updated.name)
         await _reply(ctx, success_embed(f'**{name}**: {timing}'))
 
-    @commands.hybrid_command(name='remove', brief='Remove a club contest')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='remove', brief='Remove a club contest')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @app_commands.describe(contest='The club contest: pick one as you type')
     @app_commands.autocomplete(contest=club_contest_autocomplete)
     @kcpc_admin_only()
@@ -554,7 +554,7 @@ class KcpcContests(KcpcCog):
             ),
         )
 
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='platforms',
         brief='Choose the platforms whose contests this server follows',
     )
@@ -581,7 +581,7 @@ class KcpcContests(KcpcCog):
             ctx, success_embed(f'This server now follows contests on: {names}.')
         )
 
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='start-posts', brief='Choose whether each contest gets a post as it starts'
     )
     @app_commands.describe(state='on to post again as each contest starts, off to stop')
@@ -607,7 +607,7 @@ class KcpcContests(KcpcCog):
         )
         await _reply(ctx, success_embed(text))
 
-    @commands.hybrid_command(  # type: ignore[arg-type]
+    @commands.hybrid_command(  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
         name='results',
         brief="Choose whether members' rating changes are posted after contests",
     )
@@ -633,7 +633,7 @@ class KcpcContests(KcpcCog):
         text = _RESULTS_ON if on else _RESULTS_OFF
         await _reply(ctx, success_embed(text))
 
-    @commands.hybrid_command(name='sync', brief='Sync every contest source now')  # type: ignore[arg-type]
+    @commands.hybrid_command(name='sync', brief='Sync every contest source now')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
     @kcpc_admin_only()
     async def sync_now(self, ctx: commands.Context[Any]) -> None:
         """Sync every contest source now, and say how each went.

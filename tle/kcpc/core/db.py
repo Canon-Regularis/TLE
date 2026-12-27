@@ -104,7 +104,7 @@ class Database:
         conn = await aiosqlite.connect(location, isolation_level=None)
         try:
             # aiosqlite types it as a class; sqlite3 takes any callable.
-            conn.row_factory = row_factory  # type: ignore[assignment]
+            conn.row_factory = row_factory  # type: ignore[assignment]  # sqlite3 takes any callable
             await _configure(
                 conn,
                 name=name,

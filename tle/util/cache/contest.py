@@ -15,7 +15,7 @@ class ContestCacheError(CacheError):
 
 
 class ContestNotFound(ContestCacheError):
-    def __init__(self, contest_id: int) -> None:
+    def __init__(self, contest_id: int | None) -> None:
         super().__init__(f'Contest with ID `{contest_id}` not found')
         self.contest_id = contest_id
 
@@ -68,7 +68,11 @@ class ContestCache:
         if self.reload_exception:
             raise self.reload_exception
 
-    def get_contest(self, contest_id: int) -> cf.Contest:
+    def get_contest(self, contest_id: int | None) -> cf.Contest:
+        """The contest ``contest_id``; ``ContestNotFound`` if it isn't cached,
+        or is None, as a problem of no contest's contest is."""
+        if contest_id is None:
+            raise ContestNotFound(contest_id)
         try:
             return self.contest_by_id[contest_id]
         except KeyError:

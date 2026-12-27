@@ -7,9 +7,9 @@ that stay readable by other accounts, such as one owned by another account.
 
 import os
 from collections.abc import Iterable
+from io import TextIOWrapper
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
-from typing import IO, Any
 
 from tle.kcpc.core.db import make_private
 
@@ -89,7 +89,7 @@ class PrivateTimedRotatingFileHandler(TimedRotatingFileHandler):
     mode can't change is used as it is.
     """
 
-    def _open(self) -> IO[Any]:
+    def _open(self) -> TextIOWrapper:
         try:
             make_private(self.baseFilename)
         except OSError:
