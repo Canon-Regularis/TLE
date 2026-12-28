@@ -30,7 +30,7 @@ from tests.kcpc.component.booting import booted
 from tle import constants
 from tle.__main__ import TLEBot
 from tle.access.settings import GuildAccess
-from tle.cogs.contests import RATED_VC_NAMES_TEXT, RATED_VC_NOTHING_TO_LEAVE_TEXT
+from tle.cogs.rated_vc import RATED_VC_NAMES_TEXT, RATED_VC_NOTHING_TO_LEAVE_TEXT
 from tle.util import (
     codeforces_api as cf,
     codeforces_common as cf_common,
@@ -695,7 +695,7 @@ async def test_ratedvc_with_a_contest_posts_its_sign_up(
     posted.assert_awaited_once()
     view = posted.await_args.kwargs['view']
     assert [item.label for item in view.children] == ['Join', 'Leave']
-    cog = bot.get_cog('Contests')
+    cog = bot.get_cog('RatedVc')
     await cog.cog_unload()  # its sign-up ends with the test
 
 
