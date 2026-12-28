@@ -1,9 +1,10 @@
-"""What the tests of the Contests and RatedVc cogs share: the server's ids,
+"""What the tests of the Contests, Reminders and RatedVc cogs share: the server's ids,
 and the stand-ins for Discord's roles, members, channels and contexts, and for
 Codeforces' contests.
 """
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -170,3 +171,34 @@ async def from_a_command(work: Callable[[], Awaitable[Any]]) -> Any:
         return await work()
 
     return await asyncio.create_task(command())
+
+
+def contest_cache(bot: MagicMock, contests: list[Contest]) -> None:
+    """TLE's contest cache, holding ``contests``, as it is once loaded."""
+    cache = MagicMock()
+    cache.contests = list(contests)
+    cache.get_contests_in_phase.side_effect = lambda phase: [
+        contest for contest in cache.contests if contest.phase == phase
+    ]
+    bot.cf_cache.contest_cache = cache
+
+
+def coming_contest() -> Contest:
+    return Contest(
+        id=CONTEST_ID,
+        name=CONTEST_NAME,
+        startTimeSeconds=int(time.time()) + 24 * 60 * 60,
+        durationSeconds=7200,
+        type='CF',
+        phase='BEFORE',
+        preparedBy=None,
+    )
+
+
+async def until(condition: Callable[[], bool]) -> None:
+    """Wait until ``condition`` holds, as a listener's task gets to run."""
+    for _ in range(100):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError('never happened')
