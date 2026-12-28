@@ -34,19 +34,20 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'vc': Rule(Who.EVERYONE, Where.BOT),
         'fullsolve': Rule(Who.EVERYONE, Where.BOT),
         'teamrate': Rule(Who.EVERYONE, Where.BOT),
-        # Contests. The "here" setter acts on the channel it is used in, so it
-        # works in any channel.
+        # Contests.
         'clist': Rule(Who.EVERYONE, Where.BOT),
         'clist future': Rule(Who.EVERYONE, Where.BOT),
         'clist active': Rule(Who.EVERYONE, Where.BOT),
         'clist finished': Rule(Who.EVERYONE, Where.BOT),
+        'ranklist': Rule(Who.EVERYONE, Where.BOT_ONLY),
+        # Reminders. The "here" setter acts on the channel it is used in, so it
+        # works in any channel.
         'remind': Rule(Who.EVERYONE, Where.BOT),
         'remind here': Rule(Who.ADMIN, Where.ANYWHERE),
         'remind clear': Rule(Who.ADMIN, Where.STAFF),
         'remind settings': Rule(Who.EVERYONE, Where.BOT),
         'remind on': Rule(Who.EVERYONE, Where.BOT),
         'remind off': Rule(Who.EVERYONE, Where.BOT),
-        'ranklist': Rule(Who.EVERYONE, Where.BOT_ONLY),
         # RatedVc. The channel setter acts on the channel it is used in, so it
         # works in any channel.
         'ratedvc': Rule(Who.EVERYONE, Where.BOT_ONLY),
@@ -376,6 +377,7 @@ COG_CATEGORY: Mapping[str, str] = MappingProxyType(
         'KcpcProblems': 'practice',
         'Contests': 'contests',
         'RatedVc': 'contests',
+        'Reminders': 'contests',
         'KcpcContests': 'contests',
         'KcpcWorkshops': 'club',
         'KcpcAlgo': 'club',

@@ -2,7 +2,7 @@
 
 Members take KCPC's ping roles with /notify and TLE's reminder role with
 /remind on. Admins choose them with /kcpc role and ;remind here, which check
-the role with ``admin/cog.py``'s ``_check_pings_only`` and the contests cog's
+the role with ``admin/cog.py``'s ``_check_pings_only`` and the reminders cog's
 ``_self_assignable_problem``. Both rest on ``discord_common.pings_only_problem``
 and ``bot_roles.purpose_problem``, so for the same role they refuse or accept
 together. The roles here are below the bot's highest role and not managed,
@@ -18,7 +18,7 @@ import discord
 import pytest
 
 from tle import constants
-from tle.cogs.contests import Contests
+from tle.cogs.reminders import Reminders
 from tle.kcpc.core.errors import KcpcUserError
 from tle.kcpc.features.admin.cog import _check_pings_only
 from tle.util.db.user_db_conn import UserDbConn
@@ -165,8 +165,8 @@ async def test_kcpc_and_tle_refuse_the_same_roles(
         kcpc_allows = True
     except KcpcUserError:
         kcpc_allows = False
-    contests = SimpleNamespace(bot=bot)
-    tle_problem = await Contests._self_assignable_problem(contests, role)  # type: ignore[arg-type]
+    reminders = SimpleNamespace(bot=bot)
+    tle_problem = await Reminders._self_assignable_problem(reminders, role)  # type: ignore[arg-type]
 
     assert kcpc_allows == allowed
     assert (tle_problem is None) == allowed
