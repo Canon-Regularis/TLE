@@ -39,7 +39,7 @@ from tle.access.context import TLEContext
 from tle.access.help import describe_cooldown, split_help
 from tle.access.rules import Decision, Effective, Outcome, Where, Who
 from tle.access.service import cache_decision
-from tle.cogs import contests, duel, graphs
+from tle.cogs import contests, duel, graphs, rated_vc
 from tle.cogs.graphs import (
     EXTREMES_LEFT_OUT_NOTE,
     EXTREMES_LEFT_OUT_ONE_NOTE,
@@ -2124,7 +2124,9 @@ async def test_the_event_loop_runs_while_a_plot_is_drawn(
 
 
 @pytest.mark.parametrize(
-    'module', [graphs, contests, duel, gc], ids=lambda module: module.__name__
+    'module',
+    [graphs, contests, rated_vc, duel, gc],
+    ids=lambda module: module.__name__,
 )
 def test_no_plot_is_drawn_through_pyplot(module: Any) -> None:
     # pyplot's figure is one for every plot, and pyplot isn't thread-safe.

@@ -34,8 +34,8 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'vc': Rule(Who.EVERYONE, Where.BOT),
         'fullsolve': Rule(Who.EVERYONE, Where.BOT),
         'teamrate': Rule(Who.EVERYONE, Where.BOT),
-        # Contests. The "here" and channel setters act on the channel they are
-        # used in, so they work in any channel.
+        # Contests. The "here" setter acts on the channel it is used in, so it
+        # works in any channel.
         'clist': Rule(Who.EVERYONE, Where.BOT),
         'clist future': Rule(Who.EVERYONE, Where.BOT),
         'clist active': Rule(Who.EVERYONE, Where.BOT),
@@ -47,6 +47,8 @@ RULES: Mapping[str, Rule] = MappingProxyType(
         'remind on': Rule(Who.EVERYONE, Where.BOT),
         'remind off': Rule(Who.EVERYONE, Where.BOT),
         'ranklist': Rule(Who.EVERYONE, Where.BOT_ONLY),
+        # RatedVc. The channel setter acts on the channel it is used in, so it
+        # works in any channel.
         'ratedvc': Rule(Who.EVERYONE, Where.BOT_ONLY),
         # Leaving involves only yourself.
         'ratedvc leave': Rule(Who.EVERYONE, Where.BOT),
@@ -373,6 +375,7 @@ COG_CATEGORY: Mapping[str, str] = MappingProxyType(
         'Codeforces': 'practice',
         'KcpcProblems': 'practice',
         'Contests': 'contests',
+        'RatedVc': 'contests',
         'KcpcContests': 'contests',
         'KcpcWorkshops': 'club',
         'KcpcAlgo': 'club',
