@@ -15,7 +15,8 @@ To set it up on your own server, follow [INSTALLATION.md](INSTALLATION.md).
 | Cog | What it does |
 |-----|--------------|
 | **Codeforces** | problem / contest recommender, rating changes, user look-ups |
-| **Contests** | shows upcoming & live contests |
+| **Contests** | upcoming, live and finished contests, and ranklists |
+| **Reminders** | pings a role before each Codeforces contest (`;remind`) |
 | **RatedVc** | rated virtual contests: sign-ups, standings, results and ratings |
 | **Dueling** | duels between members on Codeforces problems, with duel ratings |
 | **Graphs** | rating distributions, solved-set histograms, etc. |
@@ -270,8 +271,10 @@ started with `--nodb`.
 
 Every extension, TLE's or KCPC's, can be switched off with
 `DISABLED_EXTENSIONS`: e.g. `tle.duel,tle.graphs,tle.starboard`, or `kcpc`
-for all of KCPC. `tle.contests` (the contest list, reminders and ranklists)
-and `tle.rated_vc` (rated virtual contests) are switched off apart. KCPC's extensions are `kcpc.admin` (`/kcpc`),
+for all of KCPC. `tle.contests` (the contest list and ranklists),
+`tle.reminders` (contest reminders) and `tle.rated_vc` (rated virtual contests)
+are switched off apart: a bot that switched reminders off with `tle.contests`
+alone needs `tle.reminders` too, or the reminders set up before post again. KCPC's extensions are `kcpc.admin` (`/kcpc`),
 `kcpc.workshops` (workshop reminders, `/event` and `/kcpc workshops`),
 `kcpc.contests` (contest reminders and results, `/contests` and
 `/kcpc contests`), `kcpc.accounts` (account linking, `/link`, `/unlink`,
