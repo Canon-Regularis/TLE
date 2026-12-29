@@ -382,7 +382,7 @@ def cases(sizes: Sizes) -> list[Case]:
             # What create_duel ran before #21: a check of each member, then the
             # duel, in a schema without the columns added since.
             for user_id in (member, member + 1):
-                await c.user.check_duel_challenge(user_id)
+                await c.user.duels.check_duel_challenge(user_id)
             await c.user.database.execute(_OLD_DUEL_INSERT, (member, member + 1))
 
         await rolled_back(c.user.database, write)
@@ -390,7 +390,7 @@ def cases(sizes: Sizes) -> list[Case]:
     async def challenge_after(c: Connections) -> None:
         await rolled_back(
             c.user.database,
-            lambda: c.user.create_duel(
+            lambda: c.user.duels.create_duel(
                 member,
                 member + 1,
                 0.0,
@@ -411,8 +411,8 @@ def cases(sizes: Sizes) -> list[Case]:
             await c.user.get_vc_rating(user_id, default_if_not_exist=False)
 
     async def ranklist_before(c: Connections) -> None:
-        for user_id, _ in await c.user.get_duelists():
-            if await c.user.get_num_duel_completed(user_id) > 0:
+        for user_id, _ in await c.user.duels.get_duelists():
+            if await c.user.duels.get_num_duel_completed(user_id) > 0:
                 await c.user.handles.get_handle(user_id, int(BIG_GUILD))
 
     async def problemsets_before(c: Connections) -> None:
@@ -451,9 +451,14 @@ def cases(sizes: Sizes) -> list[Case]:
             remove_handle_before,
             lambda c: c.user.handles.remove_handle('nobody', int(BIG_GUILD)),
         ),
-        same(lambda c: c.user.check_duel_challenge(member), 'check_duel_challenge'),
-        same(lambda c: c.user.get_duels(member), 'get_duels'),
-        same(lambda c: c.user.get_num_duel_completed(member), 'get_num_duel_completed'),
+        same(
+            lambda c: c.user.duels.check_duel_challenge(member), 'check_duel_challenge'
+        ),
+        same(lambda c: c.user.duels.get_duels(member), 'get_duels'),
+        same(
+            lambda c: c.user.duels.get_num_duel_completed(member),
+            'get_num_duel_completed',
+        ),
         same(lambda c: c.user.gitgud.gitlog(member), 'gitlog'),
         same(
             lambda c: c.user.starboard.get_starboard_original(1),
@@ -489,7 +494,7 @@ def cases(sizes: Sizes) -> list[Case]:
         Case(
             f';duel ranklist ({sizes.duelists} duelists)',
             ranklist_before,
-            lambda c: c.user.get_ranked_duelists(int(BIG_GUILD)),
+            lambda c: c.user.duels.get_ranked_duelists(int(BIG_GUILD)),
             loop=True,
         ),
         Case(
