@@ -410,15 +410,17 @@ class TestCfUserCache:
 class TestChallenge:
     async def test_new_challenge(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        rc = await user_db.new_challenge(
+        rc = await user_db.gitgud.new_challenge(
             3001, 1000.0, prob, 100, guild_id=None, handle=None
         )
         assert rc == 1
 
     async def test_check_challenge(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge(3001, 1000.0, prob, 100, guild_id=None, handle=None)
-        result = await user_db.check_challenge(3001)
+        await user_db.gitgud.new_challenge(
+            3001, 1000.0, prob, 100, guild_id=None, handle=None
+        )
+        result = await user_db.gitgud.check_challenge(3001)
         assert result is not None
         assert result.problem_name == 'Test Problem'
         assert result.rating_delta == 100
@@ -427,59 +429,125 @@ class TestChallenge:
 
     async def test_a_challenge_keeps_its_server_and_handle(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge(3001, 1000.0, prob, 100, guild_id=7, handle='Given')
-        result = await user_db.check_challenge(3001)
+        await user_db.gitgud.new_challenge(
+            3001, 1000.0, prob, 100, guild_id=7, handle='Given'
+        )
+        result = await user_db.gitgud.check_challenge(3001)
         assert (result.guild_id, result.handle) == (7, 'Given')
 
     async def test_check_challenge_none(self, user_db):
-        result = await user_db.check_challenge('nonexistent')
+        result = await user_db.gitgud.check_challenge('nonexistent')
         assert result is None
 
     async def test_double_challenge_fails(self, user_db, make_problem):
         prob = make_problem(name='Problem 1', contestId=1, index='A')
-        rc1 = await user_db.new_challenge(
+        rc1 = await user_db.gitgud.new_challenge(
             3001, 1000.0, prob, 100, guild_id=None, handle=None
         )
         assert rc1 == 1
         prob2 = make_problem(name='Problem 2', contestId=2, index='B')
-        rc2 = await user_db.new_challenge(
+        rc2 = await user_db.gitgud.new_challenge(
             3001, 2000.0, prob2, 200, guild_id=None, handle=None
         )
         assert rc2 == 0
 
     async def test_complete_challenge(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge(3001, 1000.0, prob, 100, guild_id=None, handle=None)
-        result = await user_db.check_challenge(3001)
+        await user_db.gitgud.new_challenge(
+            3001, 1000.0, prob, 100, guild_id=None, handle=None
+        )
+        result = await user_db.gitgud.check_challenge(3001)
         c_id = result[0]
-        rc = await user_db.complete_challenge(3001, c_id, 2000.0, 100)
+        rc = await user_db.gitgud.complete_challenge(3001, c_id, 2000.0, 100)
         assert rc == 1
         # After completion, no active challenge
-        result = await user_db.check_challenge(3001)
+        result = await user_db.gitgud.check_challenge(3001)
         assert result is None or result[0] is None
 
     async def test_skip_challenge(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge(3001, 1000.0, prob, 100, guild_id=None, handle=None)
-        result = await user_db.check_challenge(3001)
+        await user_db.gitgud.new_challenge(
+            3001, 1000.0, prob, 100, guild_id=None, handle=None
+        )
+        result = await user_db.gitgud.check_challenge(3001)
         c_id = result[0]
-        rc = await user_db.skip_challenge(3001, c_id, Gitgud.NOGUD)
+        rc = await user_db.gitgud.skip_challenge(3001, c_id, Gitgud.NOGUD)
         assert rc == 1
 
     async def test_get_gudgitters(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge(3001, 1000.0, prob, 100, guild_id=None, handle=None)
-        gudgitters = await user_db.get_gudgitters()
+        await user_db.gitgud.new_challenge(
+            3001, 1000.0, prob, 100, guild_id=None, handle=None
+        )
+        gudgitters = await user_db.gitgud.get_gudgitters()
         assert len(gudgitters) >= 1
 
     async def test_gitlog(self, user_db, make_problem):
         prob = make_problem(name='Test Problem', contestId=1, index='A')
-        await user_db.new_challenge(3001, 1000.0, prob, 100, guild_id=None, handle=None)
-        result = await user_db.check_challenge(3001)
+        await user_db.gitgud.new_challenge(
+            3001, 1000.0, prob, 100, guild_id=None, handle=None
+        )
+        result = await user_db.gitgud.check_challenge(3001)
         c_id = result[0]
-        await user_db.complete_challenge(3001, c_id, 2000.0, 100)
-        log = await user_db.gitlog(3001)
+        await user_db.gitgud.complete_challenge(3001, c_id, 2000.0, 100)
+        log = await user_db.gitgud.gitlog(3001)
         assert len(log) >= 1
+
+    async def _finish(
+        self, user_db, make_problem, name, issued, delta, status=None
+    ) -> None:
+        """Give the member challenge ``name``, then complete it, or skip it
+        with ``status``.
+        """
+        problem = make_problem(name=name)
+        await user_db.gitgud.new_challenge(
+            3001, issued, problem, delta, guild_id=None, handle=None
+        )
+        (challenge_id, *_) = await user_db.gitgud.check_challenge(3001)
+        if status is None:
+            await user_db.gitgud.complete_challenge(
+                3001, challenge_id, issued + 1, delta
+            )
+        else:
+            await user_db.gitgud.skip_challenge(3001, challenge_id, status)
+
+    async def test_completed_challenges_add_their_points(self, user_db, make_problem):
+        await self._finish(user_db, make_problem, 'P1', 1000.0, 100)
+        await self._finish(user_db, make_problem, 'P2', 2000.0, 30)
+        await self._finish(user_db, make_problem, 'P3', 3000.0, 50, Gitgud.NOGUD)
+        gudgitters = await user_db.gitgud.get_gudgitters()
+        assert [tuple(row) for row in gudgitters] == [(3001, 130)]
+
+    async def test_noguds_are_the_problems_the_member_skipped(
+        self, user_db, make_problem
+    ):
+        await self._finish(user_db, make_problem, 'Done', 1000.0, 100)
+        await self._finish(user_db, make_problem, 'Skipped', 2000.0, 30, Gitgud.NOGUD)
+        await self._finish(
+            user_db, make_problem, 'Forced', 3000.0, 30, Gitgud.FORCED_NOGUD
+        )
+        assert await user_db.gitgud.get_noguds(3001) == {'Skipped'}
+
+    async def test_howgud_counts_the_finished_challenges_alone(
+        self, user_db, make_problem
+    ):
+        await self._finish(user_db, make_problem, 'Done', 1000.0, 100)
+        await self._finish(user_db, make_problem, 'Skipped', 2000.0, 30, Gitgud.NOGUD)
+        await user_db.gitgud.new_challenge(
+            3001, 3000.0, make_problem(name='Open'), 70, guild_id=None, handle=None
+        )
+        rows = await user_db.gitgud.howgud(3001)
+        assert [row.rating_delta for row in rows] == [100]
+
+    async def test_gitlog_lists_the_newest_first(self, user_db, make_problem):
+        await self._finish(user_db, make_problem, 'Old', 1000.0, 100)
+        await self._finish(user_db, make_problem, 'New', 3000.0, 30, Gitgud.NOGUD)
+        await self._finish(
+            user_db, make_problem, 'Forced', 2000.0, 30, Gitgud.FORCED_NOGUD
+        )
+        log = await user_db.gitgud.gitlog(3001)
+        # A forced skip isn't the member's to show.
+        assert [row.problem_name for row in log] == ['New', 'Old']
 
 
 class TestDuel:
@@ -1319,28 +1387,28 @@ async def open_duel(user_db, make_problem, challenger, challengee):
 class TestFailureLeavesNoTrace:
     async def test_new_challenge(self, user_db, make_problem):
         async def change():
-            await user_db.new_challenge(
+            await user_db.gitgud.new_challenge(
                 3001, 1000.0, make_problem(), 100, guild_id=None, handle=None
             )
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 4
-        assert (await user_db.check_challenge(3001))[2] == make_problem().name
+        assert (await user_db.gitgud.check_challenge(3001))[2] == make_problem().name
 
     @pytest.mark.parametrize('end', ['complete', 'skip'])
     async def test_ending_a_challenge(self, user_db, make_problem, end):
-        await user_db.new_challenge(
+        await user_db.gitgud.new_challenge(
             3001, 1000.0, make_problem(), 100, guild_id=None, handle=None
         )
-        (challenge_id, *_) = await user_db.check_challenge(3001)
+        (challenge_id, *_) = await user_db.gitgud.check_challenge(3001)
 
         async def change():
             if end == 'complete':
-                await user_db.complete_challenge(3001, challenge_id, 2000.0, 100)
+                await user_db.gitgud.complete_challenge(3001, challenge_id, 2000.0, 100)
             else:
-                await user_db.skip_challenge(3001, challenge_id, Gitgud.NOGUD)
+                await user_db.gitgud.skip_challenge(3001, challenge_id, Gitgud.NOGUD)
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 3
-        assert await user_db.check_challenge(3001) is None
+        assert await user_db.gitgud.check_challenge(3001) is None
 
     async def test_create_duel(self, user_db, make_problem):
         async def change():

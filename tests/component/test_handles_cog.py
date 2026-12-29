@@ -411,7 +411,7 @@ async def test_gudgitters_types_while_it_ranks_members(
 ) -> None:
     steps: list[str] = []
     record_typing(ctx, steps)
-    monkeypatch.setattr(user_db, 'get_gudgitters', step(steps, 'request', []))
+    monkeypatch.setattr(user_db.gitgud, 'get_gudgitters', step(steps, 'request', []))
 
     with pytest.raises(handles.HandleCogError) as raised:
         await type(cog).gudgitters.callback(cog, ctx)

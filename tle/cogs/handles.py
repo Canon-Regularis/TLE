@@ -1460,7 +1460,7 @@ class Handles(commands.Cog):
             ;gudgitters
         """
         async with ctx.typing():
-            res = await self.bot.user_db.get_gudgitters()
+            res = await self.bot.user_db.gitgud.get_gudgitters()
             res.sort(key=lambda r: r[1], reverse=True)
 
             rankings = []

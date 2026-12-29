@@ -180,14 +180,14 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
         # The duelists, one row a member, best rated first.
         r'^SCAN d\b',
     ),
-    ('howgud', lambda db: db.howgud(1), 'ix_challenge_user_id_issue_time', None),
+    ('howgud', lambda db: db.gitgud.howgud(1), 'ix_challenge_user_id_issue_time', None),
     (
         'get_noguds',
-        lambda db: db.get_noguds(1),
+        lambda db: db.gitgud.get_noguds(1),
         'ix_challenge_user_id_issue_time',
         None,
     ),
-    ('gitlog', lambda db: db.gitlog(1), 'ix_challenge_user_id_issue_time', None),
+    ('gitlog', lambda db: db.gitgud.gitlog(1), 'ix_challenge_user_id_issue_time', None),
     (
         'get_starboard_original',
         lambda db: db.starboard.get_starboard_original(1),
@@ -314,7 +314,7 @@ async def test_a_user_db_lookup_uses_an_index(
 
 
 async def test_gitlog_reads_a_members_challenges_in_order(user_db: UserDbConn) -> None:
-    steps = await plans_of(user_db.database, lambda: user_db.gitlog(1))
+    steps = await plans_of(user_db.database, lambda: user_db.gitgud.gitlog(1))
     assert not any('TEMP B-TREE' in step for step in steps), steps
 
 
