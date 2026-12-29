@@ -2685,14 +2685,15 @@ async def break_the_table(bot: AccessBot, user_db: Any, settings: GuildAccess) -
     as a hand-edited database might hold; then load them, as at start-up.
     """
     await user_db.set_access_settings(GUILD_ID, encode(settings))
+    # Settings that aren't text: only a hand edit stores them.
     await user_db.database.execute(
-        "INSERT INTO access_settings (guild_id, settings) VALUES ('not-a-guild', '{}')"
+        "INSERT INTO access_settings (guild_id, settings) VALUES (1, X'7B7D')"
     )
     await bot.access.load()
     assert bot.access.settings_unreadable(GUILD_ID)
 
 
-async def stored_rows(user_db: Any) -> list[tuple[str, str]]:
+async def stored_rows(user_db: Any) -> list[tuple[int, str | bytes]]:
     """Every row of the access_settings table, as stored."""
     return [
         (row[0], row[1])
@@ -2723,7 +2724,7 @@ async def test_reset_all_never_replaces_settings_that_were_not_read(
     delete_after = None if slash else REFUSAL_DELETE_AFTER
     assert alert(ctx, delete_after=delete_after) == UNREADABLE_CHANGE_TEXT
     assert await stored_rows(user_db) == before
-    assert (str(GUILD_ID), encode(good)) in before
+    assert (GUILD_ID, encode(good)) in before
     assert settings(bot).broken
 
 

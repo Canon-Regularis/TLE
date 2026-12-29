@@ -378,7 +378,7 @@ class RatedVc(commands.Cog):
         ``vc``: the one posted before, edited, or else a new one.
         """
         if vc.standings_message_id is not None:
-            message = channel.get_partial_message(int(vc.standings_message_id))
+            message = channel.get_partial_message(vc.standings_message_id)
             try:
                 await message.edit(content=None, embeds=embeds)
                 return
@@ -497,8 +497,8 @@ class RatedVc(commands.Cog):
             await ctx.send(embed=discord_common.embed_success(text))
             await self.refresh_signup(signup)
             return
-        vc = await self.bot.user_db.get_ongoing_rated_vc_of(str(ctx.author.id))
-        if vc is None or str(vc.guild_id) != str(ctx.guild.id):
+        vc = await self.bot.user_db.get_ongoing_rated_vc_of(ctx.author.id)
+        if vc is None or vc.guild_id != ctx.guild.id:
             raise ContestCogError(RATED_VC_NOTHING_TO_LEAVE_TEXT)
         text = await self.leave_rated_vc(vc.id, ctx.author.id)
         await ctx.send(embed=discord_common.embed_success(text))
@@ -595,7 +595,7 @@ class RatedVc(commands.Cog):
             handle = await self.bot.user_db.get_handle(member_id, signup.guild_id)
             if handle is None:
                 raise ContestCogError(RATED_VC_NO_HANDLE_TEXT)
-            if await self.bot.user_db.get_ongoing_rated_vc_of(str(member_id)):
+            if await self.bot.user_db.get_ongoing_rated_vc_of(member_id):
                 raise ContestCogError(RATED_VC_BUSY_TEXT)
             try:
                 visited = await cf_common.get_visited_contests([handle])
@@ -638,7 +638,7 @@ class RatedVc(commands.Cog):
         vc = await self.bot.user_db.get_rated_vc(vc_id)
         if vc is None or vc.status != db.RatedVC.ONGOING or now >= vc.finish_time:
             raise ContestCogError(RATED_VC_ENDED_TEXT)
-        left = await self.bot.user_db.leave_rated_vc(vc_id, str(member_id), now=now)
+        left = await self.bot.user_db.leave_rated_vc(vc_id, member_id, now=now)
         if left is db.RatedVcLeave.NOT_IN:
             raise ContestCogError(RATED_VC_NOT_IN_TEXT)
         if left is db.RatedVcLeave.ALREADY_LEFT:
@@ -661,13 +661,13 @@ class RatedVc(commands.Cog):
             return
         channel_id = await self.bot.user_db.get_rated_vc_channel(vc.guild_id)
         channel = discord_common.message_channel(
-            None if channel_id is None else self.bot.get_channel(int(channel_id))
+            None if channel_id is None else self.bot.get_channel(channel_id)
         )
         if channel is None:
             return
         # Leaving matters more than tidying up.
         with contextlib.suppress(discord.HTTPException):
-            await channel.get_partial_message(int(vc.standings_message_id)).delete()
+            await channel.get_partial_message(vc.standings_message_id).delete()
 
     async def _run_signup(self, signup: _SignUp) -> None:
         """Start ``signup``'s contest once the sign-up time has passed."""
@@ -718,7 +718,7 @@ class RatedVc(commands.Cog):
                 )
                 break
             except db.RatedVcBusyError as error:
-                busy = [int(user_id) for user_id in error.user_ids]
+                busy = error.user_ids
                 if not busy or not set(busy) <= joined.keys():
                     raise
                 left_out += busy
@@ -788,7 +788,7 @@ class RatedVc(commands.Cog):
             url = f'{cf.CONTEST_BASE_URL}{vc.contest_id}'
         changes = []
         for row in rows:
-            member = guild.get_member(int(row.user_id))
+            member = guild.get_member(row.user_id)
             if member is None or row.handle is None:
                 continue
             old = db.DEFAULT_VC_RATING if row.old_rating is None else row.old_rating
@@ -949,11 +949,11 @@ class RatedVc(commands.Cog):
         vc = await self.bot.user_db.get_rated_vc(vc_id)
         channel = None
         if vc.results_channel_id is not None:
-            channel = self.bot.get_channel(int(vc.results_channel_id))
+            channel = self.bot.get_channel(vc.results_channel_id)
         if channel is None:
             channel_id = await self.bot.user_db.get_rated_vc_channel(vc.guild_id)
             if channel_id is not None:
-                channel = self.bot.get_channel(int(channel_id))
+                channel = self.bot.get_channel(channel_id)
         if channel is None:
             self.logger.info(f'Rated virtual contest {vc_id} has no channel yet.')
             return
@@ -1032,7 +1032,7 @@ class RatedVc(commands.Cog):
         # submissions fetched before its end.
         now = time.time()
         channel_id = await self.bot.user_db.get_rated_vc_channel(vc.guild_id)
-        channel = None if channel_id is None else self.bot.get_channel(int(channel_id))
+        channel = None if channel_id is None else self.bot.get_channel(channel_id)
         if channel is None and now < vc.finish_time + _RATED_VC_GRACE_TIME:
             # Not in discord.py's cache yet, or gone: the next tick tries again.
             self.logger.info(f'Rated virtual contest {vc_id} has no channel yet.')
@@ -1041,7 +1041,7 @@ class RatedVc(commands.Cog):
         member_ids = [member.user_id for member in members]
         left_at = [member.left_at for member in members]
         handles = [
-            await self.bot.user_db.get_handle(member_id, int(vc.guild_id))
+            await self.bot.user_db.get_handle(member_id, vc.guild_id)
             for member_id in member_ids
         ]
         participations = await self._find_vc_participations(vc, handles, left_at)
@@ -1114,7 +1114,7 @@ class RatedVc(commands.Cog):
         vc_id: int,
         ranklist: rl.Ranklist,
         handles: Sequence[str | None],
-        member_ids: Sequence[str],
+        member_ids: Sequence[int],
         *,
         post: bool,
         finished_at: float | None = None,
@@ -1220,9 +1220,7 @@ class RatedVc(commands.Cog):
             ;_unregistervc @alice
         """
         # Only this server's: another server's contest is its own to manage.
-        if not await self.bot.user_db.leave_ongoing_rated_vc(
-            str(user.id), ctx.guild.id
-        ):
+        if not await self.bot.user_db.leave_ongoing_rated_vc(user.id, ctx.guild.id):
             raise ContestCogError(
                 f"{user.mention} isn't in a rated virtual contest of this server."
             )

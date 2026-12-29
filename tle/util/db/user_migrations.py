@@ -5,11 +5,16 @@ the version it brings the file to. Never edit a released migration: change the
 schema by adding a new one.
 """
 
+import logging
 import time
+from dataclasses import dataclass
+from typing import Any
 
 from tle import constants
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.migrations.base import Migration
+
+logger = logging.getLogger(__name__)
 
 
 async def _adopt_the_schema(db: Database) -> None:
@@ -52,7 +57,8 @@ async def _adopt_the_schema(db: Database) -> None:
             title_photo         TEXT
         )
     """)
-    # The server of each duel, and its handles: migration 8.
+    # One rating for each member, in every server, as gitgud scores are. The
+    # server of each duel, and its handles: migration 8.
     await db.execute("""
         CREATE TABLE IF NOT EXISTS duelist(
             "user_id"  INTEGER PRIMARY KEY NOT NULL,
@@ -543,6 +549,465 @@ async def _keep_who_referred_whom(db: Database) -> None:
     """)
 
 
+@dataclass(frozen=True)
+class _Rebuild:
+    """A table of migration 11, as it is made again: ``create`` names it
+    ``{name}``, with its columns in the order they had.
+    """
+
+    table: str
+    columns: tuple[str, ...]
+    # Discord IDs that must be an integer, and those that may also be NULL.
+    ids: tuple[str, ...]
+    nullable_ids: tuple[str, ...]
+    create: str
+
+
+def _integer(column: str) -> str:
+    return f"CHECK (typeof({column}) = 'integer')"
+
+
+def _integer_or_null(column: str) -> str:
+    return f"CHECK (typeof({column}) IN ('integer', 'null'))"
+
+
+# In this order: the members of a rated vc after the vc, so that those of a vc
+# left out go with it.
+_REBUILDS = (
+    _Rebuild(
+        'user_handle',
+        ('user_id', 'guild_id', 'handle', 'active'),
+        ('user_id', 'guild_id'),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            user_id     INTEGER {_integer('user_id')},
+            guild_id    INTEGER {_integer('guild_id')},
+            handle      TEXT,
+            active      INTEGER,
+            PRIMARY KEY (user_id, guild_id)
+        )
+        """,
+    ),
+    _Rebuild(
+        'challenge',
+        (
+            'id',
+            'user_id',
+            'issue_time',
+            'finish_time',
+            'problem_name',
+            'contest_id',
+            'p_index',
+            'rating_delta',
+            'status',
+            'guild_id',
+            'handle',
+        ),
+        ('user_id',),
+        ('guild_id',),
+        f"""
+        CREATE TABLE {{name}} (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "user_id" INTEGER NOT NULL {_integer('user_id')},
+            "issue_time" REAL NOT NULL,
+            "finish_time" REAL,
+            "problem_name" TEXT NOT NULL,
+            "contest_id" INTEGER NOT NULL,
+            "p_index" INTEGER NOT NULL,
+            "rating_delta" INTEGER NOT NULL,
+            "status" INTEGER NOT NULL,
+            guild_id INTEGER {_integer_or_null('guild_id')},
+            handle TEXT
+        )
+        """,
+    ),
+    _Rebuild(
+        'user_challenge',
+        (
+            'user_id',
+            'active_challenge_id',
+            'issue_time',
+            'score',
+            'num_completed',
+            'num_skipped',
+        ),
+        ('user_id',),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            "user_id" INTEGER {_integer('user_id')},
+            "active_challenge_id" INTEGER,
+            "issue_time" REAL,
+            "score" INTEGER NOT NULL,
+            "num_completed" INTEGER NOT NULL,
+            "num_skipped" INTEGER NOT NULL,
+            PRIMARY KEY ("user_id")
+        )
+        """,
+    ),
+    _Rebuild(
+        'reminder',
+        ('guild_id', 'channel_id', 'role_id', 'before'),
+        ('guild_id',),
+        ('channel_id', 'role_id'),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER PRIMARY KEY {_integer('guild_id')},
+            channel_id INTEGER {_integer_or_null('channel_id')},
+            role_id INTEGER {_integer_or_null('role_id')},
+            before TEXT
+        )
+        """,
+    ),
+    _Rebuild(
+        'rankup',
+        ('guild_id', 'channel_id'),
+        ('guild_id',),
+        ('channel_id',),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER PRIMARY KEY {_integer('guild_id')},
+            channel_id INTEGER {_integer_or_null('channel_id')}
+        )
+        """,
+    ),
+    _Rebuild(
+        'auto_role_update',
+        ('guild_id',),
+        ('guild_id',),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER PRIMARY KEY {_integer('guild_id')}
+        )
+        """,
+    ),
+    _Rebuild(
+        'rated_vcs',
+        (
+            'id',
+            'contest_id',
+            'start_time',
+            'finish_time',
+            'status',
+            'guild_id',
+            'results_post',
+            'standings_message_id',
+            'results_channel_id',
+            'results_parts',
+        ),
+        (),
+        ('guild_id', 'standings_message_id', 'results_channel_id'),
+        f"""
+        CREATE TABLE {{name}} (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "contest_id" INTEGER NOT NULL,
+            "start_time" REAL,
+            "finish_time" REAL,
+            "status" INTEGER,
+            "guild_id" INTEGER {_integer_or_null('guild_id')},
+            results_post INTEGER,
+            standings_message_id INTEGER {_integer_or_null('standings_message_id')},
+            results_channel_id INTEGER {_integer_or_null('results_channel_id')},
+            results_parts TEXT
+        )
+        """,
+    ),
+    _Rebuild(
+        'rated_vc_users',
+        ('vc_id', 'user_id', 'rating', 'left_at'),
+        ('user_id',),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            "vc_id" INTEGER,
+            "user_id" INTEGER NOT NULL {_integer('user_id')},
+            "rating" INTEGER,
+            left_at REAL,
+
+            CONSTRAINT fk_vc
+            FOREIGN KEY (vc_id)
+            REFERENCES rated_vcs (id),
+
+            PRIMARY KEY (vc_id, user_id)
+        )
+        """,
+    ),
+    _Rebuild(
+        'rated_vc_settings',
+        ('guild_id', 'channel_id'),
+        ('guild_id',),
+        ('channel_id',),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER PRIMARY KEY {_integer('guild_id')},
+            channel_id INTEGER {_integer_or_null('channel_id')}
+        )
+        """,
+    ),
+    _Rebuild(
+        'starboard_config_v1',
+        ('guild_id', 'emoji', 'channel_id'),
+        ('guild_id',),
+        ('channel_id',),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER {_integer('guild_id')},
+            emoji TEXT,
+            channel_id INTEGER {_integer_or_null('channel_id')},
+            PRIMARY KEY (guild_id, emoji)
+        )
+        """,
+    ),
+    _Rebuild(
+        'starboard_emoji_v1',
+        ('guild_id', 'emoji', 'threshold', 'color'),
+        ('guild_id',),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER {_integer('guild_id')},
+            emoji TEXT,
+            threshold INTEGER,
+            color INTEGER,
+            PRIMARY KEY (guild_id, emoji)
+        )
+        """,
+    ),
+    _Rebuild(
+        'starboard_message_v1',
+        (
+            'original_msg_id',
+            'starboard_msg_id',
+            'guild_id',
+            'emoji',
+            'starboard_channel_id',
+        ),
+        ('original_msg_id',),
+        ('starboard_msg_id', 'guild_id', 'starboard_channel_id'),
+        f"""
+        CREATE TABLE {{name}} (
+            original_msg_id INTEGER {_integer('original_msg_id')},
+            starboard_msg_id INTEGER {_integer_or_null('starboard_msg_id')},
+            guild_id INTEGER {_integer_or_null('guild_id')},
+            emoji TEXT,
+            starboard_channel_id INTEGER {_integer_or_null('starboard_channel_id')},
+            PRIMARY KEY (original_msg_id, emoji)
+        )
+        """,
+    ),
+    _Rebuild(
+        'starboard_settings_v1',
+        ('guild_id', 'follow_deletes'),
+        ('guild_id',),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER PRIMARY KEY {_integer('guild_id')},
+            follow_deletes INTEGER NOT NULL
+        )
+        """,
+    ),
+    _Rebuild(
+        'access_settings',
+        ('guild_id', 'settings'),
+        ('guild_id',),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER PRIMARY KEY {_integer('guild_id')},
+            settings TEXT NOT NULL
+        )
+        """,
+    ),
+    _Rebuild(
+        'bot_role',
+        ('guild_id', 'role_key', 'role_id'),
+        ('guild_id', 'role_id'),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER NOT NULL {_integer('guild_id')},
+            role_key TEXT NOT NULL,
+            role_id INTEGER NOT NULL {_integer('role_id')},
+            PRIMARY KEY (guild_id, role_key)
+        )
+        """,
+    ),
+    _Rebuild(
+        'rank_update',
+        ('guild_id', 'contest_id', 'claimed_at'),
+        ('guild_id',),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            guild_id INTEGER NOT NULL {_integer('guild_id')},
+            contest_id INTEGER NOT NULL,
+            claimed_at REAL NOT NULL,
+            PRIMARY KEY (contest_id, guild_id)
+        )
+        """,
+    ),
+    _Rebuild(
+        'trust_referral',
+        ('id', 'guild_id', 'referrer_id', 'target_id', 'referred_at'),
+        ('guild_id', 'referrer_id', 'target_id'),
+        (),
+        f"""
+        CREATE TABLE {{name}} (
+            id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL {_integer('guild_id')},
+            referrer_id INTEGER NOT NULL {_integer('referrer_id')},
+            target_id INTEGER NOT NULL {_integer('target_id')},
+            referred_at REAL NOT NULL
+        )
+        """,
+    ),
+)
+
+_INT64 = range(-(2**63), 2**63)
+
+
+def _clean_id(value: Any) -> int | None:
+    """``value`` as a Discord ID, or None if it isn't one: an integer, or the
+    text of one written plainly, so not ' 1', '01', '+1' or '1.0'.
+    """
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str):
+        try:
+            number = int(value)
+        except ValueError:
+            return None
+        if str(number) != value:
+            return None
+    else:
+        return None
+    return number if number in _INT64 else None
+
+
+class UnreadableAccessSettings(Exception):
+    """A server's access settings whose server can't be read: migration 11
+    refuses it rather than drop that server's limits without a word.
+    """
+
+
+async def _store_discord_ids_as_integers(db: Database) -> None:
+    """Every Discord ID as an integer, in every table: until now most were
+    text, and a member's ID read back as text never equalled one from Discord.
+
+    Each table is made again with the same columns, keys and indexes, its IDs
+    INTEGER and checked to be integers. A row whose ID isn't one is logged and
+    left out, with the members of a rated vc left out; a server's access
+    settings stop the upgrade instead, so that no server loses its limits.
+
+    The triggers that refuse a second ongoing rated vc name both of its
+    tables, so they are dropped first and made again last, as they were.
+    """
+    tables = [rebuild.table for rebuild in _REBUILDS]
+    marks = ', '.join('?' for _ in tables)
+    triggers = await db.fetchall(
+        f"SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+        f' AND tbl_name IN ({marks}) ORDER BY name',
+        tables,
+    )
+    sequences: dict[str, int] = {}
+    if await _has_table(db, 'sqlite_sequence'):
+        for name, seq in await db.fetchall(
+            f'SELECT name, seq FROM sqlite_sequence WHERE name IN ({marks})', tables
+        ):
+            sequences[name] = seq
+    for name, _ in triggers:
+        await db.execute(f'DROP TRIGGER IF EXISTS "{name}"')
+
+    left_out_vcs: set[int] = set()
+    for rebuild in _REBUILDS:
+        await _rebuild(db, rebuild, left_out_vcs)
+
+    for _, sql in triggers:
+        await db.execute(sql)
+    for name, seq in sequences.items():
+        highest = await db.fetchval(f'SELECT MAX(id) AS highest FROM "{name}"')
+        await db.execute(
+            'DELETE FROM sqlite_sequence WHERE name IN (?, ?)', (name, f'{name}_new')
+        )
+        await db.execute(
+            'INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)',
+            (name, max(seq, highest or 0)),
+        )
+
+
+async def _rebuild(db: Database, rebuild: _Rebuild, left_out_vcs: set[int]) -> None:
+    table = rebuild.table
+    new = f'{table}_new'
+    indexes = await db.fetchall(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?"
+        ' AND sql IS NOT NULL ORDER BY name',
+        (table,),
+    )
+    rows = await db.fetchall(
+        f'SELECT rowid AS rid, {", ".join(rebuild.columns)} FROM "{table}"'
+    )
+    kept: list[list[Any]] = []
+    for rid, *values in rows:
+        row = dict(zip(rebuild.columns, values, strict=True))
+        problem = _unreadable_id(rebuild, row)
+        if (
+            problem is None
+            and table == 'rated_vc_users'
+            and row['vc_id'] in left_out_vcs
+        ):
+            problem = f'its rated vc {row["vc_id"]} was left out'
+        if problem is not None:
+            if table == 'access_settings':
+                raise UnreadableAccessSettings(
+                    f'Row {rid} of access_settings has {problem}, so its server'
+                    ' is unknown. Fix that row or delete it, then start the bot'
+                    ' again: this migration changed nothing.'
+                )
+            if table == 'rated_vcs':
+                left_out_vcs.add(row['id'])
+            logger.warning(
+                'Migration 11 left out row %d of %s: %s', rid, table, problem
+            )
+            continue
+        for column in rebuild.ids + rebuild.nullable_ids:
+            if row[column] is not None:
+                row[column] = _clean_id(row[column])
+        kept.append([row[column] for column in rebuild.columns])
+
+    await db.execute(f'DROP TABLE IF EXISTS "{new}"')
+    await db.execute(rebuild.create.format(name=f'"{new}"'))
+    marks = ', '.join('?' for _ in rebuild.columns)
+    await db.executemany(
+        f'INSERT INTO "{new}" ({", ".join(rebuild.columns)}) VALUES ({marks})',
+        kept,
+    )
+    await db.execute(f'DROP TABLE "{table}"')
+    await db.execute(f'ALTER TABLE "{new}" RENAME TO "{table}"')
+    for (sql,) in indexes:
+        await db.execute(sql)
+    if len(kept) < len(rows):
+        logger.warning(
+            'Migration 11 kept %d of the %d rows of %s',
+            len(kept),
+            len(rows),
+            table,
+        )
+
+
+def _unreadable_id(rebuild: _Rebuild, row: dict[str, Any]) -> str | None:
+    """Why ``row`` can't keep its IDs, or None if it can."""
+    for column in rebuild.ids + rebuild.nullable_ids:
+        value = row[column]
+        if value is None and column in rebuild.nullable_ids:
+            continue
+        if _clean_id(value) is None:
+            return f'{column} {value!r}, which is not a Discord ID'
+    return None
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 'adopt the schema', _adopt_the_schema),
     Migration(2, 'drop the old starboard tables', _drop_the_old_starboard_tables),
@@ -574,4 +1039,5 @@ MIGRATIONS: tuple[Migration, ...] = (
         _keep_when_members_left_rated_vcs,
     ),
     Migration(10, 'keep who referred whom', _keep_who_referred_whom),
+    Migration(11, 'store discord ids as integers', _store_discord_ids_as_integers),
 )

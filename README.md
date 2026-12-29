@@ -1004,11 +1004,17 @@ The rules fail closed:
   log names the server. A stored limit that can't be read switches its command
   off, and a staff role that can't be read gives its level to nobody.
 - If the bot can't read the access settings at all when it starts, such as
-  when a row of the `access_settings` table in `user.db` has a guild ID that
-  isn't one, every server refuses every command but `/access`, `/help` and
+  when a row of the `access_settings` table in `user.db` holds settings that
+  aren't text, every server refuses every command but `/access`, `/help` and
   the bot owner's, and no server's settings can be changed, so that nothing
   is written over settings that were never read. The log says why: the bot
   owner fixes or deletes the bad row in `user.db`, then restarts the bot.
+- A row whose guild ID isn't one, which only editing `user.db` by hand makes,
+  stops the bot as it upgrades a database from before Discord IDs were stored
+  as integers, before that step changes anything. The error names the row:
+  the bot owner fixes or deletes it, then starts the bot again, which finishes
+  the upgrade. The copy made before the upgrade (see §6) has the file as it
+  was.
 - Under `--nodb`, the settings are kept in memory and lost when the bot stops;
   `/access` says so.
 
@@ -1193,7 +1199,11 @@ and keeps those of the 3 days before; older ones are deleted.
   linked with `/link codeforces` too), duels, reminder settings, starboards
   and each server's access settings (its bot channels, staff channel and
   limits). Before each upgrade of its database the bot copies it to
-  `user.db.v<N>.bak`, next to it.
+  `user.db.v<N>.bak`, next to it. The upgrade that stores Discord IDs as
+  integers leaves out a row whose ID isn't one, which only editing the file by
+  hand makes, and logs it; the copy made before that upgrade still has it. A
+  server's access settings are the exception: such a row stops the upgrade
+  instead (see §3).
 - `db/kcpc.db`: each server's KCPC settings, the workshops and contests the
   bot has read (and the contests and times the bot owner has set), members'
   AtCoder links and the links waiting to be verified, the ratings last read for

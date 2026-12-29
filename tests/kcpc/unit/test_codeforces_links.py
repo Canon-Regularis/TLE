@@ -158,7 +158,7 @@ class TestGuildHandles:
         ]
 
         # TLE marks a member who left inactive.
-        await user_db.set_inactive([(str(GUILD_ID), str(OTHER_MEMBER_ID))])
+        await user_db.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
         assert await guild_handles(bot, GUILD_ID) == [(MEMBER_ID, HANDLE)]
 
     async def test_a_guild_without_handles_has_none(self, bot: MagicMock) -> None:
@@ -175,7 +175,7 @@ class TestHandleHolder:
 
         # TLE marks a member who left inactive, but keeps their handle and won't
         # link it to anyone else.
-        await user_db.set_inactive([(str(GUILD_ID), str(OTHER_MEMBER_ID))])
+        await user_db.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
         assert await handle_holder(bot, GUILD_ID, 'FAKE_CODER') == OTHER_MEMBER_ID
         with pytest.raises(UniqueConstraintFailed):
             await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)

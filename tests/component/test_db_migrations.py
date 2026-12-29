@@ -90,6 +90,63 @@ def contents(path: Path) -> dict[str, list[tuple[Any, ...]]]:
         }
 
 
+# The Discord IDs of each table: integers from migration 11 on.
+DISCORD_IDS = {
+    'user_handle': ('user_id', 'guild_id'),
+    'challenge': ('user_id', 'guild_id'),
+    'user_challenge': ('user_id',),
+    'reminder': ('guild_id', 'channel_id', 'role_id'),
+    'rankup': ('guild_id', 'channel_id'),
+    'auto_role_update': ('guild_id',),
+    'rated_vcs': ('guild_id', 'standings_message_id', 'results_channel_id'),
+    'rated_vc_users': ('user_id',),
+    'rated_vc_settings': ('guild_id', 'channel_id'),
+    'starboard_config_v1': ('guild_id', 'channel_id'),
+    'starboard_emoji_v1': ('guild_id',),
+    'starboard_message_v1': (
+        'original_msg_id',
+        'starboard_msg_id',
+        'guild_id',
+        'starboard_channel_id',
+    ),
+    'starboard_settings_v1': ('guild_id',),
+    'access_settings': ('guild_id',),
+    'bot_role': ('guild_id', 'role_id'),
+    'rank_update': ('guild_id',),
+    'trust_referral': ('guild_id', 'referrer_id', 'target_id'),
+    'duelist': ('user_id',),
+    'duel': ('challenger', 'challengee', 'draw_offered_by', 'guild_id'),
+}
+
+
+def column_names(path: Path, table: str) -> list[str]:
+    with closing(sqlite3.connect(path)) as conn:
+        return [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+
+
+def with_integer_ids(
+    path: Path, rows: dict[str, list[tuple[Any, ...]]]
+) -> dict[str, list[tuple[Any, ...]]]:
+    """``rows`` of the file at ``path``, its tables by name, with each Discord
+    ID that is text made the integer it holds.
+    """
+    converted = {}
+    for table, table_rows in rows.items():
+        ids = DISCORD_IDS.get(table, ())
+        places = [n for n, name in enumerate(column_names(path, table)) if name in ids]
+        converted[table] = sorted(
+            (
+                tuple(
+                    int(value) if n in places and isinstance(value, str) else value
+                    for n, value in enumerate(row)
+                )
+                for row in table_rows
+            ),
+            key=repr,
+        )
+    return converted
+
+
 def version_of(path: Path) -> int:
     with closing(sqlite3.connect(path)) as conn:
         return conn.execute('SELECT MAX(version) FROM schema_version').fetchone()[0]
@@ -167,12 +224,12 @@ async def test_every_cache_db_opens_with_the_same_schema(
 async def test_a_user_db_from_before_versions_keeps_its_data(tmp_path: Path) -> None:
     path = tmp_path / 'user.db'
     load(USER_DB_BEFORE_VERSIONS, path)
-    before = contents(path)
+    before = with_integer_ids(path, contents(path))
 
     await open_and_close(UserDbConn(str(path)))
 
     # The tables the migrations added are empty, but for when rank updates
-    # were first recorded.
+    # were first recorded; the IDs are integers.
     after = contents(path)
     started = after.pop('rank_update_start')
     assert after == {**before, 'bot_role': [], 'rank_update': [], 'trust_referral': []}
@@ -286,14 +343,14 @@ async def test_reposts_made_before_their_channel_was_kept_stay(tmp_path: Path) -
             'CREATE TABLE starboard_message_v1 (original_msg_id TEXT, '
             'starboard_msg_id TEXT, guild_id TEXT, emoji TEXT, '
             'PRIMARY KEY (original_msg_id, emoji));'
-            "INSERT INTO starboard_message_v1 VALUES ('11', '12', 'guild1', 'star');"
+            "INSERT INTO starboard_message_v1 VALUES ('11', '12', '100', 'star');"
         )
 
     db = UserDbConn(str(path))
     await db.connect()
     try:
         assert await db.get_starboard_reposts(11) == [('star', 12, None)]
-        await db.add_starboard_message('21', '22', 'guild1', 'star', '23')
+        await db.add_starboard_message(21, 22, 100, 'star', 23)
         assert await db.get_starboard_reposts(21) == [('star', 22, 23)]
     finally:
         await db.close()
@@ -348,6 +405,14 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
 
 # A failed migration leaves the file as it was
 
+# Migration 11 on a file with TEXT_ID_ROWS: the version read (2) and the table;
+# the triggers and sequences read (3), the 3 triggers dropped; for each of the
+# 17 tables its indexes and rows read, the new one dropped if there, made and
+# filled, the old one dropped and the new renamed (7); the 9 indexes made
+# again; the 3 triggers made again; the 2 sequences read, cleared and set (3
+# each); the version row.
+MIGRATION_11_STATEMENTS = 3 + 3 + 3 + 17 * 7 + 9 + 3 + 2 * 3 + 1
+
 
 @pytest.mark.parametrize(
     ('make', 'migrations', 'statements'),
@@ -372,6 +437,12 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         ('at version 7', user_migrations.MIGRATIONS[:8], 14),
         # The same, with when members left rated vcs.
         ('at version 8', user_migrations.MIGRATIONS[:9], 6),
+        # The table of referrals, and its 2 indexes.
+        ('at version 9', user_migrations.MIGRATIONS[:10], 7),
+        # The triggers and sequences read, then each of the 17 tables made
+        # again (see MIGRATION_11_STATEMENTS), and the triggers and sequences
+        # made again.
+        ('at version 10', user_migrations.MIGRATIONS[:11], MIGRATION_11_STATEMENTS),
     ],
     ids=[
         '1 on an old file',
@@ -384,6 +455,8 @@ async def test_a_cache_db_is_never_copied(tmp_path: Path) -> None:
         '7',
         '8',
         '9',
+        '10',
+        '11',
     ],
 )
 async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
@@ -393,7 +466,10 @@ async def test_a_failed_user_db_migration_leaves_the_file_as_it_was(
     if make.startswith('at version'):
         load(USER_DB_BEFORE_V1_STARBOARDS, path)
         db = await bare(path)
-        await migrate(db, user_migrations.MIGRATIONS[: int(make[-1])])
+        done = int(make.split()[-1])
+        await migrate(db, user_migrations.MIGRATIONS[:done])
+        if done == 10:
+            await fill_text_ids(db)
     else:
         make_user_db(make, path)
         db = await bare(path)
@@ -506,9 +582,9 @@ async def test_members_of_rated_vcs_before_have_not_left(tmp_path: Path) -> None
         await migrate(db, user_migrations.MIGRATIONS[:8])
         await db.execute(
             'INSERT INTO rated_vcs (contest_id, start_time, finish_time, status,'
-            " guild_id) VALUES (1, 0, 1, 0, 'g')"
+            " guild_id) VALUES (1, 0, 1, 0, '100')"
         )
-        await db.execute("INSERT INTO rated_vc_users (vc_id, user_id) VALUES (1, 'u')")
+        await db.execute("INSERT INTO rated_vc_users (vc_id, user_id) VALUES (1, '5')")
     finally:
         await db.close()
 
@@ -522,7 +598,7 @@ async def test_members_of_rated_vcs_before_have_not_left(tmp_path: Path) -> None
 
     with closing(sqlite3.connect(path)) as conn:
         members = conn.execute('SELECT user_id, left_at FROM rated_vc_users').fetchall()
-    assert members == [('u', None)]
+    assert members == [(5, None)]
 
 
 async def test_referrals_are_kept_from_migration_10(tmp_path: Path) -> None:
@@ -555,8 +631,322 @@ async def test_referrals_are_kept_from_migration_10(tmp_path: Path) -> None:
                 "AND type = 'index'"
             )
         }
-    assert rows == [('1', '2', '3', 4.0)]
+    assert rows == [(1, 2, 3, 4.0)]
     assert indexes == {'ix_trust_referral_referrer', 'ix_trust_referral_target'}
+
+
+# Migration 11: every Discord ID an integer
+
+# A row of each table with its IDs as text, as files kept them before
+# migration 11, in the order of the table's columns; NULL where it may be.
+TEXT_ID_ROWS: dict[str, list[tuple[Any, ...]]] = {
+    'user_handle': [('11', '100', 'alice', 1), ('12', '100', 'bob', 0)],
+    'challenge': [
+        (7, '11', 10.0, None, 'A', 1, 'A', 5, 0, 100, 'alice'),
+        (8, '12', 11.0, 12.0, 'B', 1, 'B', 5, 1, None, None),
+    ],
+    'user_challenge': [('11', 7, 10.0, 5, 1, 0)],
+    'reminder': [('100', '300', '400', '[10]'), ('101', None, None, '[]')],
+    'rankup': [('100', '301'), ('101', None)],
+    'auto_role_update': [('100',)],
+    'rated_vcs': [
+        (3, 1, 0.0, 1.0, 1, '100', 2, '500', '302', '[]'),
+        (4, 2, 0.0, 1.0, 0, None, None, None, None, None),
+    ],
+    'rated_vc_users': [(3, '11', 1500, None), (4, '12', None, 5.0)],
+    'rated_vc_settings': [('100', '302'), ('101', None)],
+    'starboard_config_v1': [('100', 'star', '200'), ('101', 'heart', None)],
+    'starboard_emoji_v1': [('100', 'star', 3, 1193046)],
+    'starboard_message_v1': [
+        ('21', '22', '100', 'star', '200'),
+        ('23', None, None, 'star', None),
+    ],
+    'starboard_settings_v1': [('100', 1)],
+    'access_settings': [('100', '{}')],
+    'bot_role': [('100', 'duel', '600')],
+    'rank_update': [('100', 1, 5.0)],
+    'trust_referral': [(1, '100', '11', '12', 5.0)],
+}
+
+
+async def fill_text_ids(db: Database, rows: Any = None) -> None:
+    """``rows`` (TEXT_ID_ROWS unless given) in the file at version 10, with
+    the sequences of challenges and rated vcs ahead of their highest ids, as
+    a file whose newest rows were deleted has them.
+    """
+    for table, table_rows in (TEXT_ID_ROWS if rows is None else rows).items():
+        for row in table_rows:
+            marks = ', '.join('?' for _ in row)
+            await db.execute(f'INSERT INTO "{table}" VALUES ({marks})', row)
+    await db.execute("UPDATE sqlite_sequence SET seq = 40 WHERE name = 'challenge'")
+    await db.execute("UPDATE sqlite_sequence SET seq = 9 WHERE name = 'rated_vcs'")
+
+
+async def at_version_10(path: Path, rows: Any = None) -> None:
+    """A file at version 10 at ``path``, with ``rows`` (TEXT_ID_ROWS unless
+    given).
+    """
+    db = await bare(path)
+    try:
+        await migrate(db, user_migrations.MIGRATIONS[:10])
+        await fill_text_ids(db, rows)
+    finally:
+        await db.close()
+
+
+def kinds_of_ids(path: Path) -> set[str]:
+    """What SQLite holds the Discord IDs of every row as: 'integer', or 'null'
+    where one may be NULL.
+    """
+    with closing(sqlite3.connect(path)) as conn:
+        return {
+            kind
+            for table, ids in DISCORD_IDS.items()
+            for column in ids
+            for (kind,) in conn.execute(f'SELECT typeof({column}) FROM "{table}"')
+        }
+
+
+def triggers_indexes_and_sequences(path: Path) -> Any:
+    with closing(sqlite3.connect(path)) as conn:
+        return (
+            conn.execute(
+                'SELECT type, name, tbl_name, sql FROM sqlite_master'
+                " WHERE type IN ('index', 'trigger') ORDER BY name"
+            ).fetchall(),
+            conn.execute('SELECT * FROM sqlite_sequence ORDER BY name').fetchall(),
+        )
+
+
+async def test_every_discord_id_becomes_an_integer(tmp_path: Path) -> None:
+    path = tmp_path / 'user.db'
+    await at_version_10(path)
+    before = contents(path)
+    assert kinds_of_ids(path) == {'text', 'integer', 'null'}
+
+    await open_and_close(UserDbConn(str(path)))
+
+    # Every row kept, as it was, but for its IDs.
+    assert contents(path) == with_integer_ids(path, before)
+    assert kinds_of_ids(path) == {'integer', 'null'}
+    for table in TEXT_ID_ROWS:
+        assert len(contents(path)[table]) == len(TEXT_ID_ROWS[table]), table
+
+
+async def test_the_indexes_triggers_and_sequences_stay_as_they_were(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / 'user.db'
+    await at_version_10(path)
+    indexes, sequences = triggers_indexes_and_sequences(path)
+
+    await open_and_close(UserDbConn(str(path)))
+
+    # Those SQLite makes for a key are left out: a key of one integer column
+    # is the table's rowid now, with no index of its own.
+    named = [entry for entry in indexes if entry[3] is not None]
+    after, sequences_after = triggers_indexes_and_sequences(path)
+    assert [entry for entry in after if entry[3] is not None] == named
+    # The next challenge and rated vc get ids never given before.
+    assert sequences_after == sequences
+    assert ('challenge', 40) in sequences and ('rated_vcs', 9) in sequences
+
+
+async def test_the_rebuilt_tables_still_refuse_a_second_ongoing_rated_vc(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / 'user.db'
+    await at_version_10(path)
+    await open_and_close(UserDbConn(str(path)))
+
+    with closing(sqlite3.connect(path)) as conn:
+        # Member 12 is in the ongoing vc 4; member 11 in vc 3, finished.
+        conn.execute('INSERT INTO rated_vcs (id, contest_id, status) VALUES (5, 9, 0)')
+        busy = user_migrations.RATED_VC_BUSY
+        with pytest.raises(sqlite3.IntegrityError, match=busy):
+            conn.execute('INSERT INTO rated_vc_users (vc_id, user_id) VALUES (5, 12)')
+        conn.execute('INSERT INTO rated_vc_users (vc_id, user_id) VALUES (5, 11)')
+        with pytest.raises(sqlite3.IntegrityError, match=busy):
+            conn.execute('UPDATE rated_vc_users SET vc_id = 4 WHERE vc_id = 3')
+        with pytest.raises(sqlite3.IntegrityError, match=busy):
+            conn.execute('UPDATE rated_vcs SET status = 0 WHERE id = 3')
+        # A handle is still taken once in a server.
+        with pytest.raises(
+            sqlite3.IntegrityError, match='user_handle.guild_id, user_handle.handle'
+        ):
+            conn.execute("INSERT INTO user_handle VALUES (13, 100, 'alice', 1)")
+
+
+@pytest.mark.parametrize(
+    ('table', 'column'),
+    [(table, column) for table in ('duel', 'duelist') for column in DISCORD_IDS[table]],
+)
+async def test_the_duel_tables_keep_the_integer_ids_they_had(
+    tmp_path: Path, table: str, column: str
+) -> None:
+    # Never text, so migration 11 left them as they were.
+    path = tmp_path / 'user.db'
+    await open_and_close(UserDbConn(str(path)))
+    with closing(sqlite3.connect(path)) as conn:
+        columns = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+    assert {row[1]: row[2] for row in columns}[column] == 'INTEGER'
+
+
+@pytest.mark.parametrize(
+    ('table', 'column'),
+    [(table, column) for table in TEXT_ID_ROWS for column in DISCORD_IDS[table]],
+)
+async def test_every_discord_id_column_refuses_what_is_not_one(
+    tmp_path: Path, table: str, column: str
+) -> None:
+    path = tmp_path / 'user.db'
+    await open_and_close(UserDbConn(str(path)))
+    names = column_names(path, table)
+    with closing(sqlite3.connect(path)) as conn:
+        columns = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        assert {row[1]: row[2] for row in columns}[column] == 'INTEGER'
+        # A row it takes, but for this one ID.
+        row = list(TEXT_ID_ROWS[table][0])
+        marks = ', '.join('?' for _ in row)
+        conn.execute(f'INSERT INTO "{table}" VALUES ({marks})', row)
+        conn.execute(f'DELETE FROM "{table}"')
+        row[names.index(column)] = 'u1'
+        with pytest.raises(sqlite3.IntegrityError) as refused:
+            conn.execute(f'INSERT INTO "{table}" VALUES ({marks})', row)
+    keys = [row[1] for row in columns if row[5]]
+    if keys == [column]:  # the rowid, which holds integers alone
+        assert str(refused.value) == 'datatype mismatch'
+    else:
+        assert f'CHECK constraint failed: typeof({column})' in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    'bad',
+    ['u1', ' 11', '011', '+11', '11.0', '', '1e3', b'11', str(2**63)],
+)
+async def test_a_row_whose_id_is_not_one_is_logged_and_left_out(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad: Any
+) -> None:
+    path = tmp_path / 'user.db'
+    rows = {
+        'user_handle': [('12', '100', 'petr', 1), (bad, '100', 'tourist', 1)],
+        # A channel that may be NULL, but isn't an ID either.
+        'rankup': [('100', bad), ('101', '301')],
+    }
+    await at_version_10(path, rows)
+
+    await open_and_close(UserDbConn(str(path)))
+
+    assert contents(path)['user_handle'] == [(12, 100, 'petr', 1)]
+    assert contents(path)['rankup'] == [(101, 301)]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == 'tle.util.db.user_migrations'
+        and record.levelname == 'WARNING'
+    ]
+    assert (
+        f'Migration 11 left out row 2 of user_handle: user_id {bad!r},' in (warnings[0])
+    )
+    assert (
+        f'Migration 11 left out row 1 of rankup: channel_id {bad!r},' in (warnings[2])
+    )
+    assert len(warnings) == 4  # and how many rows each kept
+
+
+async def test_the_members_of_a_rated_vc_left_out_go_with_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / 'user.db'
+    rows = {
+        'rated_vcs': [
+            (1, 1, 0.0, 1.0, 1, 'g', None, None, None, None),
+            (2, 1, 0.0, 1.0, 1, '100', None, None, None, None),
+        ],
+        # A member of a vc that was never stored stays, as before.
+        'rated_vc_users': [
+            (1, '11', 1500, None),
+            (2, '11', 1510, None),
+            (9, '12', 1, None),
+        ],
+    }
+    await at_version_10(path, rows)
+
+    await open_and_close(UserDbConn(str(path)))
+
+    assert contents(path)['rated_vc_users'] == [
+        (2, 11, 1510, None),
+        (9, 12, 1, None),
+    ]
+    assert 'left out row 1 of rated_vc_users: its rated vc 1 was left out' in (
+        caplog.text
+    )
+
+
+async def test_access_settings_without_a_server_stop_only_migration_11(
+    tmp_path: Path,
+) -> None:
+    # Those before it are done, each in its own transaction; the copy from
+    # before the upgrade has the file as it was.
+    path = tmp_path / 'user.db'
+    load(USER_DB_BEFORE_VERSIONS, path)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("INSERT INTO access_settings VALUES ('guild', '{}')")
+        conn.commit()
+    original = (schema(path), contents(path))
+
+    with pytest.raises(MigrationError, match='Row 2 of access_settings'):
+        await open_and_close(UserDbConn(str(path)))
+
+    assert version_of(path) == 10
+    with closing(sqlite3.connect(path)) as conn:
+        kinds = conn.execute('SELECT typeof(guild_id) FROM access_settings').fetchall()
+    assert kinds == [('text',), ('text',)]
+    backup = tmp_path / 'user.db.v0.bak'
+    assert (schema(backup), contents(backup)) == original
+
+
+@pytest.mark.parametrize('bad', ['not-a-guild', None, '0100'])
+async def test_access_settings_without_a_server_stop_the_upgrade(
+    tmp_path: Path, bad: Any
+) -> None:
+    # Leaving them out would drop that server's limits without a word.
+    path = tmp_path / 'user.db'
+    await at_version_10(path, {'access_settings': [('100', '{}'), (bad, '{"v": 1}')]})
+    original = (schema(path), contents(path))
+
+    conn = UserDbConn(str(path))
+    with pytest.raises(MigrationError) as refused:
+        await conn.connect()
+
+    assert str(refused.value) == (
+        f'Migration 11 (store discord ids as integers) of {path} failed: Row 2 of'
+        f' access_settings has guild_id {bad!r}, which is not a Discord ID, so its'
+        ' server is unknown. Fix that row or delete it, then start the bot again:'
+        ' this migration changed nothing.'
+    )
+    assert conn._db is None
+    assert version_of(path) == 10
+    assert (schema(path), contents(path)) == original
+    backup = tmp_path / 'user.db.v10.bak'
+    assert (schema(backup), contents(backup)) == original
+
+
+async def test_migration_11_can_run_again(tmp_path: Path) -> None:
+    path = tmp_path / 'user.db'
+    await at_version_10(path)
+    await open_and_close(UserDbConn(str(path)))
+    done = (schema(path), contents(path), triggers_indexes_and_sequences(path))
+
+    db = await bare(path)
+    try:
+        assert user_migrations.MIGRATIONS[10].version == 11
+        async with db.transaction():
+            await user_migrations.MIGRATIONS[10].apply(db)
+    finally:
+        await db.close()
+
+    assert (schema(path), contents(path), triggers_indexes_and_sequences(path)) == done
 
 
 async def test_rated_vcs_finished_before_are_never_posted(tmp_path: Path) -> None:

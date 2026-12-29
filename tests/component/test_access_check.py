@@ -2612,8 +2612,9 @@ async def test_a_reset_never_replaces_rows_that_were_not_read(
     good = GuildAccess(frozenset({BOT_CHANNEL_ID}), STAFF_CHANNEL_ID)
     await user_db.set_access_settings(GUILD_ID, encode(good))
     await user_db.set_access_settings(OTHER_GUILD_ID, encode(good))
+    # Settings that aren't text: only a hand edit stores them.
     await user_db.database.execute(
-        "INSERT INTO access_settings (guild_id, settings) VALUES ('not-a-guild', '{}')"
+        "INSERT INTO access_settings (guild_id, settings) VALUES (1, X'7B7D')"
     )
     bot.access.use_user_db(user_db)
     await bot.access.load()
@@ -2628,9 +2629,9 @@ async def test_a_reset_never_replaces_rows_that_were_not_read(
         )
     ]
     assert rows == [
-        (str(GUILD_ID), encode(good)),
-        (str(OTHER_GUILD_ID), encode(good)),
-        ('not-a-guild', '{}'),
+        (1, b'{}'),
+        (GUILD_ID, encode(good)),
+        (OTHER_GUILD_ID, encode(good)),
     ]
     assert bot.access.guild_access(GUILD_ID).broken
 

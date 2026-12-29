@@ -142,8 +142,9 @@ class DuelistBusyError(UserDbError):
 class RatedVcBusyError(UserDbError):
     """Members already in an ongoing rated virtual contest."""
 
-    def __init__(self, user_ids: list[str]) -> None:
-        super().__init__(f'Already in a rated virtual contest: {", ".join(user_ids)}')
+    def __init__(self, user_ids: list[int]) -> None:
+        names = ', '.join(map(str, user_ids))
+        super().__init__(f'Already in a rated virtual contest: {names}')
         self.user_ids = user_ids
 
 
@@ -172,7 +173,7 @@ class Referral:
 
 
 def _referral(row: Any) -> Referral:
-    return Referral(int(row.referrer_id), int(row.target_id), float(row.referred_at))
+    return Referral(row.referrer_id, row.target_id, float(row.referred_at))
 
 
 _CF_USER_UPSERT = """
@@ -222,17 +223,6 @@ def namedtuple_factory(cursor: Any, row: tuple[Any, ...]) -> Any:
             raise ValueError(f'Column name {f!r} is not a valid identifier')
     Row = namedtuple('Row', fields)  # type: ignore[misc]  # its fields are known only at runtime
     return Row(*row)
-
-
-def _guild_id_from_text(value: object) -> int | None:
-    """Returns the guild id that value holds as str(int) text, else None."""
-    if not isinstance(value, str):
-        return None
-    try:
-        guild_id = int(value)
-    except ValueError:
-        return None
-    return guild_id if str(guild_id) == value else None
 
 
 class _NamedRowDatabase(Database):
@@ -582,7 +572,7 @@ class UserDbConn:
             WHERE UPPER(handle) = UPPER(?) AND guild_id = ?
         """
         res = await self.database.fetchone(query, (handle, guild_id))
-        return int(res[0]) if res else None
+        return res[0] if res else None
 
     async def remove_handle(self, handle: str, guild_id: int) -> int:
         # The rows are found by a SELECT: as a DELETE's own WHERE, SQLite
@@ -605,7 +595,7 @@ class UserDbConn:
             WHERE guild_id = ? AND active = 1
         """
         res = await self.database.fetchall(query, (guild_id,))
-        return [(int(user_id), handle) for user_id, handle in res]
+        return [(user_id, handle) for user_id, handle in res]
 
     async def get_handles_anywhere(self, user_id: int) -> list[str]:
         """The member's handles in every server, linked now or before they
@@ -635,7 +625,7 @@ class UserDbConn:
         """
         found: dict[int, cf.User] = {}
         for row in await self.database.fetchall(query, (guild_id,)):
-            user_id = int(row.user_id)
+            user_id = row.user_id
             if user_id in found and row.handle != row.stored:
                 continue  # a row of another case; the exact one wins
             user = cf.User._make(row[2:])
@@ -672,13 +662,13 @@ class UserDbConn:
         await self.database.execute(query, (guild_id,))
 
     async def get_starboard_entry(
-        self, guild_id: int | str, emoji: str
+        self, guild_id: int, emoji: str
     ) -> tuple[int, int, int] | None:
         async with self.transaction():  # both reads see the same data
             return await self._get_starboard_entry(guild_id, emoji)
 
     async def _get_starboard_entry(
-        self, guild_id: int | str, emoji: str
+        self, guild_id: int, emoji: str
     ) -> tuple[int, int, int] | None:
         cfg = await self.database.fetchone(
             """
@@ -700,10 +690,10 @@ class UserDbConn:
             # A channel was set for an emoji that was never added, or was
             # deleted: nothing to repost with.
             return None
-        return (int(cfg[0]), int(emo[0]), int(emo[1]))
+        return (cfg[0], int(emo[0]), int(emo[1]))
 
     async def add_starboard_emoji(
-        self, guild_id: int | str, emoji: str, threshold: int, color: int
+        self, guild_id: int, emoji: str, threshold: int, color: int
     ) -> int:
         query = """
             INSERT INTO starboard_emoji_v1 (guild_id, emoji, threshold, color)
@@ -714,7 +704,7 @@ class UserDbConn:
         result = await self.database.execute(query, (guild_id, emoji, threshold, color))
         return result.rowcount
 
-    async def delete_starboard_emoji(self, guild_id: int | str, emoji: str) -> bool:
+    async def delete_starboard_emoji(self, guild_id: int, emoji: str) -> bool:
         """Delete the emoji and its channel, together; whether there was
         either.
         """
@@ -730,7 +720,7 @@ class UserDbConn:
             return bool(removed.rowcount or cleared.rowcount)
 
     async def update_starboard_threshold(
-        self, guild_id: int | str, emoji: str, threshold: int
+        self, guild_id: int, emoji: str, threshold: int
     ) -> int:
         result = await self.database.execute(
             """
@@ -743,7 +733,7 @@ class UserDbConn:
         return result.rowcount
 
     async def update_starboard_color(
-        self, guild_id: int | str, emoji: str, color: int
+        self, guild_id: int, emoji: str, color: int
     ) -> int:
         result = await self.database.execute(
             """
@@ -756,7 +746,7 @@ class UserDbConn:
         return result.rowcount
 
     async def set_starboard_channel(
-        self, guild_id: int | str, emoji: str, channel_id: int | str
+        self, guild_id: int, emoji: str, channel_id: int
     ) -> int:
         query = """
             INSERT INTO starboard_config_v1 (guild_id, emoji, channel_id)
@@ -767,7 +757,7 @@ class UserDbConn:
         result = await self.database.execute(query, (guild_id, emoji, channel_id))
         return result.rowcount
 
-    async def clear_starboard_channel(self, guild_id: int | str, emoji: str) -> int:
+    async def clear_starboard_channel(self, guild_id: int, emoji: str) -> int:
         result = await self.database.execute(
             """
             DELETE FROM starboard_config_v1
@@ -779,11 +769,11 @@ class UserDbConn:
 
     async def add_starboard_message(
         self,
-        original_msg_id: int | str,
-        starboard_msg_id: int | str,
-        guild_id: int | str,
+        original_msg_id: int,
+        starboard_msg_id: int,
+        guild_id: int,
         emoji: str,
-        starboard_channel_id: int | str | None = None,
+        starboard_channel_id: int | None = None,
     ) -> None:
         await self.database.execute(
             """
@@ -810,10 +800,7 @@ class UserDbConn:
             """,
             (original_msg_id,),
         )
-        return [
-            (emoji, int(repost), None if channel is None else int(channel))
-            for emoji, repost, channel in rows
-        ]
+        return [(emoji, repost, channel) for emoji, repost, channel in rows]
 
     async def get_starboard_emojis(self, guild_id: int) -> list[str]:
         """The server's starboard emojis: those added, and those with a channel."""
@@ -839,7 +826,7 @@ class UserDbConn:
             """,
             (starboard_msg_id,),
         )
-        return None if row is None else (int(row[0]), row[1])
+        return None if row is None else (row[0], row[1])
 
     async def get_starboard_follow_deletes(self, guild_id: int) -> bool:
         """Whether deleting a message in the server deletes its reposts."""
@@ -861,7 +848,7 @@ class UserDbConn:
         )
 
     async def check_exists_starboard_message(
-        self, original_msg_id: int | str, emoji: str
+        self, original_msg_id: int, emoji: str
     ) -> bool:
         row = await self.database.fetchone(
             """
@@ -876,9 +863,9 @@ class UserDbConn:
     async def remove_starboard_message(
         self,
         *,
-        original_msg_id: int | str | None = None,
+        original_msg_id: int | None = None,
         emoji: str | None = None,
-        starboard_msg_id: int | str | None = None,
+        starboard_msg_id: int | None = None,
     ) -> int:
         if original_msg_id is not None and emoji is not None:
             result = await self.database.execute(
@@ -1294,7 +1281,7 @@ class UserDbConn:
             SELECT d.user_id, d.rating, h.handle
             FROM duelist AS d
             LEFT JOIN user_handle AS h
-                ON h.user_id = CAST(d.user_id AS TEXT) AND h.guild_id = ?
+                ON h.user_id = d.user_id AND h.guild_id = ?
             WHERE EXISTS (
                 SELECT 1 FROM duel
                 WHERE status = ? AND (challenger = d.user_id OR challengee = d.user_id)
@@ -1317,7 +1304,7 @@ class UserDbConn:
     async def get_rankup_channel(self, guild_id: int) -> int | None:
         query = 'SELECT channel_id FROM rankup WHERE guild_id = ?'
         channel_id = await self.database.fetchone(query, (guild_id,))
-        return int(channel_id[0]) if channel_id else None
+        return channel_id[0] if channel_id else None
 
     async def set_rankup_channel(self, guild_id: int, channel_id: int) -> None:
         query = """
@@ -1340,9 +1327,7 @@ class UserDbConn:
             VALUES (?, ?, ?)
             ON CONFLICT (contest_id, guild_id) DO NOTHING
         """
-        result = await self.database.execute(
-            query, (str(guild_id), contest_id, time.time())
-        )
+        result = await self.database.execute(query, (guild_id, contest_id, time.time()))
         return result.rowcount == 1
 
     async def rank_update_claims(self, contest_id: int) -> set[int]:
@@ -1351,7 +1336,7 @@ class UserDbConn:
         """
         query = 'SELECT guild_id FROM rank_update WHERE contest_id = ?'
         rows = await self.database.fetchall(query, (contest_id,))
-        return {int(row.guild_id) for row in rows}
+        return {row.guild_id for row in rows}
 
     async def rank_update_start(self) -> float:
         """When rank updates were first recorded: a catch-up handles no
@@ -1404,14 +1389,14 @@ class UserDbConn:
         once (see ``too_many_inactive``) raises ``TooManyInactiveError``, and
         changes nothing.
         """
-        present = {str(member_id) for member_id in member_ids}
+        present = set(member_ids)
         async with self.transaction() as db:
             rows = await db.fetchall(
                 'SELECT user_id, active FROM user_handle WHERE guild_id = ?',
                 (guild_id,),
             )
-            active = [str(row.user_id) for row in rows if row.active == 1]
-            inactive = [str(row.user_id) for row in rows if row.active != 1]
+            active = [row.user_id for row in rows if row.active == 1]
+            inactive = [row.user_id for row in rows if row.active != 1]
             to_activate = [user_id for user_id in inactive if user_id in present]
             to_deactivate = [user_id for user_id in active if user_id not in present]
             if not force and too_many_inactive(len(to_deactivate), len(active)):
@@ -1441,8 +1426,8 @@ class UserDbConn:
         contest_id: int,
         start_time: float,
         finish_time: float,
-        guild_id: int | str,
-        user_ids: Collection[int | str],
+        guild_id: int,
+        user_ids: Collection[int],
     ) -> int:
         """Store an ongoing rated vc of the members ``user_ids``; its id.
 
@@ -1454,7 +1439,7 @@ class UserDbConn:
         database's own refusal (see migration 3) would undo only the member
         it refused.
         """
-        ids = [str(user_id) for user_id in user_ids]
+        ids = list(user_ids)
         if not ids:
             raise ValueError('A rated vc needs members')
         if len(set(ids)) != len(ids):
@@ -1503,7 +1488,7 @@ class UserDbConn:
         query = 'SELECT user_id, left_at FROM rated_vc_users WHERE vc_id = ? '
         return await self.database.fetchall(query, (vc_id,))
 
-    async def get_rated_vc_user_ids(self, vc_id: int) -> list[str]:
+    async def get_rated_vc_user_ids(self, vc_id: int) -> list[int]:
         query = 'SELECT user_id FROM rated_vc_users WHERE vc_id = ? '
         users = await self.database.fetchall(query, (vc_id,))
         return [user.user_id for user in users]
@@ -1536,7 +1521,7 @@ class UserDbConn:
             WHERE id = ?
         """
         await self.database.execute(
-            query, (ResultsPost.STARTED, str(channel_id), parts, vc_id)
+            query, (ResultsPost.STARTED, channel_id, parts, vc_id)
         )
 
     async def set_rated_vc_results_post(self, vc_id: int, state: ResultsPost) -> None:
@@ -1545,7 +1530,7 @@ class UserDbConn:
 
     async def set_rated_vc_standings_message(self, vc_id: int, message_id: int) -> None:
         query = 'UPDATE rated_vcs SET standings_message_id = ? WHERE id = ?'
-        await self.database.execute(query, (str(message_id), vc_id))
+        await self.database.execute(query, (message_id, vc_id))
 
     async def get_rated_vc_results(self, vc_id: int) -> list[Any]:
         """Each rated member of rated vc ``vc_id``, by id: their handle in its
@@ -1573,7 +1558,7 @@ class UserDbConn:
         """
         return await self.database.fetchall(query, (vc_id,))
 
-    async def update_vc_rating(self, vc_id: int, user_id: str, rating: int) -> None:
+    async def update_vc_rating(self, vc_id: int, user_id: int, rating: int) -> None:
         query = """
             INSERT INTO rated_vc_users (vc_id, user_id, rating)
             VALUES (?, ?, ?)
@@ -1584,11 +1569,11 @@ class UserDbConn:
     async def record_rated_vc_results(
         self,
         vc_id: int,
-        deltas: Mapping[str, int | None],
+        deltas: Mapping[int, int | None],
         *,
         post: bool = True,
         finished_at: float | None = None,
-    ) -> dict[str, tuple[int, int]]:
+    ) -> dict[int, tuple[int, int]]:
         """Finish rated vc ``vc_id``, in one transaction: each member in
         ``deltas`` gets their new rating, those whose delta is None, who didn't
         take part, are removed from it, and it is marked finished, with its
@@ -1610,8 +1595,8 @@ class UserDbConn:
             UPDATE rated_vc_users SET rating = ?
             WHERE vc_id = ? AND user_id = ? AND rating IS NULL
         """
-        changes: dict[str, tuple[int, int]] = {}
-        removed: list[tuple[int, str]] = []
+        changes: dict[int, tuple[int, int]] = {}
+        removed: list[tuple[int, int]] = []
         async with self.transaction() as db:
             vc = await db.fetchone(
                 'SELECT status FROM rated_vcs WHERE id = ?', (vc_id,)
@@ -1667,23 +1652,23 @@ class UserDbConn:
         """
         rows = await self.database.fetchall(query, (guild_id,))
         return [
-            (int(row.user_id), row.handle, row.rating)
+            (row.user_id, row.handle, row.rating)
             for row in rows
             if row.rating is not None
         ]
 
     @overload
     async def get_vc_rating(
-        self, user_id: int | str | None, default_if_not_exist: Literal[True] = True
+        self, user_id: int | None, default_if_not_exist: Literal[True] = True
     ) -> int: ...
 
     @overload
     async def get_vc_rating(
-        self, user_id: int | str | None, default_if_not_exist: bool
+        self, user_id: int | None, default_if_not_exist: bool
     ) -> int | None: ...
 
     async def get_vc_rating(
-        self, user_id: int | str | None, default_if_not_exist: bool = True
+        self, user_id: int | None, default_if_not_exist: bool = True
     ) -> int | None:
         """The member's latest rated VC rating. With none, or no member (None),
         the starting rating, or None if ``default_if_not_exist`` is False.
@@ -1703,7 +1688,7 @@ class UserDbConn:
             return None
         return int(rating)
 
-    async def get_vc_rating_history(self, user_id: int | str) -> list[Any]:
+    async def get_vc_rating_history(self, user_id: int) -> list[Any]:
         """Return [vc_id, rating]."""
         query = """
             SELECT
@@ -1724,9 +1709,9 @@ class UserDbConn:
     async def get_rated_vc_channel(self, guild_id: int) -> int | None:
         query = 'SELECT channel_id FROM rated_vc_settings WHERE guild_id = ?'
         channel_id = await self.database.fetchone(query, (guild_id,))
-        return int(channel_id[0]) if channel_id else None
+        return channel_id[0] if channel_id else None
 
-    async def leave_ongoing_rated_vc(self, user_id: str, guild_id: int | str) -> int:
+    async def leave_ongoing_rated_vc(self, user_id: int, guild_id: int) -> int:
         """Remove the member from the ongoing rated vc they are in, if it is
         one of the server ``guild_id``; 0 if they are in none of its.
         """
@@ -1737,11 +1722,11 @@ class UserDbConn:
             )
         """
         result = await self.database.execute(
-            query, (user_id, RatedVC.ONGOING, str(guild_id))
+            query, (user_id, RatedVC.ONGOING, guild_id)
         )
         return result.rowcount
 
-    async def get_ongoing_rated_vc_of(self, user_id: str) -> Any:
+    async def get_ongoing_rated_vc_of(self, user_id: int) -> Any:
         """The ongoing rated vc the member is in, in any server, or None. A
         member is in one at most (see migration 3).
         """
@@ -1752,7 +1737,7 @@ class UserDbConn:
         return await self.database.fetchone(query, (user_id, RatedVC.ONGOING))
 
     async def leave_rated_vc(
-        self, vc_id: int, user_id: str, *, now: float
+        self, vc_id: int, user_id: int, *, now: float
     ) -> RatedVcLeave:
         """The member leaves the ongoing rated vc ``vc_id`` at ``now``: before
         its first standings, taken out, so that it doesn't rate them; after,
@@ -1818,7 +1803,7 @@ class UserDbConn:
         async with self.transaction() as db:
             if cap is not None:
                 row = await db.fetchone(
-                    count_query, (str(guild_id), str(referrer_id), since, cap)
+                    count_query, (guild_id, referrer_id, since, cap)
                 )
                 assert row is not None, 'COUNT always gives a row'
                 if row.n >= cap:
@@ -1826,7 +1811,7 @@ class UserDbConn:
                     # turns 24 hours old.
                     return ReferralClaim(None, float(row.oldest) + REFERRAL_WINDOW)
             result = await db.execute(
-                insert_query, (str(guild_id), str(referrer_id), str(target_id), now)
+                insert_query, (guild_id, referrer_id, target_id, now)
             )
             assert result.lastrowid is not None
             return ReferralClaim(result.lastrowid, None)
@@ -1848,7 +1833,7 @@ class UserDbConn:
             WHERE guild_id = ? AND referrer_id = ?
             ORDER BY referred_at DESC
         """
-        rows = await self.database.fetchall(query, (str(guild_id), str(member_id)))
+        rows = await self.database.fetchall(query, (guild_id, member_id))
         return [_referral(row) for row in rows]
 
     async def referrals_of(self, guild_id: int, member_id: int) -> list[Referral]:
@@ -1860,7 +1845,7 @@ class UserDbConn:
             WHERE guild_id = ? AND target_id = ?
             ORDER BY referred_at DESC
         """
-        rows = await self.database.fetchall(query, (str(guild_id), str(member_id)))
+        rows = await self.database.fetchall(query, (guild_id, member_id))
         return [_referral(row) for row in rows]
 
     # The roles the bot gives
@@ -1868,15 +1853,15 @@ class UserDbConn:
     async def get_bot_roles(self, guild_id: int) -> dict[str, int]:
         """The roles the server ``guild_id`` chose, by ID, by purpose."""
         query = 'SELECT role_key, role_id FROM bot_role WHERE guild_id = ?'
-        rows = await self.database.fetchall(query, (str(guild_id),))
-        return {row.role_key: int(row.role_id) for row in rows}
+        rows = await self.database.fetchall(query, (guild_id,))
+        return {row.role_key: row.role_id for row in rows}
 
     async def set_bot_role(self, guild_id: int, key: str, role_id: int) -> None:
         query = """
             INSERT INTO bot_role (guild_id, role_key, role_id) VALUES (?, ?, ?)
             ON CONFLICT (guild_id, role_key) DO UPDATE SET role_id = excluded.role_id
         """
-        await self.database.execute(query, (str(guild_id), key, str(role_id)))
+        await self.database.execute(query, (guild_id, key, role_id))
 
     async def adopt_bot_role(self, guild_id: int, key: str, role_id: int) -> int:
         """Choose ``role_id`` for ``key`` unless a role is chosen already; the
@@ -1886,17 +1871,18 @@ class UserDbConn:
             await db.execute(
                 'INSERT INTO bot_role (guild_id, role_key, role_id) VALUES (?, ?, ?)'
                 ' ON CONFLICT (guild_id, role_key) DO NOTHING',
-                (str(guild_id), key, str(role_id)),
+                (guild_id, key, role_id),
             )
             row = await db.fetchone(
                 'SELECT role_id FROM bot_role WHERE guild_id = ? AND role_key = ?',
-                (str(guild_id), key),
+                (guild_id, key),
             )
-        return int(row.role_id)
+        role: int = row.role_id
+        return role
 
     async def clear_bot_role(self, guild_id: int, key: str) -> int:
         query = 'DELETE FROM bot_role WHERE guild_id = ? AND role_key = ?'
-        result = await self.database.execute(query, (str(guild_id), key))
+        result = await self.database.execute(query, (guild_id, key))
         return result.rowcount
 
     # Access settings
@@ -1906,17 +1892,17 @@ class UserDbConn:
 
         A row that set_access_settings could not have written raises ValueError
         instead of being skipped, since skipping it could drop a server's limits.
+        Its guild id is an integer (see migration 11); its settings may not be.
         """
-        query = 'SELECT guild_id, settings FROM access_settings'
+        query = 'SELECT guild_id, settings FROM access_settings ORDER BY guild_id'
         rows: list[tuple[int, str]] = []
         for guild_id, settings in await self.database.fetchall(query):
-            parsed = _guild_id_from_text(guild_id)
-            if parsed is None or not isinstance(settings, str):
+            if not isinstance(settings, str):
                 raise ValueError(
                     f'Unreadable access_settings row for guild {guild_id!r}'
                 )
-            rows.append((parsed, settings))
-        return sorted(rows)
+            rows.append((guild_id, settings))
+        return rows
 
     async def set_access_settings(self, guild_id: int, settings: str) -> None:
         """Stores a server's access settings, replacing any it had."""
@@ -1929,7 +1915,7 @@ class UserDbConn:
             INSERT INTO access_settings (guild_id, settings) VALUES (?, ?)
             ON CONFLICT (guild_id) DO UPDATE SET settings = excluded.settings
         """
-        await self.database.execute(query, (str(guild_id), settings))
+        await self.database.execute(query, (guild_id, settings))
 
     async def close(self) -> None:
         if self._db is not None:
