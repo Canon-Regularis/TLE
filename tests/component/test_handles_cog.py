@@ -256,7 +256,7 @@ def step(steps: list[str], name: str, result: object = None) -> AsyncMock:
 
 
 async def link(user_db: UserDbConn, member_id: int = MEMBER_ID) -> None:
-    await user_db.set_handle(member_id, GUILD_ID, HANDLE)
+    await user_db.handles.set_handle(member_id, GUILD_ID, HANDLE)
 
 
 # The access rules alone decide who may use each command
@@ -330,7 +330,7 @@ async def test_handle_set_types_while_it_asks_codeforces(
     await type(cog).set.callback(cog, ctx, member, HANDLE.lower())
 
     assert steps == ['typing', 'request', 'typed']
-    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
+    assert await user_db.handles.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
 
 
 async def test_handle_set_refuses_a_handle_codeforces_would_change(
@@ -348,7 +348,7 @@ async def test_handle_set_refuses_a_handle_codeforces_would_change(
         await type(cog).set.callback(cog, ctx, member, '???')
 
     asked.assert_not_awaited()
-    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) is None
+    assert await user_db.handles.get_handle(MEMBER_ID, GUILD_ID) is None
 
 
 async def test_handle_unmagic_types_while_it_asks_codeforces(
@@ -527,7 +527,7 @@ async def test_handle_rget_finds_who_linked_a_handle(
 ) -> None:
     other = make_member(ctx.guild, OTHER_MEMBER_ID)
     await link(user_db, OTHER_MEMBER_ID)
-    await user_db.cache_cf_user(codeforces_user())
+    await user_db.handles.cache_cf_user(codeforces_user())
 
     await type(cog).rget.callback(cog, ctx, HANDLE.lower())
 
@@ -584,12 +584,12 @@ async def test_handle_remove_of_the_whole_server_is_refused(
     # +server names every handle linked here: three, where one is unlinked.
     monkeypatch.setattr(cf_common, 'user_db', user_db)
     for member_id in (MEMBER_ID, OTHER_MEMBER_ID, THIRD_MEMBER_ID):
-        await user_db.set_handle(member_id, GUILD_ID, f'handle_{member_id}')
+        await user_db.handles.set_handle(member_id, GUILD_ID, f'handle_{member_id}')
 
     with pytest.raises(cf_common.HandleCountOutOfBoundsError):
         await type(cog).remove.callback(cog, ctx, '+server')
 
-    assert len(await user_db.get_handles_for_guild(GUILD_ID)) == 3
+    assert len(await user_db.handles.get_handles_for_guild(GUILD_ID)) == 3
 
 
 async def test_updatestatus_says_how_many_members_it_marked(
@@ -611,14 +611,16 @@ async def test_updatestatus_that_fails_leaves_every_handle_as_it_was(
     # Readers never see every handle inactive, as they did between the reset
     # and the updates.
     await link(user_db)
-    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'someone_who_left')
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'someone_who_left')
     ctx.guild.members = [ctx.author]
 
     async def update() -> None:
         await type(cog)._updatestatus.callback(cog, ctx)
 
     assert await fails_cleanly_at_every_statement(user_db.database, update) == 2
-    assert await user_db.get_handles_for_guild(GUILD_ID) == [(MEMBER_ID, HANDLE)]
+    assert await user_db.handles.get_handles_for_guild(GUILD_ID) == [
+        (MEMBER_ID, HANDLE)
+    ]
 
 
 # Members who join
@@ -660,7 +662,7 @@ async def test_a_member_unlinked_as_they_join_gets_no_rank_role(
     await link(user_db)
     await user_db.enable_auto_role_update(GUILD_ID)
     # Their handle goes between the status update and the lookup.
-    monkeypatch.setattr(user_db, 'get_handle', AsyncMock(return_value=None))
+    monkeypatch.setattr(user_db.handles, 'get_handle', AsyncMock(return_value=None))
     info = AsyncMock(return_value=[codeforces_user(rating=1700)])
     monkeypatch.setattr(cf.user, 'info', info)
 
@@ -909,7 +911,7 @@ async def test_handle_set_forgets_the_members_sign_ins(
 
     await type(cog).set.callback(cog, ctx, member, HANDLE.lower())
 
-    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
+    assert await user_db.handles.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
     assert signing_in.consume(started) is None
     assert signing_in.take(waiting) is None
     assert signing_in.consume(others) is not None
@@ -925,7 +927,7 @@ async def test_a_refused_handle_set_forgets_no_sign_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Another member has the handle, so nothing is set.
-    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
     started = signing_in.create(MEMBER_ID, GUILD_ID)
     monkeypatch.setattr(cf.user, 'info', AsyncMock(return_value=[codeforces_user()]))
 
@@ -946,7 +948,7 @@ async def test_handle_set_without_sign_in_set_up_still_links(
 
     await type(cog).set.callback(cog, ctx, member, HANDLE.lower())
 
-    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
+    assert await user_db.handles.get_handle(MEMBER_ID, GUILD_ID) == HANDLE
 
 
 async def test_identify_without_sign_in_set_up_says_so_plainly(
@@ -1622,7 +1624,7 @@ async def linked_members(
     members = {}
     for handle in handles:
         member = make_member(guild, next(MEMBER_IDS))
-        await user_db.set_handle(member.id, guild.id, handle)
+        await user_db.handles.set_handle(member.id, guild.id, handle)
         members[handle] = member
     return members
 
@@ -1774,7 +1776,7 @@ async def test_an_unknown_handle_is_logged_and_the_others_still_get_their_roles(
     assert members['Gone_G'].roles == []
     gone = members['Gone_G'].id
     carol = members['Carol_S'].id
-    assert await user_db.get_handle(carol, GUILD_ID) == 'Carol_New'
+    assert await user_db.handles.get_handle(carol, GUILD_ID) == 'Carol_New'
     assert records(caplog, cog) == [
         (
             logging.INFO,
@@ -2305,7 +2307,7 @@ async def test_handle_refer_refuses_a_referrer_in_purgatory(
 
     assert str(raised.value) == "You're in purgatory, so you can't refer anyone."
     target.add_roles.assert_not_awaited()
-    assert await user_db.referrals_by(GUILD_ID, MEMBER_ID) == []
+    assert await user_db.referrals.referrals_by(GUILD_ID, MEMBER_ID) == []
 
 
 async def test_handle_refer_refuses_a_bot(
@@ -2323,7 +2325,7 @@ async def test_handle_refer_refuses_a_bot(
 
     assert str(raised.value) == "Bots can't be made trusted."
     target.add_roles.assert_not_awaited()
-    assert await user_db.referrals_by(GUILD_ID, MEMBER_ID) == []
+    assert await user_db.referrals.referrals_by(GUILD_ID, MEMBER_ID) == []
 
 
 @pytest.mark.parametrize('with_access', [True, False])
@@ -2395,7 +2397,7 @@ async def test_moderators_and_admins_may_refer_more_than_3_a_day(
 
     assert all(target.roles == [trusted] for target in targets)
     # Still kept, so moderators can see them.
-    assert len(await user_db.referrals_by(GUILD_ID, MEMBER_ID)) == 5
+    assert len(await user_db.referrals.referrals_by(GUILD_ID, MEMBER_ID)) == 5
 
 
 async def test_a_referral_defers_before_its_slow_steps(
@@ -2451,7 +2453,7 @@ async def test_a_referral_is_kept_logged_and_posted_in_the_staff_channel(
         await refer(cog, ctx, target)
 
     assert target.roles == [trusted]
-    assert await user_db.referrals_of(GUILD_ID, OTHER_MEMBER_ID) == [
+    assert await user_db.referrals.referrals_of(GUILD_ID, OTHER_MEMBER_ID) == [
         Referral(MEMBER_ID, OTHER_MEMBER_ID, REFERRAL_NOW)
     ]
     assert any(
@@ -2493,7 +2495,7 @@ async def test_without_a_staff_channel_a_referral_is_kept_all_the_same(
     await refer(cog, ctx, target)
 
     assert target.roles == [trusted]
-    assert len(await user_db.referrals_of(GUILD_ID, OTHER_MEMBER_ID)) == 1
+    assert len(await user_db.referrals.referrals_of(GUILD_ID, OTHER_MEMBER_ID)) == 1
     channel.send.assert_not_awaited()
 
 
@@ -2631,7 +2633,7 @@ async def test_a_failed_post_is_logged_and_the_referral_stands(
     await refer(cog, ctx, target)
 
     assert target.roles == [trusted]
-    assert len(await user_db.referrals_of(GUILD_ID, OTHER_MEMBER_ID)) == 1
+    assert len(await user_db.referrals.referrals_of(GUILD_ID, OTHER_MEMBER_ID)) == 1
     assert replies(ctx) == [
         f'{target.mention} is now trusted, referred by {member.mention}.'
     ]
@@ -2669,12 +2671,12 @@ async def test_a_referral_that_gives_no_role_doesnt_count(
         with pytest.raises(handles.HandleCogError):
             await refer(cog, ctx, target)
 
-    assert await user_db.referrals_by(GUILD_ID, MEMBER_ID) == []
+    assert await user_db.referrals.referrals_by(GUILD_ID, MEMBER_ID) == []
     staff_channel.send.assert_not_awaited()
     # The limit was never reached: three more may still be made trusted.
     for n in range(3):
         await refer(cog, ctx, make_member(ctx.guild, OTHER_MEMBER_ID + 10 + n))
-    assert len(await user_db.referrals_by(GUILD_ID, MEMBER_ID)) == 3
+    assert len(await user_db.referrals.referrals_by(GUILD_ID, MEMBER_ID)) == 3
 
 
 @pytest.mark.parametrize('already', ['trusted', 'in purgatory'])
@@ -2695,7 +2697,7 @@ async def test_a_member_who_cant_be_made_trusted_doesnt_count(
     for _ in range(4):
         await refer(cog, ctx, target)
 
-    assert await user_db.referrals_by(GUILD_ID, MEMBER_ID) == []
+    assert await user_db.referrals.referrals_by(GUILD_ID, MEMBER_ID) == []
     staff_channel.send.assert_not_awaited()
     target.add_roles.assert_not_awaited()
 
@@ -2703,7 +2705,7 @@ async def test_a_member_who_cant_be_made_trusted_doesnt_count(
 async def referred(
     user_db: UserDbConn, referrer: int, target: int, *, ago: float
 ) -> None:
-    claim = await user_db.claim_referral(
+    claim = await user_db.referrals.claim_referral(
         GUILD_ID, referrer, target, now=REFERRAL_NOW - ago, cap=None
     )
     assert claim.referral_id is not None
@@ -3033,7 +3035,7 @@ async def linked_here(
     """
     ids = list(STATUS_MEMBER_IDS[:count])
     for index, member_id in enumerate(ids):
-        await user_db.set_handle(member_id, guild.id, f'Status_{index}')
+        await user_db.handles.set_handle(member_id, guild.id, f'Status_{index}')
         if index < present:
             make_member(guild, member_id)
     guild.members = list(guild._members.values())
@@ -3042,7 +3044,7 @@ async def linked_here(
 
 async def active_ids(user_db: UserDbConn, guild_id: int = GUILD_ID) -> list[int]:
     return sorted(
-        user_id for user_id, _ in await user_db.get_handles_for_guild(guild_id)
+        user_id for user_id, _ in await user_db.handles.get_handles_for_guild(guild_id)
     )
 
 
@@ -3051,7 +3053,7 @@ async def test_the_status_task_marks_who_left_inactive_and_who_came_back_active(
 ) -> None:
     stayed, came_back, left = await linked_here(user_db, guild, 3, present=2)
     # Back while the bot was offline, so no join marked them active.
-    await user_db.set_inactive([(GUILD_ID, came_back)])
+    await user_db.handles.set_inactive([(GUILD_ID, came_back)])
 
     await status_task(cog, bot, [guild])
 
@@ -3126,15 +3128,15 @@ async def test_one_server_s_failure_leaves_the_status_of_the_others_updated(
     await linked_here(user_db, guild, 1, present=1)
     other = other_guild()
     other.members = []
-    await user_db.set_handle(OTHER_MEMBER_ID, OTHER_GUILD_ID, 'Left_Other')
-    mark = user_db.mark_active_members
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, OTHER_GUILD_ID, 'Left_Other')
+    mark = user_db.handles.mark_active_members
 
     async def failing_here(guild_id: int, *args: Any, **kwargs: Any) -> Any:
         if guild_id == GUILD_ID:
             raise RuntimeError('boom')
         return await mark(guild_id, *args, **kwargs)
 
-    monkeypatch.setattr(user_db, 'mark_active_members', failing_here)
+    monkeypatch.setattr(user_db.handles, 'mark_active_members', failing_here)
     caplog.set_level(logging.INFO, logger=cog.logger.name)
 
     await status_task(cog, bot, [guild, other])
@@ -3212,7 +3214,7 @@ async def test_updatestatus_says_how_many_came_back(
     cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
     stayed, came_back, _ = await linked_here(user_db, ctx.guild, 3, present=2)
-    await user_db.set_inactive([(GUILD_ID, came_back)])
+    await user_db.handles.set_inactive([(GUILD_ID, came_back)])
 
     await type(cog)._updatestatus.callback(cog, ctx)
 
@@ -3243,11 +3245,11 @@ async def test_unmagic_all_renames_each_handle_on_its_own_and_sums_up(
     linked = {}
     for handle in ['A_renamed', 'B_taken', 'C_holder', 'D_gone', 'E_same', 'G_error']:
         member = make_member(guild, next(ids))
-        await user_db.set_handle(member.id, GUILD_ID, handle)
+        await user_db.handles.set_handle(member.id, GUILD_ID, handle)
         linked[handle] = member.id
     # Left the server, but its handle is still active.
     linked['F_left'] = next(ids)
-    await user_db.set_handle(linked['F_left'], GUILD_ID, 'F_left')
+    await user_db.handles.set_handle(linked['F_left'], GUILD_ID, 'F_left')
     codeforces = CodeforcesUsers(
         {},
         gone={'D_gone'},
@@ -3259,14 +3261,14 @@ async def test_unmagic_all_renames_each_handle_on_its_own_and_sums_up(
         },
     )
     monkeypatch.setattr(cf.user, 'info', codeforces.info)
-    rename = user_db.rename_handle
+    rename = user_db.handles.rename_handle
 
     async def failing_for_g(user_id: int, guild_id: int, old: str, new: str) -> bool:
         if old == 'G_error':
             raise RuntimeError('boom')
         return await rename(user_id, guild_id, old, new)
 
-    monkeypatch.setattr(user_db, 'rename_handle', failing_for_g)
+    monkeypatch.setattr(user_db.handles, 'rename_handle', failing_for_g)
 
     await type(cog).unmagic_all.callback(cog, ctx)
 
@@ -3288,7 +3290,7 @@ async def test_unmagic_all_renames_each_handle_on_its_own_and_sums_up(
         '`F_left` \N{RIGHTWARDS ARROW} `F_new`'
     )
     assert {
-        handle: await user_db.get_handle(user_id, GUILD_ID)
+        handle: await user_db.handles.get_handle(user_id, GUILD_ID)
         for handle, user_id in linked.items()
     } == {
         'A_renamed': 'A_new',
@@ -3299,7 +3301,7 @@ async def test_unmagic_all_renames_each_handle_on_its_own_and_sums_up(
         'F_left': 'F_new',
         'G_error': 'G_error',
     }
-    assert await user_db.fetch_cf_user('A_new') is not None
+    assert await user_db.handles.fetch_cf_user('A_new') is not None
     errors = [record for record in caplog.records if record.exc_info is not None]
     assert [record.getMessage() for record in errors] == [
         f'Handle G_error of member {linked["G_error"]} in server {GUILD_ID} not '
@@ -3321,7 +3323,7 @@ async def test_unmagic_renames_a_handle_whose_rank_role_cannot_be_given(
 
     await type(cog).unmagic.callback(cog, ctx)
 
-    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == 'Fake_Coder_2'
+    assert await user_db.handles.get_handle(MEMBER_ID, GUILD_ID) == 'Fake_Coder_2'
     embed = sent_embed(ctx)
     assert embed.color == discord_common.embed_success('').color
     assert embed.description == (
@@ -3407,7 +3409,7 @@ async def test_a_rank_update_leaves_a_renamed_handle_another_member_has(
     roles = rank_roles(guild, 'Expert')
     members = await linked_members(user_db, guild, ['Alice_E'])
     # Linked to someone who left, and so not updated.
-    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Taken_T')
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Taken_T')
     await user_db.enable_auto_role_update(GUILD_ID)
     codeforces = CodeforcesUsers({'Alice_E': 1700}, renamed={'Alice_E': 'taken_t'})
     monkeypatch.setattr(cf.user, 'info', codeforces.info)
@@ -3416,7 +3418,7 @@ async def test_a_rank_update_leaves_a_renamed_handle_another_member_has(
     await after_contest(cog, bot, [guild], [])
 
     alice = members['Alice_E']
-    assert await user_db.get_handle(alice.id, GUILD_ID) == 'Alice_E'
+    assert await user_db.handles.get_handle(alice.id, GUILD_ID) == 'Alice_E'
     assert alice.roles == [roles['Expert']]
     assert records(caplog, cog)[0] == (
         logging.INFO,
@@ -3483,7 +3485,7 @@ async def test_handle_list_shows_members_whose_account_is_not_cached(
     # Neither is in the cache: their handles, compared, used to be None.
     await link(user_db)
     make_member(guild, OTHER_MEMBER_ID)
-    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Another_Coder')
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Another_Coder')
     paginate = AsyncMock()
     monkeypatch.setattr(handles.paginator, 'paginate', paginate)
 
@@ -3504,7 +3506,7 @@ async def test_handle_list_names_each_country_once_and_cuts_a_long_list(
 ) -> None:
     # Each page's message repeats the title, and Discord takes 2000 characters.
     await link(user_db)
-    await user_db.cache_cf_user(codeforces_user()._replace(country='Peru'))
+    await user_db.handles.cache_cf_user(codeforces_user()._replace(country='Peru'))
     paginate = AsyncMock()
     monkeypatch.setattr(handles.paginator, 'paginate', paginate)
     countries = ['Peru'] * 250 + [f'Land{n:03}' for n in range(300)]
@@ -3526,7 +3528,7 @@ async def test_handle_list_skips_an_empty_argument(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await link(user_db)
-    await user_db.cache_cf_user(codeforces_user()._replace(country='Peru'))
+    await user_db.handles.cache_cf_user(codeforces_user()._replace(country='Peru'))
     paginate = AsyncMock()
     monkeypatch.setattr(handles.paginator, 'paginate', paginate)
 
@@ -3554,7 +3556,7 @@ async def test_a_server_that_only_posts_saves_renamed_handles_before_the_post(
     )
 
     carol = members['Carol']
-    assert await user_db.get_handle(carol.id, GUILD_ID) == 'CarolNew'
+    assert await user_db.handles.get_handle(carol.id, GUILD_ID) == 'CarolNew'
     # Dave was found already, whatever the case: only Carol was looked up.
     assert codeforces.requests == [['Carol']]
     assert f'{carol.mention} [CarolNew]' in posted_text(channel)
@@ -3615,7 +3617,7 @@ async def test_roleupdate_publish_goes_on_when_codeforces_fails_to_say_who_was_r
     # The rating changes are in hand: a missed rename costs one line, not all.
     await link(user_db)
     make_member(guild, OTHER_MEMBER_ID)
-    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'OldName')
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'OldName')
     error = cf.CodeforcesApiError('Codeforces is down')
     monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=error))
     change = make_rating_change(
@@ -3628,7 +3630,7 @@ async def test_roleupdate_publish_goes_on_when_codeforces_fails_to_say_who_was_r
 
     _, ranks, _ = ctx.send.await_args.kwargs['embeds']
     assert ranks.description.startswith(f'<@{MEMBER_ID}> [{SHOWN_HANDLE}]')
-    assert await user_db.get_handle(OTHER_MEMBER_ID, GUILD_ID) == 'OldName'
+    assert await user_db.handles.get_handle(OTHER_MEMBER_ID, GUILD_ID) == 'OldName'
     assert records(caplog, cog) == [
         (
             logging.INFO,
@@ -3647,7 +3649,7 @@ async def test_roleupdate_publish_of_a_contest_finds_a_renamed_member(
     make_rating_change: Callable[..., cf.RatingChange],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'OldName')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'OldName')
     codeforces = CodeforcesUsers({'OldName': 1650}, renamed={'OldName': 'NewName'})
     monkeypatch.setattr(cf.user, 'info', codeforces.info)
     change = make_rating_change(
@@ -3657,7 +3659,7 @@ async def test_roleupdate_publish_of_a_contest_finds_a_renamed_member(
 
     await type(cog).publish.callback(cog, ctx, str(CONTEST_ID))
 
-    assert await user_db.get_handle(MEMBER_ID, GUILD_ID) == 'NewName'
+    assert await user_db.handles.get_handle(MEMBER_ID, GUILD_ID) == 'NewName'
     _, ranks, _ = ctx.send.await_args.kwargs['embeds']
     assert ranks.description.startswith(f'<@{MEMBER_ID}> [NewName]')
 
@@ -3673,7 +3675,7 @@ async def test_roleupdate_publish_looks_up_renamed_members_in_their_turn(
     # Refused for a long queue, the lookup would be logged and the renamed
     # members left out of the post; the rating changes still count as the
     # command's, so a long queue then refuses the command itself.
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'OldName')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'OldName')
     codeforces = CodeforcesUsers({'OldName': 1650}, renamed={'OldName': 'NewName'})
     counted: dict[str, list[bool]] = {'changes': [], 'renames': []}
 
@@ -3724,7 +3726,7 @@ async def test_a_member_who_joins_a_server_left_out_gets_no_rank_role(
     expert = make_role(guild, EXPERT_ROLE_ID, 'Expert', position=2)
     guild.roles = [*guild.roles, expert]
     await link(user_db)
-    await user_db.set_inactive([(GUILD_ID, MEMBER_ID)])  # they had left
+    await user_db.handles.set_inactive([(GUILD_ID, MEMBER_ID)])  # they had left
     await user_db.enable_auto_role_update(GUILD_ID)
     info = AsyncMock(return_value=[codeforces_user(rating=1700)])
     monkeypatch.setattr(cf.user, 'info', info)
@@ -3733,7 +3735,9 @@ async def test_a_member_who_joins_a_server_left_out_gets_no_rank_role(
     await cog.on_member_join(member)
 
     # Back either way: their handle counts again if the server is listed.
-    assert await user_db.get_handles_for_guild(GUILD_ID) == [(MEMBER_ID, HANDLE)]
+    assert await user_db.handles.get_handles_for_guild(GUILD_ID) == [
+        (MEMBER_ID, HANDLE)
+    ]
     if allow_list == 'unlisted':
         info.assert_not_awaited()
         assert member.roles == []

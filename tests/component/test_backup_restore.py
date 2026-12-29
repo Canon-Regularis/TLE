@@ -61,9 +61,9 @@ async def test_a_damaged_user_db_comes_back_from_its_copy(
     user_db = UserDbConn(str(path))
     await user_db.connect()
     try:
-        await user_db.set_handle(1, GUILD, 'tourist')
+        await user_db.handles.set_handle(1, GUILD, 'tourist')
         copy = await back_up(user_db.database)
-        await user_db.set_handle(2, GUILD, 'Petr')
+        await user_db.handles.set_handle(2, GUILD, 'Petr')
     finally:
         await user_db.close()
 
@@ -76,9 +76,9 @@ async def test_a_damaged_user_db_comes_back_from_its_copy(
     restored = UserDbConn(str(path))
     await restored.connect()
     try:
-        assert await restored.get_handle(1, GUILD) == 'tourist'
+        assert await restored.handles.get_handle(1, GUILD) == 'tourist'
         # Written after the copy, so lost.
-        assert await restored.get_handle(2, GUILD) is None
+        assert await restored.handles.get_handle(2, GUILD) is None
     finally:
         await restored.close()
     [kept] = path.parent.glob('user.db.replaced-*')

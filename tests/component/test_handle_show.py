@@ -115,7 +115,7 @@ async def test_show_lists_a_members_codeforces_handle(
     cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
     other = make_member(OTHER_MEMBER_ID, 'Other Member')
-    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Fake_Coder')
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Fake_Coder')
 
     embed = await show(cog, ctx, other)
 
@@ -126,7 +126,7 @@ async def test_show_lists_a_members_codeforces_handle(
 async def test_show_lists_your_own_handles_if_you_name_no_one(
     cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
 
     embed = await show(cog, ctx)
 
@@ -142,7 +142,7 @@ async def test_with_kcpc_running_it_lists_the_accounts_linked_with_link_too(
     kcpc_db: Database,
 ) -> None:
     bot.kcpc = SimpleNamespace(db=kcpc_db)  # what it uses of KcpcServices
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
     await link_atcoder(kcpc_db)
 
     embed = await show(cog, ctx)
@@ -185,7 +185,7 @@ async def test_the_codeforces_handle_is_still_shown_if_kcpc_fails(
     bot.kcpc = SimpleNamespace(db=kcpc_db)
     bug = RuntimeError('broken')
     monkeypatch.setattr(directory, 'linked_accounts', AsyncMock(side_effect=bug))
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
 
     embed = await show(cog, ctx)
 
@@ -209,7 +209,7 @@ async def test_your_own_handles_are_shown_just_after_you_left(
     # A slash command run just after leaving: discord.py gives a User, and
     # showing handles needs nothing a Member has.
     ctx.author = MagicMock(spec=discord.User, id=MEMBER_ID, display_name='Fake Member')
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
 
     embed = await show(cog, ctx)
 
@@ -222,7 +222,7 @@ async def test_a_member_you_name_is_shown_after_you_left(
 ) -> None:
     ctx.author = MagicMock(spec=discord.User, id=MEMBER_ID)
     other = make_member(OTHER_MEMBER_ID, 'Other Member')
-    await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Fake_Coder')
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Fake_Coder')
 
     embed = await show(cog, ctx, other)
 
@@ -233,7 +233,7 @@ async def test_the_group_on_its_own_shows_handles_too(
     cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
     # ;handle: prefix commands can run the group itself.
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Fake_Coder')
 
     await type(cog).handle.callback(cog, ctx)
 

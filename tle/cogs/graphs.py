@@ -1066,7 +1066,7 @@ class Graphs(commands.Cog):
         # Drawing the plot can take longer than the 3 seconds a slash command
         # has to answer, so typing defers the answer first.
         async with ctx.typing():
-            res = await self.bot.user_db.get_cf_users_for_guild(ctx.guild.id)
+            res = await self.bot.user_db.handles.get_cf_users_for_guild(ctx.guild.id)
             ratings = [
                 cf_user.rating
                 for user_id, cf_user in res
@@ -1321,7 +1321,7 @@ class Graphs(commands.Cog):
         if len(countries) > max_countries:
             raise GraphCogError(f'At most {max_countries} countries may be specified.')
 
-        users = await self.bot.user_db.get_cf_users_for_guild(ctx.guild.id)
+        users = await self.bot.user_db.handles.get_cf_users_for_guild(ctx.guild.id)
         counter = collections.Counter(user.country for _, user in users if user.country)
 
         country_list: Sequence[str] = countries
@@ -1446,7 +1446,7 @@ class Graphs(commands.Cog):
         if in_server:
             wanted = marked | {
                 handle.lower()
-                for _, handle in await self.bot.user_db.get_handles_for_guild(
+                for _, handle in await self.bot.user_db.handles.get_handles_for_guild(
                     ctx.guild.id
                 )
             }

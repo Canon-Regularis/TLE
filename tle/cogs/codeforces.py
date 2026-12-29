@@ -148,7 +148,7 @@ class Codeforces(commands.Cog):
         """
         await self._validate_gitgud_status(ctx, delta=None)
         (handle,) = await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
-        user = await self.bot.user_db.fetch_cf_user(handle)
+        user = await self.bot.user_db.handles.fetch_cf_user(handle)
         rating = round(user.effective_rating, -2)
         # Codeforces may take longer than the 3 seconds a slash command has to
         # answer, so typing defers the answer first.
@@ -211,7 +211,7 @@ class Codeforces(commands.Cog):
             ;gimme +dp ~math 1600
         """
         (handle,) = await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
-        cf_user = await self.bot.user_db.fetch_cf_user(handle)
+        cf_user = await self.bot.user_db.handles.fetch_cf_user(handle)
         rating = round(cf_user.effective_rating, -2)
         tags = cf_common.parse_tags(args, prefix='+')
         bantags = cf_common.parse_tags(args, prefix='~')
@@ -441,7 +441,7 @@ class Codeforces(commands.Cog):
         """
         await self._validate_gitgud_status(ctx, delta)
         (handle,) = await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
-        user = await self.bot.user_db.fetch_cf_user(handle)
+        user = await self.bot.user_db.handles.fetch_cf_user(handle)
         rating = round(user.effective_rating, -2)
         # Codeforces may take longer than the 3 seconds a slash command has to
         # answer, so typing defers the answer first.
@@ -670,7 +670,7 @@ class Codeforces(commands.Cog):
         if refusal is not None:
             raise CodeforcesCogError(refusal)
         if active.guild_id != ctx.guild.id and (
-            await self.bot.user_db.get_handle(member.id, ctx.guild.id) is None
+            await self.bot.user_db.handles.get_handle(member.id, ctx.guild.id) is None
         ):
             # Not given here: only staff of a server where they linked a
             # handle may skip it.
@@ -908,7 +908,7 @@ class Codeforces(commands.Cog):
             return user.maxRating if peak else user.rating
 
         if is_entire_server:
-            res = await self.bot.user_db.get_cf_users_for_guild(ctx.guild.id)
+            res = await self.bot.user_db.handles.get_cf_users_for_guild(ctx.guild.id)
             ratings = [
                 (rating(user), 1) for user_id, user in res if user.rating is not None
             ]

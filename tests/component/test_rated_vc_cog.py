@@ -452,7 +452,7 @@ async def ready_for_ratedvc(
     visited = AsyncMock(return_value=set())
     monkeypatch.setattr(cf_common, 'get_visited_contests', visited)
     for member_id, handle in handles.items():
-        await user_db.set_handle(member_id, GUILD_ID, handle)
+        await user_db.handles.set_handle(member_id, GUILD_ID, handle)
     await user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
     return visited
 
@@ -761,7 +761,7 @@ async def test_join_in_a_second_server_is_refused(
     alice, _, _ = people(guild)
     other_guild = MagicMock(spec=discord.Guild, id=GUILD_ID + 1)
     await user_db.set_rated_vc_channel(GUILD_ID + 1, BOT_CHANNEL_ID)
-    await user_db.set_handle(MEMBER_ID, GUILD_ID + 1, 'alice')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID + 1, 'alice')
     elsewhere, _ = await open_signup(cog, other_guild)
     await join(cog, elsewhere, alice)
     signup, _ = await open_signup(cog, guild)
@@ -1271,7 +1271,7 @@ async def rated(user_db: UserDbConn) -> None:
     """Alice, whose handle is tourist, finished a rated virtual contest with
     a rating of 1600.
     """
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'tourist')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'tourist')
     vc_id = await user_db.create_rated_vc(CONTEST_ID, 0.0, 1.0, GUILD_ID, [MEMBER_ID])
     await user_db.update_vc_rating(vc_id, MEMBER_ID, 1600)
 
@@ -1320,7 +1320,7 @@ async def test_vcratings_leaves_out_a_member_who_left(
 ) -> None:
     # Bob left while the bot was down: his handle is still marked active.
     vc_id = await user_db.create_rated_vc(CONTEST_ID, 2.0, 3.0, GUILD_ID, [OTHER_ID])
-    await user_db.set_handle(OTHER_ID, GUILD_ID, 'petr')
+    await user_db.handles.set_handle(OTHER_ID, GUILD_ID, 'petr')
     await user_db.record_rated_vc_results(vc_id, {OTHER_ID: 40})
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
 
@@ -1349,7 +1349,7 @@ async def test_vcratings_leaves_out_a_member_who_left(
 async def test_vcratings_lists_the_rated_members_in_one_query(
     cog: RatedVc, guild: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.set_handle(OTHER_ID, GUILD_ID, 'petr')  # linked, never rated
+    await user_db.handles.set_handle(OTHER_ID, GUILD_ID, 'petr')  # linked, never rated
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
     found: list[int] = []
 
@@ -1719,7 +1719,7 @@ async def start_vc(user_db: UserDbConn, handles: Mapping[int, str | None]) -> in
     await user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
     for member_id, handle in handles.items():
         if handle is not None:
-            await user_db.set_handle(member_id, GUILD_ID, handle)
+            await user_db.handles.set_handle(member_id, GUILD_ID, handle)
     vc_id = await user_db.create_rated_vc(
         CONTEST_ID, VC_START, VC_FINISH, GUILD_ID, list(handles)
     )

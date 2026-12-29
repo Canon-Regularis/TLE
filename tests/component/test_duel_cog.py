@@ -156,12 +156,12 @@ async def members(
     """
     for user_id, name in NAMES.items():
         await user_db.register_duelist(user_id)
-        await user_db.cache_cf_user(make_user(handle=name))
+        await user_db.handles.cache_cf_user(make_user(handle=name))
         if user_id in IN_SERVER:
-            await user_db.set_handle(user_id, GUILD_ID, name)
+            await user_db.handles.set_handle(user_id, GUILD_ID, name)
             guild.members_by_id[user_id] = make_member(guild, user_id)
         else:
-            await user_db.set_handle(user_id, OTHER_GUILD_ID, name)
+            await user_db.handles.set_handle(user_id, OTHER_GUILD_ID, name)
     found: dict[int, MagicMock] = guild.members_by_id
     return found
 
@@ -921,12 +921,12 @@ async def test_a_handle_unlinked_during_a_challenge_is_named(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Bob's handle goes after it was resolved, before it is read again.
-    real = user_db.get_handle
+    real = user_db.handles.get_handle
 
     async def get_handle(user_id: int, guild_id: int) -> str | None:
         return None if user_id == BOB else await real(user_id, guild_id)
 
-    monkeypatch.setattr(user_db, 'get_handle', get_handle)
+    monkeypatch.setattr(user_db.handles, 'get_handle', get_handle)
     ctx = make_ctx(members[ALICE])
 
     with pytest.raises(cf_common.HandleNotRegisteredError, match=str(BOB)):
@@ -1204,8 +1204,8 @@ async def test_the_default_rating_is_one_that_problems_have(
     lower: int | None,
     rating: int,
 ) -> None:
-    await user_db.cache_cf_user(make_user(handle='alice', rating=4000))
-    await user_db.cache_cf_user(make_user(handle='bob', rating=lower))
+    await user_db.handles.cache_cf_user(make_user(handle='alice', rating=4000))
+    await user_db.handles.cache_cf_user(make_user(handle='bob', rating=lower))
     offer(800, 900, 3400, 3500)
     ctx = make_ctx(members[ALICE])
 
@@ -1480,9 +1480,9 @@ async def make_it_so(
     if situation == 'left':
         del guild.members_by_id[BOB]
         # As the handles cog does: the handle is kept, marked inactive.
-        await user_db.set_inactive([(GUILD_ID, BOB)])
+        await user_db.handles.set_inactive([(GUILD_ID, BOB)])
     elif situation == 'no handle':
-        await user_db.remove_handle('bob', GUILD_ID)
+        await user_db.handles.remove_handle('bob', GUILD_ID)
     elif situation == 'problem gone':
         bot.cf_cache.problem_cache.problem_by_name.clear()
 
@@ -1835,9 +1835,9 @@ async def test_profile_of_a_duelist_without_a_handle_here(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await add_duel(user_db, problem, ALICE, BOB, Duel.COMPLETE, start=100)
-    await user_db.remove_handle('alice', GUILD_ID)
+    await user_db.handles.remove_handle('alice', GUILD_ID)
     fetch = AsyncMock()
-    monkeypatch.setattr(user_db, 'fetch_cf_user', fetch)
+    monkeypatch.setattr(user_db.handles, 'fetch_cf_user', fetch)
     ctx = make_ctx(members[ALICE])
 
     await type(cog).profile.callback(cog, ctx)
@@ -1918,8 +1918,8 @@ async def test_vshistory_ongoing_and_recent_name_whoever_is_gone(
     await add_duel(user_db, problem, ALICE, BOB, Duel.COMPLETE, start=100)
     await add_duel(user_db, problem, CAROL, DAVE, Duel.ONGOING)
     if situation == 'no handle':
-        await user_db.remove_handle('bob', GUILD_ID)
-        await user_db.remove_handle('dave', GUILD_ID)
+        await user_db.handles.remove_handle('bob', GUILD_ID)
+        await user_db.handles.remove_handle('dave', GUILD_ID)
     else:
         bot.cf_cache.problem_cache.problem_by_name.clear()
     pages = collect_pages(monkeypatch)
@@ -1953,7 +1953,7 @@ async def test_ranklist_shows_a_dash_for_a_duelist_without_a_handle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await add_duel(user_db, problem, ALICE, BOB, Duel.COMPLETE, start=100)
-    await user_db.remove_handle('bob', GUILD_ID)
+    await user_db.handles.remove_handle('bob', GUILD_ID)
     pages = collect_pages(monkeypatch)
 
     await type(cog).ranklist.callback(cog, make_ctx(members[ALICE]))
@@ -1998,13 +1998,13 @@ def lookups_after_writes_fail(
 
         monkeypatch.setattr(user_db, name, write)
     for name in ('get_handle', 'get_handles_anywhere', 'fetch_cf_user'):
-        method = getattr(user_db, name)
+        method = getattr(user_db.handles, name)
 
         async def lookup(*args: Any, _method: Any = method, _name: str = name) -> Any:
             refuse(_name)
             return await _method(*args)
 
-        monkeypatch.setattr(user_db, name, lookup)
+        monkeypatch.setattr(user_db.handles, name, lookup)
     members_by_id = guild.members_by_id
 
     def get_member(user_id: int) -> Any:
@@ -2317,7 +2317,7 @@ async def test_complete_wont_guess_between_handles_linked_elsewhere(
     status: AsyncMock,
 ) -> None:
     # Xavier linked one account in one server, another in a third.
-    await user_db.set_handle(XAVIER, OTHER_GUILD_ID + 1, 'xavier_alt')
+    await user_db.handles.set_handle(XAVIER, OTHER_GUILD_ID + 1, 'xavier_alt')
     duelid = await add_duel(user_db, problem, ALICE, XAVIER, Duel.ONGOING)
     ctx = make_context(bot, members[ALICE], [], slash=False)
 
@@ -2546,7 +2546,7 @@ async def test_a_duel_kept_handles_needs_none_linked_where_it_ends(
 ) -> None:
     # Alice challenged Xavier in OTHER_GUILD_ID and left it. Here, Xavier has
     # no handle linked, and two elsewhere.
-    await user_db.set_handle(XAVIER, OTHER_GUILD_ID + 1, 'xavier_alt')
+    await user_db.handles.set_handle(XAVIER, OTHER_GUILD_ID + 1, 'xavier_alt')
     run_in(bot, 'member left')
     duelid = await given_duel(
         user_db,

@@ -265,8 +265,8 @@ async def link(
     """Link ``handle`` to member ``member_id``, its Codeforces user being
     ``fields``.
     """
-    await user_db.set_handle(member_id, GUILD_ID, handle)
-    await user_db.cache_cf_user(make_user(handle=handle, **fields))
+    await user_db.handles.set_handle(member_id, GUILD_ID, handle)
+    await user_db.handles.cache_cf_user(make_user(handle=handle, **fields))
 
 
 @pytest.fixture
@@ -279,8 +279,8 @@ async def rated_members(
     """Two members with rated handles, and reading their ratings as an event."""
     await link(user_db, make_user, MEMBER_ID, 'alice', rating=1500)
     await link(user_db, make_user, OTHER_MEMBER_ID, 'bob', rating=2100)
-    read = recorded(events, 'read ratings', user_db.get_cf_users_for_guild)
-    monkeypatch.setattr(user_db, 'get_cf_users_for_guild', read)
+    read = recorded(events, 'read ratings', user_db.handles.get_cf_users_for_guild)
+    monkeypatch.setattr(user_db.handles, 'get_cf_users_for_guild', read)
 
 
 @pytest.fixture
@@ -1071,7 +1071,7 @@ async def test_visualrank_matches_handles_whatever_their_case(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # alice is linked here, and carol named, each in a case of their own.
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'alice')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'alice')
     changes = [
         rating_change('ALICE', 1, 1500, 1550),
         rating_change('Carol', 2, 1400, 1380),
@@ -1429,7 +1429,7 @@ async def codeforces(
     """Codeforces, as small data: alice is linked to MEMBER_ID, and the bot
     knows the three rounds.
     """
-    await user_db.set_handle(MEMBER_ID, GUILD_ID, 'alice')
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'alice')
     monkeypatch.setattr(cf_common, 'user_db', user_db)
     contests = {
         contest_id: round_contest(contest_id)

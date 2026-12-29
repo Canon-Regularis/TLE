@@ -135,7 +135,7 @@ def remove_guild_role(guild: MagicMock, name: str) -> None:
 
 
 async def handle_of(user_db: UserDbConn, member_id: int = MEMBER_ID) -> str | None:
-    return await user_db.get_handle(member_id, GUILD_ID)
+    return await user_db.handles.get_handle(member_id, GUILD_ID)
 
 
 async def until(condition: Callable[[], bool]) -> None:
@@ -313,7 +313,7 @@ class TestLinkHandle:
         await handle_linking.link_handle(user_db, guild, member, user)
 
         assert await handle_of(user_db) == HANDLE
-        assert await user_db.fetch_cf_user(HANDLE) == user
+        assert await user_db.handles.fetch_cf_user(HANDLE) == user
         assert member.roles == [roles['Expert']]
         member.add_roles.assert_awaited_once_with(
             roles['Expert'], reason='New handle set for user'
@@ -326,7 +326,7 @@ class TestLinkHandle:
         roles: dict[str, MagicMock],
         member: MagicMock,
     ) -> None:
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
 
         with pytest.raises(handle_linking.AlreadyLinkedError):
             await handle_linking.link_handle(
@@ -334,7 +334,7 @@ class TestLinkHandle:
             )
 
         assert await handle_of(user_db) == 'Their_Handle'
-        assert await user_db.fetch_cf_user(HANDLE) is None
+        assert await user_db.handles.fetch_cf_user(HANDLE) is None
         member.add_roles.assert_not_awaited()
         # By default, as ;handle set does, it is replaced.
         await handle_linking.link_handle(
@@ -372,14 +372,14 @@ class TestLinkHandle:
             )
 
         assert await handle_of(user_db) is None
-        assert await user_db.fetch_cf_user(HANDLE) is None
+        assert await user_db.handles.fetch_cf_user(HANDLE) is None
         assert member.roles == [roles['Pupil']]
         member.remove_roles.assert_not_awaited()
 
     async def test_another_members_handle_is_refused(
         self, user_db: UserDbConn, guild: MagicMock, member: MagicMock
     ) -> None:
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
 
         with pytest.raises(HandleTakenError) as excinfo:
             await handle_linking.link_handle(user_db, guild, member, codeforces_user())
@@ -390,7 +390,7 @@ class TestLinkHandle:
         )
         assert await handle_of(user_db) is None
         assert await handle_of(user_db, OTHER_MEMBER_ID) == HANDLE
-        assert await user_db.fetch_cf_user(HANDLE) is None
+        assert await user_db.handles.fetch_cf_user(HANDLE) is None
         member.add_roles.assert_not_awaited()
         member.remove_roles.assert_not_awaited()
 
@@ -425,7 +425,9 @@ class TestLinkHandle:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         failure = sqlite3.OperationalError('disk I/O error')
-        monkeypatch.setattr(user_db, 'cache_cf_user', AsyncMock(side_effect=failure))
+        monkeypatch.setattr(
+            user_db.handles, 'cache_cf_user', AsyncMock(side_effect=failure)
+        )
 
         with pytest.raises(sqlite3.OperationalError):
             await handle_linking.link_handle(user_db, guild, member, codeforces_user())
@@ -452,7 +454,7 @@ class TestLinkHandle:
     async def test_the_members_old_handle_is_replaced(
         self, user_db: UserDbConn, guild: MagicMock, member: MagicMock
     ) -> None:
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Old_Handle')
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Old_Handle')
 
         await handle_linking.link_handle(user_db, guild, member, codeforces_user())
 
@@ -485,7 +487,7 @@ class TestUpdateMemberRankRole:
         roles: dict[str, MagicMock],
         rating_history: AsyncMock,
     ) -> None:
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
         member = make_member(guild, roles['Expert'], roles['Purgatory'])
 
         await handle_linking.update_member_rank_role(
@@ -528,7 +530,7 @@ class TestUpdateMemberRankRole:
 class TestMaybeAddTrustedRole:
     @pytest.fixture
     async def linked_member(self, user_db: UserDbConn, guild: MagicMock) -> MagicMock:
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
         return make_member(guild)
 
     async def test_1900_before_the_cutoff_makes_a_member_trusted(
@@ -915,13 +917,15 @@ class TestHandlesCog:
         members = {n: make_member(guild, member_id=n) for n in range(1, 6)}
         guild.get_member.side_effect = members.get
         for member_id, handle in zip(members, handles, strict=True):
-            await user_db.set_handle(member_id, GUILD_ID, handle)
+            await user_db.handles.set_handle(member_id, GUILD_ID, handle)
         cache_one = AsyncMock(side_effect=AssertionError('one at a time'))
-        monkeypatch.setattr(user_db, 'cache_cf_user', cache_one)
+        monkeypatch.setattr(user_db.handles, 'cache_cf_user', cache_one)
 
         await cog._update_ranks_all(guild)
 
-        assert [(await user_db.fetch_cf_user(handle)).rating for handle in handles] == [
+        assert [
+            (await user_db.handles.fetch_cf_user(handle)).rating for handle in handles
+        ] == [
             1500,
             1501,
             1502,
@@ -955,8 +959,8 @@ class TestHandlesCog:
             OTHER_MEMBER_ID: make_member(guild, member_id=OTHER_MEMBER_ID),
         }
         guild.get_member.side_effect = members.get
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, other_handle)
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, other_handle)
 
         with caplog.at_level(logging.INFO):
             await cog._update_ranks_all(guild)
@@ -1012,7 +1016,7 @@ class TestHandlesCog:
 
         assert str(excinfo.value) == MISSING_EXPERT
         assert await handle_of(user_db) is None
-        assert await user_db.fetch_cf_user(HANDLE) is None
+        assert await user_db.handles.fetch_cf_user(HANDLE) is None
         ctx.send.assert_not_awaited()
 
     async def test_handle_set_refuses_another_members_handle_as_before(
@@ -1023,7 +1027,7 @@ class TestHandlesCog:
         member: MagicMock,
         user_db: UserDbConn,
     ) -> None:
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
 
         with pytest.raises(handles.HandleCogError) as excinfo:
             await cog.set.callback(cog, ctx, member, 'fake_coder')
@@ -1045,7 +1049,7 @@ class TestHandlesCog:
     ) -> None:
         linked = make_member(guild, roles['Expert'], roles['Workshops'])
         guild.get_member.side_effect = {MEMBER_ID: linked}.get
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
 
         await cog.remove.callback(cog, ctx, HANDLE)
 
@@ -1059,13 +1063,13 @@ class TestHandlesCog:
     ) -> None:
         # TLE keeps the handle of a member who leaves, marked inactive, and
         # /link codeforces sends whoever owns the account here to free it.
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
-        await user_db.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
         guild.get_member.return_value = None  # they left
 
         await cog.remove.callback(cog, ctx, HANDLE)
 
-        assert await user_db.get_user_id(HANDLE, GUILD_ID) is None
+        assert await user_db.handles.get_user_id(HANDLE, GUILD_ID) is None
         guild.get_member.assert_called_once_with(OTHER_MEMBER_ID)
         ctx.send.assert_awaited_once()
         embed = ctx.send.await_args.kwargs['embed']
@@ -1324,7 +1328,7 @@ class TestOAuthCallback:
             remove_guild_role(guild, 'Expert')
         else:
             # Such as a member who left: TLE keeps their handle.
-            await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+            await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
 
         with caplog.at_level(logging.INFO, logger=oauth.__name__):
             response = await oauth_callback(bot, interaction if slash else None)
@@ -1927,7 +1931,7 @@ class TestOAuthConfirmation:
         async def meanwhile() -> Any:
             if roles_found and not landed:
                 landed.append(True)
-                await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+                await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
             async with transaction() as database:
                 yield database
 
@@ -2001,7 +2005,7 @@ class TestOAuthConfirmation:
         if outcome == 'codeforces fails':
             user_info.side_effect = cf.ClientError()
         elif outcome == 'linked':
-            await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+            await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
 
         async with Browser(bot) as browser:
             await browser.sign_in()
@@ -2207,7 +2211,7 @@ class TestOAuthConfirmation:
         slash: bool,
     ) -> None:
         # Linked since /handle identify, by a moderator or with /link.
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
 
         async with Browser(bot, interaction if slash else None) as browser:
             page = await browser.sign_in()
@@ -2226,7 +2230,7 @@ class TestOAuthConfirmation:
     ) -> None:
         async with Browser(bot) as browser:
             page = await browser.sign_in()
-            await user_db.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
+            await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Their_Handle')
             answered = await browser.answer(page.token)
 
         assert html.escape(oauth.ALREADY_LINKED_TEXT) in answered.text
@@ -2316,7 +2320,7 @@ class TestOneChoiceOfEachRole:
     async def test_rank_changes_mention_the_chosen_role(
         self, cog: Any, guild: MagicMock, chosen: discord.Role, user_db: UserDbConn
     ) -> None:
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
         guild.get_member.side_effect = {MEMBER_ID: make_member(guild)}.get
         cog.bot.cf_cache = MagicMock()
         contest = cf.Contest(2000, 'Round 2000', 0, 7200, 'CF', 'FINISHED', None)
@@ -2357,7 +2361,7 @@ class TestRankRoleRemoval:
         roles: dict[str, discord.Role],
     ) -> None:
         # Candidate Master's role is chosen, and named after a lower rank.
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
         renamed = make_role(guild, 'Expert')
         guild.roles = [*guild.roles, renamed]
         await user_db.set_bot_role(GUILD_ID, 'rank:candidate-master', renamed.id)

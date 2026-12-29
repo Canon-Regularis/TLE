@@ -1116,7 +1116,7 @@ async def test_events_sent_before_the_bot_is_ready_reach_both_cogs(
             'UPDATE rank_update_start SET started_at = ? WHERE id = 1',
             (now - 2 * 60 * 60,),
         )
-        await bot.user_db.set_handle(MEMBER_ID, GUILD_ID, 'Bobby')
+        await bot.user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Bobby')
         await bot.user_db.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
         bot.event_sys = event_sys
         bot.cf_cache = cache

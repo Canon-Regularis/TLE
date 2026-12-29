@@ -553,7 +553,7 @@ class OAuthServer:
             (user,) = await cf.user.info(handles=[handle])
 
             guild, member = self._member_of(pending)
-            linked = await self.bot.user_db.get_handle(member.id, guild.id)
+            linked = await self.bot.user_db.handles.get_handle(member.id, guild.id)
         except (
             cf.CodeforcesApiError,
             aiohttp.ClientError,

@@ -592,7 +592,9 @@ class RatedVc(commands.Cog):
         # Their place is held while they are checked.
         signup.checking.add(member_id)
         try:
-            handle = await self.bot.user_db.get_handle(member_id, signup.guild_id)
+            handle = await self.bot.user_db.handles.get_handle(
+                member_id, signup.guild_id
+            )
             if handle is None:
                 raise ContestCogError(RATED_VC_NO_HANDLE_TEXT)
             if await self.bot.user_db.get_ongoing_rated_vc_of(member_id):
@@ -1041,7 +1043,7 @@ class RatedVc(commands.Cog):
         member_ids = [member.user_id for member in members]
         left_at = [member.left_at for member in members]
         handles = [
-            await self.bot.user_db.get_handle(member_id, vc.guild_id)
+            await self.bot.user_db.handles.get_handle(member_id, vc.guild_id)
             for member_id in member_ids
         ]
         participations = await self._find_vc_participations(vc, handles, left_at)

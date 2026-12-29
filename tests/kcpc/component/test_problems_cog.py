@@ -1222,7 +1222,7 @@ async def test_randproblem_leaves_out_the_codeforces_problems_a_member_solved(
 ) -> None:
     cog._rng = FirstChoice()  # 1520A, unless it is left out
     await load_lists(services)
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     codeforces.solved['fakecoder'] = solved
 
     await run(bot, 'randproblem', member_ctx, 'any', 'easy')
@@ -1314,7 +1314,7 @@ async def test_randproblem_still_picks_when_the_solved_problems_cant_be_read(
 ) -> None:
     monkeypatch.setattr(problems_cog, '_SOLVED_WAIT', 0.05)
     await load_lists(services)
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     handles.handles[GUILD, MEMBER] = 'Fake_AtCoder'
     codeforces.solved['fakecoder'] = [G]
     sites.submissions['fake_atcoder'] = [submission(1, 'agc060_a')]
@@ -1352,7 +1352,7 @@ async def test_randproblem_matches_names_only_of_problems_codeforces_doesnt_list
     codeforces.contests.append(finished(1500, 'Codeforces Round 707 (Div. 1)'))
     cog._rng = FirstChoice()  # 1520A, unless it is left out
     await load_lists(services)
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     codeforces.solved['fakecoder'] = [namesake]
 
     await run(bot, 'randproblem', member_ctx, 'any', 'easy')
@@ -1369,7 +1369,7 @@ async def test_randproblem_leaves_codeforces_alone_for_a_while_after_it_fails(
     user_db: UserDbConn,
 ) -> None:
     await load_lists(services)
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     codeforces.solved['fakecoder'] = [A]
     codeforces.errors['status'] = cf.CodeforcesApiError('Call limit exceeded')
     await run(bot, 'randproblem', member_ctx, 'any', 'easy')
@@ -1400,7 +1400,7 @@ async def test_a_slow_codeforces_lookup_is_kept_for_the_next_randproblem(
 ) -> None:
     cog._rng = FirstChoice()  # 1520A, unless it is left out
     await load_lists(services)
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     codeforces.solved['fakecoder'] = [A]
     codeforces.status_gate = asyncio.Event()
     solved_wait.stop = codeforces.status_asked  # a long history
@@ -1431,7 +1431,7 @@ async def test_removing_the_cog_stops_the_codeforces_lookups_still_running(
     solved_wait: SolvedWait,
 ) -> None:
     await load_lists(services)
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     codeforces.solved['fakecoder'] = []
     codeforces.status_gate = asyncio.Event()  # never answered
     solved_wait.stop = codeforces.status_asked
@@ -1525,7 +1525,7 @@ async def test_randproblem_says_when_nothing_unsolved_is_left(
     user_db: UserDbConn,
 ) -> None:
     await load_lists(services)
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     codeforces.solved['fakecoder'] = [G]
 
     with pytest.raises(KcpcUserError) as raised:
@@ -1583,7 +1583,7 @@ async def test_randproblem_defers_publicly_before_asking_any_site(
     # Reading what a member solved can take seconds, longer than Discord
     # waits for a slash command's first answer.
     await load_lists(services)
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     codeforces.solved['fakecoder'] = []
     asked_before = list(codeforces.asked)
     when_deferred: list[list[str]] = []
