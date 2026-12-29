@@ -131,8 +131,8 @@ async def linked(user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cf_common, 'user_db', user_db)
     for member_id, (*_, handle) in ORDINARY.items():
         if handle is not None:
-            await user_db.set_handle(member_id, GUILD_ID, handle)
-    await user_db.set_handle(FIRST_ID, GUILD_ID, 'impostor')
+            await user_db.handles.set_handle(member_id, GUILD_ID, handle)
+    await user_db.handles.set_handle(FIRST_ID, GUILD_ID, 'impostor')
 
 
 @pytest.fixture
@@ -270,7 +270,7 @@ async def test_a_shared_judge_account_is_refused_however_it_is_named(
     with pytest.raises(HandleIsVjudgeError):
         await resolve('tourist', 'vjudge1')
 
-    await user_db.set_handle(DAVE, GUILD_ID, 'vjudge2')
+    await user_db.handles.set_handle(DAVE, GUILD_ID, 'vjudge2')
     for name in ('!dave', '+server'):
         with pytest.raises(HandleIsVjudgeError):
             await resolve(name)

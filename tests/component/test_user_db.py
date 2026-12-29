@@ -69,104 +69,104 @@ class TestTableCreation:
 
 class TestHandleCRUD:
     async def test_set_and_get(self, user_db):
-        await user_db.set_handle(123, 1001, 'tourist')
-        handle = await user_db.get_handle(123, 1001)
+        await user_db.handles.set_handle(123, 1001, 'tourist')
+        handle = await user_db.handles.get_handle(123, 1001)
         assert handle == 'tourist'
 
     async def test_not_found(self, user_db):
-        handle = await user_db.get_handle(999, 1001)
+        handle = await user_db.handles.get_handle(999, 1001)
         assert handle is None
 
     async def test_update_same_user(self, user_db):
-        await user_db.set_handle(123, 1001, 'tourist')
-        await user_db.set_handle(123, 1001, 'Petr')
-        handle = await user_db.get_handle(123, 1001)
+        await user_db.handles.set_handle(123, 1001, 'tourist')
+        await user_db.handles.set_handle(123, 1001, 'Petr')
+        handle = await user_db.handles.get_handle(123, 1001)
         assert handle == 'Petr'
 
     async def test_duplicate_raises(self, user_db):
-        await user_db.set_handle(123, 1001, 'tourist')
+        await user_db.handles.set_handle(123, 1001, 'tourist')
         with pytest.raises(UniqueConstraintFailed):
-            await user_db.set_handle(456, 1001, 'tourist')
+            await user_db.handles.set_handle(456, 1001, 'tourist')
 
     async def test_remove(self, user_db):
-        await user_db.set_handle(123, 1001, 'tourist')
-        rc = await user_db.remove_handle('tourist', 1001)
+        await user_db.handles.set_handle(123, 1001, 'tourist')
+        rc = await user_db.handles.remove_handle('tourist', 1001)
         assert rc == 1
-        handle = await user_db.get_handle(123, 1001)
+        handle = await user_db.handles.get_handle(123, 1001)
         assert handle is None
 
     async def test_remove_case_insensitive(self, user_db):
-        await user_db.set_handle(123, 1001, 'Tourist')
-        rc = await user_db.remove_handle('TOURIST', 1001)
+        await user_db.handles.set_handle(123, 1001, 'Tourist')
+        rc = await user_db.handles.remove_handle('TOURIST', 1001)
         assert rc == 1
 
     async def test_get_handles_for_guild(self, user_db):
-        await user_db.set_handle(1, 1001, 'alice')
-        await user_db.set_handle(2, 1001, 'bob')
-        await user_db.set_handle(3, 1002, 'charlie')
-        handles = await user_db.get_handles_for_guild(1001)
+        await user_db.handles.set_handle(1, 1001, 'alice')
+        await user_db.handles.set_handle(2, 1001, 'bob')
+        await user_db.handles.set_handle(3, 1002, 'charlie')
+        handles = await user_db.handles.get_handles_for_guild(1001)
         handle_map = dict(handles)
         assert handle_map[1] == 'alice'
         assert handle_map[2] == 'bob'
         assert 3 not in handle_map
 
     async def test_get_user_id(self, user_db):
-        await user_db.set_handle(123, 1001, 'Tourist')
-        user_id = await user_db.get_user_id('tourist', 1001)
+        await user_db.handles.set_handle(123, 1001, 'Tourist')
+        user_id = await user_db.handles.get_user_id('tourist', 1001)
         assert user_id == 123
 
     async def test_get_user_id_not_found(self, user_db):
-        user_id = await user_db.get_user_id('nonexistent', 1001)
+        user_id = await user_db.handles.get_user_id('nonexistent', 1001)
         assert user_id is None
 
 
 class TestHandleStatus:
     async def test_set_inactive(self, user_db):
-        await user_db.set_handle(1, 1001, 'alice')
-        await user_db.set_inactive([(1001, 1)])
-        handles = await user_db.get_handles_for_guild(1001)
+        await user_db.handles.set_handle(1, 1001, 'alice')
+        await user_db.handles.set_inactive([(1001, 1)])
+        handles = await user_db.handles.get_handles_for_guild(1001)
         assert len(handles) == 0
 
     async def test_update_status(self, user_db):
-        await user_db.set_handle(1, 1001, 'alice')
-        await user_db.set_handle(2, 1001, 'bob')
-        await user_db.set_inactive([(1001, 1), (1001, 2)])
-        rc = await user_db.update_status(1001, [1])
+        await user_db.handles.set_handle(1, 1001, 'alice')
+        await user_db.handles.set_handle(2, 1001, 'bob')
+        await user_db.handles.set_inactive([(1001, 1), (1001, 2)])
+        rc = await user_db.handles.update_status(1001, [1])
         assert rc == 1
-        handles = await user_db.get_handles_for_guild(1001)
+        handles = await user_db.handles.get_handles_for_guild(1001)
         assert len(handles) == 1
 
     async def test_mark_active_members(self, user_db):
-        await user_db.set_handle(1, 1001, 'alice')
-        await user_db.set_handle(2, 1001, 'bob')
-        await user_db.set_handle(3, 1002, 'carol')
-        change = await user_db.mark_active_members(1001, [2, 4])
+        await user_db.handles.set_handle(1, 1001, 'alice')
+        await user_db.handles.set_handle(2, 1001, 'bob')
+        await user_db.handles.set_handle(3, 1002, 'carol')
+        change = await user_db.handles.mark_active_members(1001, [2, 4])
         assert change == StatusChange(activated=0, deactivated=1, active=1)
-        assert await user_db.get_handles_for_guild(1001) == [(2, 'bob')]
-        assert await user_db.get_handles_for_guild(1002) == [(3, 'carol')]
+        assert await user_db.handles.get_handles_for_guild(1001) == [(2, 'bob')]
+        assert await user_db.handles.get_handles_for_guild(1002) == [(3, 'carol')]
 
     async def test_mark_active_members_marks_members_who_came_back_active(
         self, user_db
     ):
         # Back while the bot was offline: on_member_join never saw them.
-        await user_db.set_handle(1, 1001, 'alice')
-        await user_db.set_handle(2, 1001, 'bob')
-        await user_db.set_inactive([(1001, 2)])
+        await user_db.handles.set_handle(1, 1001, 'alice')
+        await user_db.handles.set_handle(2, 1001, 'bob')
+        await user_db.handles.set_inactive([(1001, 2)])
 
-        change = await user_db.mark_active_members(1001, [1, 2])
+        change = await user_db.handles.mark_active_members(1001, [1, 2])
 
         assert change == StatusChange(activated=1, deactivated=0, active=2)
-        assert await user_db.get_handles_for_guild(1001) == [
+        assert await user_db.handles.get_handles_for_guild(1001) == [
             (1, 'alice'),
             (2, 'bob'),
         ]
 
     async def test_mark_active_members_counts_only_what_changes(self, user_db):
-        await user_db.set_handle(1, 1001, 'alice')
-        await user_db.set_handle(2, 1001, 'bob')
-        await user_db.set_inactive([(1001, 2)])
+        await user_db.handles.set_handle(1, 1001, 'alice')
+        await user_db.handles.set_handle(2, 1001, 'bob')
+        await user_db.handles.set_inactive([(1001, 2)])
 
-        change = await user_db.mark_active_members(1001, [1])
+        change = await user_db.handles.mark_active_members(1001, [1])
 
         assert change == StatusChange(activated=0, deactivated=0, active=1)
 
@@ -175,29 +175,29 @@ class TestHandleStatus:
         """``active`` members of guild1 with a handle; their ids."""
         ids = list(range(1, active + 1))
         for user_id in ids:
-            await user_db.set_handle(user_id, 1001, f'handle{user_id}')
+            await user_db.handles.set_handle(user_id, 1001, f'handle{user_id}')
         return ids
 
     async def test_mark_active_members_refuses_more_than_half_at_once(self, user_db):
         ids = await self.server_of(user_db, 21)
 
         with pytest.raises(TooManyInactiveError) as refused:
-            await user_db.mark_active_members(1001, ids[:10])
+            await user_db.handles.mark_active_members(1001, ids[:10])
 
         assert (refused.value.count, refused.value.active) == (11, 21)
-        assert len(await user_db.get_handles_for_guild(1001)) == 21
+        assert len(await user_db.handles.get_handles_for_guild(1001)) == 21
 
     async def test_mark_active_members_allows_half(self, user_db):
         ids = await self.server_of(user_db, 20)
 
-        change = await user_db.mark_active_members(1001, ids[:10])
+        change = await user_db.handles.mark_active_members(1001, ids[:10])
 
         assert change == StatusChange(activated=0, deactivated=10, active=10)
 
     async def test_mark_active_members_allows_fewer_than_ten(self, user_db):
         ids = await self.server_of(user_db, 9)
 
-        change = await user_db.mark_active_members(1001, ids[:0])
+        change = await user_db.handles.mark_active_members(1001, ids[:0])
 
         assert change == StatusChange(activated=0, deactivated=9, active=0)
 
@@ -205,25 +205,25 @@ class TestHandleStatus:
         ids = await self.server_of(user_db, 11)
 
         with pytest.raises(TooManyInactiveError):
-            await user_db.mark_active_members(1001, ids[:1])
+            await user_db.handles.mark_active_members(1001, ids[:1])
 
     async def test_mark_active_members_with_force_marks_them_all(self, user_db):
         ids = await self.server_of(user_db, 21)
 
-        change = await user_db.mark_active_members(1001, ids[:1], force=True)
+        change = await user_db.handles.mark_active_members(1001, ids[:1], force=True)
 
         assert change == StatusChange(activated=0, deactivated=20, active=1)
-        assert await user_db.get_handles_for_guild(1001) == [(1, 'handle1')]
+        assert await user_db.handles.get_handles_for_guild(1001) == [(1, 'handle1')]
 
     async def test_a_refusal_still_counts_the_handles_already_inactive_out(
         self, user_db
     ):
         # More than half of those active, not of all: 10 of 19 active.
         ids = await self.server_of(user_db, 25)
-        await user_db.set_inactive([(1001, user_id) for user_id in ids[19:]])
+        await user_db.handles.set_inactive([(1001, user_id) for user_id in ids[19:]])
 
         with pytest.raises(TooManyInactiveError) as refused:
-            await user_db.mark_active_members(1001, ids[:9])
+            await user_db.handles.mark_active_members(1001, ids[:9])
 
         assert (refused.value.count, refused.value.active) == (10, 19)
 
@@ -252,41 +252,41 @@ class TestRankUpdates:
 
 class TestHandleRename:
     async def test_rename_handle(self, user_db):
-        await user_db.set_handle(1, 1001, 'old_name')
+        await user_db.handles.set_handle(1, 1001, 'old_name')
 
-        assert await user_db.rename_handle(1, 1001, 'old_name', 'New_Name')
+        assert await user_db.handles.rename_handle(1, 1001, 'old_name', 'New_Name')
 
-        assert await user_db.get_handle(1, 1001) == 'New_Name'
+        assert await user_db.handles.get_handle(1, 1001) == 'New_Name'
 
     async def test_a_handle_changed_meanwhile_is_not_renamed(self, user_db):
-        await user_db.set_handle(1, 1001, 'linked_since')
+        await user_db.handles.set_handle(1, 1001, 'linked_since')
 
-        assert not await user_db.rename_handle(1, 1001, 'old_name', 'New_Name')
+        assert not await user_db.handles.rename_handle(1, 1001, 'old_name', 'New_Name')
 
-        assert await user_db.get_handle(1, 1001) == 'linked_since'
+        assert await user_db.handles.get_handle(1, 1001) == 'linked_since'
 
     @pytest.mark.parametrize('taken', ['New_Name', 'new_name'])
     async def test_a_handle_another_member_has_is_refused(self, user_db, taken):
-        await user_db.set_handle(1, 1001, 'old_name')
-        await user_db.set_handle(2, 1001, taken)
+        await user_db.handles.set_handle(1, 1001, 'old_name')
+        await user_db.handles.set_handle(2, 1001, taken)
 
         with pytest.raises(UniqueConstraintFailed):
-            await user_db.rename_handle(1, 1001, 'old_name', 'New_Name')
+            await user_db.handles.rename_handle(1, 1001, 'old_name', 'New_Name')
 
-        assert await user_db.get_handle(1, 1001) == 'old_name'
+        assert await user_db.handles.get_handle(1, 1001) == 'old_name'
 
     async def test_the_case_alone_may_change(self, user_db):
-        await user_db.set_handle(1, 1001, 'new_name')
+        await user_db.handles.set_handle(1, 1001, 'new_name')
 
-        assert await user_db.rename_handle(1, 1001, 'new_name', 'New_Name')
+        assert await user_db.handles.rename_handle(1, 1001, 'new_name', 'New_Name')
 
-        assert await user_db.get_handle(1, 1001) == 'New_Name'
+        assert await user_db.handles.get_handle(1, 1001) == 'New_Name'
 
     async def test_another_server_s_member_may_have_it(self, user_db):
-        await user_db.set_handle(1, 1001, 'old_name')
-        await user_db.set_handle(2, 1002, 'New_Name')
+        await user_db.handles.set_handle(1, 1001, 'old_name')
+        await user_db.handles.set_handle(2, 1002, 'New_Name')
 
-        assert await user_db.rename_handle(1, 1001, 'old_name', 'New_Name')
+        assert await user_db.handles.rename_handle(1, 1001, 'old_name', 'New_Name')
 
 
 def cached(handle: str, rating: int | None = 1500, country: str | None = None):
@@ -296,17 +296,17 @@ def cached(handle: str, rating: int | None = 1500, country: str | None = None):
 
 class TestCfUsersForGuild:
     async def test_the_account_is_found_whatever_the_case(self, user_db):
-        await user_db.set_handle(1, 1001, 'tourist')
-        await user_db.cache_cf_user(cached('Tourist', 3800))
+        await user_db.handles.set_handle(1, 1001, 'tourist')
+        await user_db.handles.cache_cf_user(cached('Tourist', 3800))
 
-        [(user_id, user)] = await user_db.get_cf_users_for_guild(1001)
+        [(user_id, user)] = await user_db.handles.get_cf_users_for_guild(1001)
 
         assert (user_id, user.handle, user.rating) == (1, 'Tourist', 3800)
 
     async def test_a_member_without_a_cached_account_keeps_their_handle(self, user_db):
-        await user_db.set_handle(1, 1001, 'tourist')
+        await user_db.handles.set_handle(1, 1001, 'tourist')
 
-        [(user_id, user)] = await user_db.get_cf_users_for_guild(1001)
+        [(user_id, user)] = await user_db.handles.get_cf_users_for_guild(1001)
 
         assert (user_id, user.handle, user.rating, user.country) == (
             1,
@@ -319,22 +319,22 @@ class TestCfUsersForGuild:
     async def test_two_cached_cases_give_one_account_the_exact_one(
         self, user_db, order
     ):
-        await user_db.set_handle(1, 1001, 'Tourist')
+        await user_db.handles.set_handle(1, 1001, 'Tourist')
         accounts = [cached('Tourist', 3800), cached('TOURIST', 1200)]
         for account in accounts if order == 'exact first' else accounts[::-1]:
-            await user_db.cache_cf_user(account)
+            await user_db.handles.cache_cf_user(account)
 
-        [(user_id, user)] = await user_db.get_cf_users_for_guild(1001)
+        [(user_id, user)] = await user_db.handles.get_cf_users_for_guild(1001)
 
         assert (user_id, user.handle, user.rating) == (1, 'Tourist', 3800)
 
     async def test_only_the_server_s_active_members(self, user_db):
-        await user_db.set_handle(1, 1001, 'alice')
-        await user_db.set_handle(2, 1001, 'bob')
-        await user_db.set_handle(3, 1002, 'carol')
-        await user_db.set_inactive([(1001, 2)])
+        await user_db.handles.set_handle(1, 1001, 'alice')
+        await user_db.handles.set_handle(2, 1001, 'bob')
+        await user_db.handles.set_handle(3, 1002, 'carol')
+        await user_db.handles.set_inactive([(1001, 2)])
 
-        users = await user_db.get_cf_users_for_guild(1001)
+        users = await user_db.handles.get_cf_users_for_guild(1001)
 
         assert [(user_id, user.handle) for user_id, user in users] == [(1, 'alice')]
 
@@ -356,14 +356,14 @@ class TestCfUserCache:
             500,
             'https://example.com/photo.jpg',
         )
-        await user_db.cache_cf_user(user_tuple)
-        fetched = await user_db.fetch_cf_user('Tourist')
+        await user_db.handles.cache_cf_user(user_tuple)
+        fetched = await user_db.handles.fetch_cf_user('Tourist')
         assert fetched is not None
         assert fetched.handle == 'Tourist'
         assert fetched.rating == 3800
 
     async def test_not_found(self, user_db):
-        fetched = await user_db.fetch_cf_user('nonexistent')
+        fetched = await user_db.handles.fetch_cf_user('nonexistent')
         assert fetched is None
 
     async def test_case_insensitive(self, user_db):
@@ -382,8 +382,8 @@ class TestCfUserCache:
             500,
             'https://example.com/photo.jpg',
         )
-        await user_db.cache_cf_user(user_tuple)
-        fetched = await user_db.fetch_cf_user('tourist')
+        await user_db.handles.cache_cf_user(user_tuple)
+        fetched = await user_db.handles.fetch_cf_user('tourist')
         assert fetched is not None
 
     async def test_url_fixing(self, user_db):
@@ -402,8 +402,8 @@ class TestCfUserCache:
             0,
             '//example.com/photo.jpg',
         )
-        await user_db.cache_cf_user(user_tuple)
-        fetched = await user_db.fetch_cf_user('test')
+        await user_db.handles.cache_cf_user(user_tuple)
+        fetched = await user_db.handles.fetch_cf_user('test')
         assert fetched.titlePhoto.startswith('https:')
 
 
@@ -1251,12 +1251,12 @@ class TestAccessSettings:
         # other table, with its data.
         path = tmp_path / 'user.db'
         async with opened(path) as db:
-            await db.set_handle(1, 2, 'tourist')
+            await db.handles.set_handle(1, 2, 'tourist')
             await db.database.execute('DROP TABLE access_settings')
             await db.database.execute('DROP TABLE schema_version')
         async with opened(path) as db:
             assert await db.get_all_access_settings() == []
-            assert await db.get_handle(1, 2) == 'tourist'
+            assert await db.handles.get_handle(1, 2) == 'tourist'
 
     @pytest.mark.parametrize(
         ('guild_id', 'settings'),
@@ -1388,24 +1388,24 @@ class TestFailureLeavesNoTrace:
         assert await user_db.get_ongoing_rated_vc_ids() == []
 
     async def test_mark_active_members(self, user_db):
-        await user_db.set_handle(1, 10, 'alice')
-        await user_db.set_handle(2, 10, 'bob')
-        await user_db.set_inactive([(10, 2)])
+        await user_db.handles.set_handle(1, 10, 'alice')
+        await user_db.handles.set_handle(2, 10, 'bob')
+        await user_db.handles.set_inactive([(10, 2)])
 
         async def change():
-            await user_db.mark_active_members(10, [2])
+            await user_db.handles.mark_active_members(10, [2])
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 3
-        assert await user_db.get_handles_for_guild(10) == [(2, 'bob')]
+        assert await user_db.handles.get_handles_for_guild(10) == [(2, 'bob')]
 
     async def test_rename_handle(self, user_db):
-        await user_db.set_handle(1, 10, 'old_name')
+        await user_db.handles.set_handle(1, 10, 'old_name')
 
         async def change():
-            await user_db.rename_handle(1, 10, 'old_name', 'New_Name')
+            await user_db.handles.rename_handle(1, 10, 'old_name', 'New_Name')
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 2
-        assert await user_db.get_handle(1, 10) == 'New_Name'
+        assert await user_db.handles.get_handle(1, 10) == 'New_Name'
 
     async def test_delete_starboard_emoji(self, user_db):
         await user_db.starboard.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
@@ -1743,8 +1743,8 @@ class TestRatedVcPosts:
         assert vc.standings_message_id == 1500000000000000001
 
     async def test_the_results_give_each_rating_before_and_after(self, user_db):
-        await user_db.set_handle(1, 1001, 'alice')
-        await user_db.set_handle(2, 1002, 'bob')  # in another server only
+        await user_db.handles.set_handle(1, 1001, 'alice')
+        await user_db.handles.set_handle(2, 1002, 'bob')  # in another server only
         first = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [1])
         await user_db.record_rated_vc_results(first, {1: 100})
         vc_id = await user_db.create_rated_vc(43, 2.0, 3.0, 1001, [1, 2, 3])
@@ -1784,7 +1784,9 @@ class TestBotRoles:
 
 class TestTrustReferrals:
     async def refer(self, user_db, target, *, at, referrer=1, guild=10, cap=3):
-        return await user_db.claim_referral(guild, referrer, target, now=at, cap=cap)
+        return await user_db.referrals.claim_referral(
+            guild, referrer, target, now=at, cap=cap
+        )
 
     async def test_the_fourth_in_24_hours_is_refused(self, user_db):
         for target, at in ((2, 100.0), (3, 200.0), (4, 300.0)):
@@ -1797,7 +1799,11 @@ class TestTrustReferrals:
         # A place comes free when the first of the three turns 24 hours old.
         assert refused.referral_id is None
         assert refused.free_at == 100.0 + REFERRAL_WINDOW
-        assert [r.target_id for r in await user_db.referrals_by(10, 1)] == [4, 3, 2]
+        assert [r.target_id for r in await user_db.referrals.referrals_by(10, 1)] == [
+            4,
+            3,
+            2,
+        ]
 
     async def test_one_older_than_24_hours_no_longer_counts(self, user_db):
         for target, at in ((2, 100.0), (3, 200.0), (4, 300.0)):
@@ -1839,17 +1845,21 @@ class TestTrustReferrals:
         for target in range(2, 12):
             claim = await self.refer(user_db, target, at=100.0, cap=None)
             assert claim.referral_id is not None
-        assert len(await user_db.referrals_by(10, 1)) == 10
+        assert len(await user_db.referrals.referrals_by(10, 1)) == 10
 
     async def test_a_dropped_referral_frees_its_place(self, user_db):
         await self.refer(user_db, 2, at=100.0)
         await self.refer(user_db, 3, at=101.0)
         last = await self.refer(user_db, 4, at=102.0)
 
-        await user_db.drop_referral(last.referral_id)
+        await user_db.referrals.drop_referral(last.referral_id)
 
         assert (await self.refer(user_db, 5, at=103.0)).referral_id is not None
-        assert [r.target_id for r in await user_db.referrals_by(10, 1)] == [5, 3, 2]
+        assert [r.target_id for r in await user_db.referrals.referrals_by(10, 1)] == [
+            5,
+            3,
+            2,
+        ]
 
     async def test_two_at_once_cant_both_take_the_last_place(self, user_db):
         await self.refer(user_db, 2, at=100.0)
@@ -1860,7 +1870,7 @@ class TestTrustReferrals:
         )
 
         assert sorted(claim.referral_id is None for claim in claims) == [False, True]
-        assert len(await user_db.referrals_by(10, 1)) == 3
+        assert len(await user_db.referrals.referrals_by(10, 1)) == 3
 
     async def test_who_made_a_member_trusted_newest_first(self, user_db):
         await self.refer(user_db, 5, at=100.0, referrer=1)
@@ -1868,43 +1878,43 @@ class TestTrustReferrals:
         await self.refer(user_db, 5, at=200.0, referrer=3, guild=20)
         await self.refer(user_db, 6, at=400.0, referrer=1)
 
-        assert await user_db.referrals_of(10, 5) == [
+        assert await user_db.referrals.referrals_of(10, 5) == [
             Referral(2, 5, 300.0),
             Referral(1, 5, 100.0),
         ]
-        assert await user_db.referrals_of(20, 5) == [Referral(3, 5, 200.0)]
-        assert await user_db.referrals_by(10, 1) == [
+        assert await user_db.referrals.referrals_of(20, 5) == [Referral(3, 5, 200.0)]
+        assert await user_db.referrals.referrals_by(10, 1) == [
             Referral(1, 6, 400.0),
             Referral(1, 5, 100.0),
         ]
-        assert await user_db.referrals_of(10, 1) == []
+        assert await user_db.referrals.referrals_of(10, 1) == []
 
 
 class TestHandleRace:
     async def test_two_members_linking_one_handle_at_once(self, user_db):
         results = await asyncio.gather(
-            user_db.set_handle(1, 10, 'tourist'),
-            user_db.set_handle(2, 10, 'tourist'),
+            user_db.handles.set_handle(1, 10, 'tourist'),
+            user_db.handles.set_handle(2, 10, 'tourist'),
             return_exceptions=True,
         )
         assert results[0] == 1
         assert isinstance(results[1], UniqueConstraintFailed)
         assert results[1].handle == 'tourist'
-        assert await user_db.get_user_id('tourist', 10) == 1
+        assert await user_db.handles.get_user_id('tourist', 10) == 1
 
     async def test_switching_to_a_taken_handle_keeps_both_links(self, user_db):
-        await user_db.set_handle(1, 10, 'tourist')
-        await user_db.set_handle(2, 10, 'jiangly')
+        await user_db.handles.set_handle(1, 10, 'tourist')
+        await user_db.handles.set_handle(2, 10, 'jiangly')
         with pytest.raises(UniqueConstraintFailed):
-            await user_db.set_handle(2, 10, 'tourist')
-        assert await user_db.get_handle(1, 10) == 'tourist'
-        assert await user_db.get_handle(2, 10) == 'jiangly'
+            await user_db.handles.set_handle(2, 10, 'tourist')
+        assert await user_db.handles.get_handle(1, 10) == 'tourist'
+        assert await user_db.handles.get_handle(2, 10) == 'jiangly'
 
     async def test_a_member_may_link_their_own_handle_again(self, user_db):
-        await user_db.set_handle(1, 10, 'tourist')
-        await user_db.set_inactive([(10, 1)])
-        assert await user_db.set_handle(1, 10, 'tourist') == 1
-        assert await user_db.get_handles_for_guild(10) == [(1, 'tourist')]
+        await user_db.handles.set_handle(1, 10, 'tourist')
+        await user_db.handles.set_inactive([(10, 1)])
+        assert await user_db.handles.set_handle(1, 10, 'tourist') == 1
+        assert await user_db.handles.get_handles_for_guild(10) == [(1, 'tourist')]
 
 
 class TestUpsertsKeepOneRow:
@@ -2211,10 +2221,10 @@ class TestBatches:
         users = [make_user(handle=f'user{n}', rating=n) for n in range(50)]
 
         async def change():
-            await user_db.cache_cf_users(users)
+            await user_db.handles.cache_cf_users(users)
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 1
-        assert (await user_db.fetch_cf_user('USER7')).rating == 7
+        assert (await user_db.handles.fetch_cf_user('USER7')).rating == 7
 
     async def test_vc_results_take_as_many_statements_for_any_number_of_members(
         self, user_db
@@ -2243,8 +2253,8 @@ class TestBatches:
 
     async def test_vc_ratings_of_a_server_are_its_rated_linked_members(self, user_db):
         for user_id, handle in ((1, 'alice'), (2, 'bob'), (3, 'carol')):
-            await user_db.set_handle(user_id, 10, handle)
-        await user_db.set_handle(4, 20, 'dave')  # another server
+            await user_db.handles.set_handle(user_id, 10, handle)
+        await user_db.handles.set_handle(4, 20, 'dave')  # another server
         first = await user_db.create_rated_vc(41, 0.0, 1.0, 10, [1, 2, 4])
         await user_db.record_rated_vc_results(first, {1: 30, 2: None, 4: 5})
         second = await user_db.create_rated_vc(42, 0.0, 1.0, 10, [1])
@@ -2255,7 +2265,7 @@ class TestBatches:
         assert ratings == [(1, 'alice', 1520)]
 
     async def test_ranked_duelists_have_completed_a_duel(self, user_db, make_problem):
-        await user_db.set_handle(1, 10, 'alice')
+        await user_db.handles.set_handle(1, 10, 'alice')
         for user_id in (1, 2, 3):
             await user_db.register_duelist(user_id)
         duelid = await open_duel(user_db, make_problem, 1, 2)
@@ -2268,8 +2278,8 @@ class TestBatches:
         assert ranked == [(1, 1530, 'alice'), (2, 1470, None)]
 
     async def test_a_handle_is_removed_whatever_its_case(self, user_db):
-        await user_db.set_handle(1, 10, 'Tourist')
-        await user_db.set_handle(2, 20, 'tourist')
-        assert await user_db.remove_handle('TOURIST', 10) == 1
-        assert await user_db.get_handle(1, 10) is None
-        assert await user_db.get_handle(2, 20) == 'tourist'
+        await user_db.handles.set_handle(1, 10, 'Tourist')
+        await user_db.handles.set_handle(2, 20, 'tourist')
+        assert await user_db.handles.remove_handle('TOURIST', 10) == 1
+        assert await user_db.handles.get_handle(1, 10) is None
+        assert await user_db.handles.get_handle(2, 20) == 'tourist'

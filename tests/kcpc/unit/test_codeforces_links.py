@@ -137,7 +137,7 @@ class TestLinkedHandle:
     async def test_is_the_members_handle_in_that_guild(
         self, bot: MagicMock, user_db: UserDbConn
     ) -> None:
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
 
         assert await linked_handle(bot, GUILD_ID, MEMBER_ID) == HANDLE
         assert await linked_handle(bot, GUILD_ID, OTHER_MEMBER_ID) is None
@@ -148,9 +148,9 @@ class TestGuildHandles:
     async def test_are_the_handles_of_the_guilds_active_members(
         self, bot: MagicMock, user_db: UserDbConn
     ) -> None:
-        await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Other_Coder')
-        await user_db.set_handle(MEMBER_ID, OTHER_GUILD_ID, 'Elsewhere_Coder')
+        await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Other_Coder')
+        await user_db.handles.set_handle(MEMBER_ID, OTHER_GUILD_ID, 'Elsewhere_Coder')
 
         assert sorted(await guild_handles(bot, GUILD_ID)) == [
             (MEMBER_ID, HANDLE),
@@ -158,7 +158,7 @@ class TestGuildHandles:
         ]
 
         # TLE marks a member who left inactive.
-        await user_db.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
+        await user_db.handles.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
         assert await guild_handles(bot, GUILD_ID) == [(MEMBER_ID, HANDLE)]
 
     async def test_a_guild_without_handles_has_none(self, bot: MagicMock) -> None:
@@ -169,21 +169,21 @@ class TestHandleHolder:
     async def test_is_whoever_has_the_handle_in_any_case_even_after_leaving(
         self, bot: MagicMock, user_db: UserDbConn
     ) -> None:
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
 
         assert await handle_holder(bot, GUILD_ID, ' fake_coder ') == OTHER_MEMBER_ID
 
         # TLE marks a member who left inactive, but keeps their handle and won't
         # link it to anyone else.
-        await user_db.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
+        await user_db.handles.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
         assert await handle_holder(bot, GUILD_ID, 'FAKE_CODER') == OTHER_MEMBER_ID
         with pytest.raises(UniqueConstraintFailed):
-            await user_db.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
+            await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, HANDLE)
 
     async def test_is_none_for_a_free_handle_or_in_another_guild(
         self, bot: MagicMock, user_db: UserDbConn
     ) -> None:
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
 
         assert await handle_holder(bot, GUILD_ID, 'Other_Coder') is None
         assert await handle_holder(bot, OTHER_GUILD_ID, HANDLE) is None
@@ -255,7 +255,7 @@ class TestLink:
 
         user_info.assert_awaited_once_with(handles=['fake_coder'])
         assert await linked_handle(bot, GUILD_ID, MEMBER_ID) == HANDLE
-        assert await user_db.fetch_cf_user(HANDLE) == codeforces_user(1700)
+        assert await user_db.handles.fetch_cf_user(HANDLE) == codeforces_user(1700)
         assert member.roles == [roles['Expert']]
         member.add_roles.assert_awaited_once_with(roles['Expert'], reason=LINK_REASON)
 
@@ -285,7 +285,7 @@ class TestLink:
         member: MagicMock,
         user_db: UserDbConn,
     ) -> None:
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
         bot.oauth_state_store = sign_ins = oauth.OAuthStateStore()
         started = sign_ins.create(MEMBER_ID, GUILD_ID)
 
@@ -301,7 +301,7 @@ class TestLink:
         member: MagicMock,
         user_db: UserDbConn,
     ) -> None:
-        await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
+        await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
 
         with pytest.raises(KcpcUserError) as excinfo:
             await link(bot, guild, member, HANDLE)
@@ -326,7 +326,7 @@ class TestLink:
 
         assert str(excinfo.value) == MISSING_EXPERT
         assert await linked_handle(bot, GUILD_ID, MEMBER_ID) is None
-        assert await user_db.fetch_cf_user(HANDLE) is None
+        assert await user_db.handles.fetch_cf_user(HANDLE) is None
         member.add_roles.assert_not_awaited()
 
     async def test_a_refused_role_change_is_a_user_error_and_keeps_the_link(

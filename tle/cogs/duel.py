@@ -446,7 +446,7 @@ class Dueling(commands.Cog):
             logger.warning('Could not expire the challenge %d', duelid, exc_info=True)
 
     async def _duelist(self, guild: discord.Guild, user_id: int) -> _Duelist:
-        handle = await self.bot.user_db.get_handle(user_id, guild.id)
+        handle = await self.bot.user_db.handles.get_handle(user_id, guild.id)
         return _Duelist(user_id, guild.get_member(user_id), handle)
 
     async def _duelists(
@@ -469,7 +469,9 @@ class Dueling(commands.Cog):
             return duelist.handle
         handles: dict[str, str] = {
             handle.lower(): handle
-            for handle in await self.bot.user_db.get_handles_anywhere(duelist.user_id)
+            for handle in await self.bot.user_db.handles.get_handles_anywhere(
+                duelist.user_id
+            )
         }
         if len(handles) == 1:
             return next(iter(handles.values()))
@@ -634,7 +636,7 @@ class Dueling(commands.Cog):
         Examples:
             /duel selfregister
         """
-        if not await self.bot.user_db.get_handle(ctx.author.id, ctx.guild.id):
+        if not await self.bot.user_db.handles.get_handle(ctx.author.id, ctx.guild.id):
             raise DuelCogError(
                 f'{ctx.author.mention}, link your Codeforces account with'
                 ' `/link codeforces` before you register as a duelist.'
@@ -688,7 +690,7 @@ class Dueling(commands.Cog):
         await cf_common.resolve_handles(ctx, self.converter, (challenger, opponent))
         handles: list[str] = []
         for member in (challenger, opponent):
-            handle = await self.bot.user_db.get_handle(member.id, ctx.guild.id)
+            handle = await self.bot.user_db.handles.get_handle(member.id, ctx.guild.id)
             if handle is None:  # unlinked since
                 raise cf_common.HandleNotRegisteredError(member)
             handles.append(handle)
@@ -721,7 +723,9 @@ class Dueling(commands.Cog):
 
         # Only now, so that a refused challenge asks Codeforces nothing.
         submissions = [await cf.user.status(handle=handle) for handle in handles]
-        users = [await self.bot.user_db.fetch_cf_user(handle) for handle in handles]
+        users = [
+            await self.bot.user_db.handles.fetch_cf_user(handle) for handle in handles
+        ]
         suggested = duel_rules.suggested_rating(
             (user.rating for user in users),
             _DUEL_RATING_DELTA,
@@ -1057,7 +1061,7 @@ class Dueling(commands.Cog):
         account = (
             None
             if duelist.handle is None
-            else await self.bot.user_db.fetch_cf_user(duelist.handle)
+            else await self.bot.user_db.handles.fetch_cf_user(duelist.handle)
         )
         rating = await self.bot.user_db.get_duel_rating(member.id)
         rank = rating2rank(rating)

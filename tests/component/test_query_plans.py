@@ -40,26 +40,26 @@ def check(steps: list[str], index: str, allowed: str | None = None) -> None:
 USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     (
         'fetch_cf_user',
-        lambda db: db.fetch_cf_user('Tourist'),
+        lambda db: db.handles.fetch_cf_user('Tourist'),
         'ix_cf_user_cache_upper_handle',
         None,
     ),
     (
         'get_user_id',
-        lambda db: db.get_user_id('Tourist', 1),
+        lambda db: db.handles.get_user_id('Tourist', 1),
         'ix_user_handle_guild_upper_handle',
         None,
     ),
     (
         # Each member's account, whatever its case.
         'get_cf_users_for_guild',
-        lambda db: db.get_cf_users_for_guild(1),
+        lambda db: db.handles.get_cf_users_for_guild(1),
         'ix_cf_user_cache_upper_handle',
         None,
     ),
     (
         'mark_active_members',
-        lambda db: db.mark_active_members(1, [1]),
+        lambda db: db.handles.mark_active_members(1, [1]),
         # Either index by server serves.
         r'ix_user_handle_guild_(upper_)?handle',
         None,
@@ -72,13 +72,13 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'rename_handle',
-        lambda db: db.rename_handle(1, 1, 'Tourist', 'tourist'),
+        lambda db: db.handles.rename_handle(1, 1, 'Tourist', 'tourist'),
         'ix_user_handle_guild_upper_handle',
         None,
     ),
     (
         'remove_handle',
-        lambda db: db.remove_handle('Tourist', 1),
+        lambda db: db.handles.remove_handle('Tourist', 1),
         'ix_user_handle_guild_upper_handle',
         None,
     ),
@@ -210,7 +210,7 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ('offer_draw', lambda db: db.offer_draw(1, 2), 'INTEGER PRIMARY KEY', None),
     (
         'get_handles_anywhere',
-        lambda db: db.get_handles_anywhere(1),
+        lambda db: db.handles.get_handles_anywhere(1),
         'sqlite_autoindex_user_handle_1',
         None,
     ),
@@ -282,20 +282,20 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'claim_referral',
-        lambda db: db.claim_referral(1, 2, 3, now=0.0, cap=3),
+        lambda db: db.referrals.claim_referral(1, 2, 3, now=0.0, cap=3),
         'ix_trust_referral_referrer',
         # The at most ``cap`` rows the index found.
         r'^SCAN \(subquery|^SCAN \w+$',
     ),
     (
         'referrals_by',
-        lambda db: db.referrals_by(1, 2),
+        lambda db: db.referrals.referrals_by(1, 2),
         'ix_trust_referral_referrer',
         None,
     ),
     (
         'referrals_of',
-        lambda db: db.referrals_of(1, 2),
+        lambda db: db.referrals.referrals_of(1, 2),
         'ix_trust_referral_target',
         None,
     ),

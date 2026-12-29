@@ -404,16 +404,16 @@ def cases(sizes: Sizes) -> list[Case]:
 
     async def cache_one_by_one(c: Connections) -> None:
         for user in users:
-            await c.user.cache_cf_user(user)
+            await c.user.handles.cache_cf_user(user)
 
     async def vcratings_before(c: Connections) -> None:
-        for user_id, _ in await c.user.get_handles_for_guild(int(SMALL_GUILD)):
+        for user_id, _ in await c.user.handles.get_handles_for_guild(int(SMALL_GUILD)):
             await c.user.get_vc_rating(user_id, default_if_not_exist=False)
 
     async def ranklist_before(c: Connections) -> None:
         for user_id, _ in await c.user.get_duelists():
             if await c.user.get_num_duel_completed(user_id) > 0:
-                await c.user.get_handle(user_id, int(BIG_GUILD))
+                await c.user.handles.get_handle(user_id, int(BIG_GUILD))
 
     async def problemsets_before(c: Connections) -> None:
         for contest_id in some_contests:
@@ -442,12 +442,14 @@ def cases(sizes: Sizes) -> list[Case]:
         )
 
     return [
-        same(lambda c: c.user.fetch_cf_user('USER777'), 'fetch_cf_user'),
-        same(lambda c: c.user.get_user_id('USER5', int(BIG_GUILD)), 'get_user_id'),
+        same(lambda c: c.user.handles.fetch_cf_user('USER777'), 'fetch_cf_user'),
+        same(
+            lambda c: c.user.handles.get_user_id('USER5', int(BIG_GUILD)), 'get_user_id'
+        ),
         Case(
             'remove_handle',
             remove_handle_before,
-            lambda c: c.user.remove_handle('nobody', int(BIG_GUILD)),
+            lambda c: c.user.handles.remove_handle('nobody', int(BIG_GUILD)),
         ),
         same(lambda c: c.user.check_duel_challenge(member), 'check_duel_challenge'),
         same(lambda c: c.user.get_duels(member), 'get_duels'),
@@ -475,7 +477,7 @@ def cases(sizes: Sizes) -> list[Case]:
         Case(
             f'cache {many_users} accounts',
             cache_one_by_one,
-            lambda c: c.user.cache_cf_users(users),
+            lambda c: c.user.handles.cache_cf_users(users),
             loop=True,
         ),
         Case(

@@ -248,7 +248,7 @@ async def test_an_old_user_db_keeps_its_data(tmp_path: Path) -> None:
     db = UserDbConn(str(path))
     await db.connect()
     try:
-        assert await db.get_handle(1, int(GUILD)) == 'tourist'
+        assert await db.handles.get_handle(1, int(GUILD)) == 'tourist'
         assert await db.get_duel_rating(1) == 1600
         # The old starboard, in the tables of today's.
         assert await db.starboard.get_starboard_emojis(int(GUILD)) == [STAR]

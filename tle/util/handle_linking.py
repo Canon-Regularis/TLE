@@ -128,10 +128,10 @@ async def link_handle(
     try:
         # The link and the account it shows, together.
         async with user_db.transaction():
-            if not replace and await user_db.get_handle(member.id, guild.id):
+            if not replace and await user_db.handles.get_handle(member.id, guild.id):
                 raise AlreadyLinkedError('You have already linked a Codeforces handle.')
-            await user_db.set_handle(member.id, guild.id, user.handle)
-            await user_db.cache_cf_user(user)
+            await user_db.handles.set_handle(member.id, guild.id, user.handle)
+            await user_db.handles.cache_cf_user(user)
     except db.UniqueConstraintFailed as exc:
         raise HandleTakenError(
             f'The handle {markdown.code(user.handle)} is already associated with '
@@ -236,7 +236,7 @@ async def maybe_add_trusted_role(
     The trusted role is the one the server chose, or else the one
     ``constants.TLE_TRUSTED`` names (``discord_common.staff_role``).
     """
-    handle = await user_db.get_handle(member.id, member.guild.id)
+    handle = await user_db.handles.get_handle(member.id, member.guild.id)
     if not handle:
         log.warning(
             f'WARN: handle not found in guild {member.guild.name} ({member.guild.id})'

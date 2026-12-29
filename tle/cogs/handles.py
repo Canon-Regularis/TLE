@@ -565,7 +565,7 @@ class Handles(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
-        await self.bot.user_db.set_inactive([(member.guild.id, member.id)])
+        await self.bot.user_db.handles.set_inactive([(member.guild.id, member.id)])
 
     @hybrid.command(brief="Mark this server's current members as active")
     @app_commands.describe(
@@ -596,7 +596,7 @@ class Handles(commands.Cog):
                 'a few minutes.'
             )
         try:
-            change = await self.bot.user_db.mark_active_members(
+            change = await self.bot.user_db.handles.mark_active_members(
                 ctx.guild.id, [m.id for m in ctx.guild.members], force=force
             )
         except db.TooManyInactiveError as e:
@@ -609,7 +609,7 @@ class Handles(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
-        rc = await self.bot.user_db.update_status(member.guild.id, [member.id])
+        rc = await self.bot.user_db.handles.update_status(member.guild.id, [member.id])
         if rc != 1:
             return  # no handle linked here
         # The status above is kept up to date anyway; the rank role is not
@@ -619,7 +619,7 @@ class Handles(commands.Cog):
         # A server that turned automatic updates off manages rank roles itself.
         if not await self.bot.user_db.has_auto_role_update_enabled(member.guild.id):
             return
-        handle = await self.bot.user_db.get_handle(member.id, member.guild.id)
+        handle = await self.bot.user_db.handles.get_handle(member.id, member.guild.id)
         if handle is None:  # unlinked since
             return
         try:
@@ -650,7 +650,7 @@ class Handles(commands.Cog):
                 self.logger.info(f'Handle status of {where} not updated: {problem}.')
                 continue
             try:
-                change = await self.bot.user_db.mark_active_members(
+                change = await self.bot.user_db.handles.mark_active_members(
                     guild.id, [member.id for member in guild.members]
                 )
             except db.DatabaseDisabledError:
@@ -928,7 +928,9 @@ class Handles(commands.Cog):
         in ``matched``, in lower case, are found already, and not looked up.
         """
         member_by_handle: dict[str, discord.Member] = {}
-        for user_id, handle in await self.bot.user_db.get_handles_for_guild(guild.id):
+        for user_id, handle in await self.bot.user_db.handles.get_handles_for_guild(
+            guild.id
+        ):
             member = guild.get_member(user_id)
             if member is not None and handle.lower() not in matched:
                 member_by_handle[handle] = member
@@ -937,7 +939,7 @@ class Handles(commands.Cog):
         users = await cf.resolve_redirects(
             builtins.list(member_by_handle), skip_filter=True
         )
-        await self.bot.user_db.cache_cf_users(builtins.list(users.values()))
+        await self.bot.user_db.handles.cache_cf_users(builtins.list(users.values()))
         await self._save_renames(guild, member_by_handle, users)
 
     async def _post_rank_changes(
@@ -1037,7 +1039,7 @@ class Handles(commands.Cog):
         # Member.
         shown = ctx.author if member is None else member
         lines = []
-        handle = await self.bot.user_db.get_handle(shown.id, ctx.guild.id)
+        handle = await self.bot.user_db.handles.get_handle(shown.id, ctx.guild.id)
         if handle:
             url = f'{cf.PROFILE_BASE_URL}{handle}'
             lines.append(_linked_handle_line('Codeforces', handle, url))
@@ -1176,7 +1178,7 @@ class Handles(commands.Cog):
                 'moderator to link your handle.'
             )
 
-        if await self.bot.user_db.get_handle(ctx.author.id, ctx.guild.id):
+        if await self.bot.user_db.handles.get_handle(ctx.author.id, ctx.guild.id):
             raise HandleCogError(oauth.ALREADY_LINKED_TEXT)
 
         self.bot.oauth_state_store.revoke(ctx.author.id)
@@ -1229,10 +1231,10 @@ class Handles(commands.Cog):
             /handle get member:@alice
             ;handle get @alice
         """
-        handle = await self.bot.user_db.get_handle(member.id, ctx.guild.id)
+        handle = await self.bot.user_db.handles.get_handle(member.id, ctx.guild.id)
         if not handle:
             raise HandleCogError(f"{member.mention} hasn't linked a Codeforces handle.")
-        user = await self.bot.user_db.fetch_cf_user(handle)
+        user = await self.bot.user_db.handles.fetch_cf_user(handle)
         embed = _make_profile_embed(member, user, mode='get')
         await ctx.send(embed=embed)
 
@@ -1245,7 +1247,7 @@ class Handles(commands.Cog):
             /handle rget handle:tourist
             ;handle rget tourist
         """
-        user_id = await self.bot.user_db.get_user_id(handle, ctx.guild.id)
+        user_id = await self.bot.user_db.handles.get_user_id(handle, ctx.guild.id)
         if not user_id:
             raise HandleCogError(
                 f'No member of this server has linked {markdown.code(handle)}.'
@@ -1257,7 +1259,7 @@ class Handles(commands.Cog):
                 f'{markdown.code(handle)} was linked by someone who has left this '
                 'server.'
             )
-        user = await self.bot.user_db.fetch_cf_user(handle)
+        user = await self.bot.user_db.handles.fetch_cf_user(handle)
         embed = _make_profile_embed(member, user, mode='get')
         await ctx.send(embed=embed)
 
@@ -1282,13 +1284,13 @@ class Handles(commands.Cog):
         (handle,) = await cf_common.resolve_handles(
             ctx, self.converter, [handle], maxcnt=1
         )
-        user_id = await self.bot.user_db.get_user_id(handle, ctx.guild.id)
+        user_id = await self.bot.user_db.handles.get_user_id(handle, ctx.guild.id)
         if user_id is None:
             raise HandleCogError(
                 f'No member of this server has linked {markdown.code(handle)}.'
             )
 
-        await self.bot.user_db.remove_handle(handle, ctx.guild.id)
+        await self.bot.user_db.handles.remove_handle(handle, ctx.guild.id)
         member = ctx.guild.get_member(user_id)
         # A member who left the server (TLE keeps their handle) has no roles here.
         if member is not None:
@@ -1312,7 +1314,7 @@ class Handles(commands.Cog):
             ;handle unmagic
         """
         member = ctx.author
-        handle = await self.bot.user_db.get_handle(member.id, ctx.guild.id)
+        handle = await self.bot.user_db.handles.get_handle(member.id, ctx.guild.id)
         if handle is None:
             discord_common.undo_cooldown(ctx)  # Codeforces wasn't asked
             raise HandleCogError(
@@ -1333,7 +1335,7 @@ class Handles(commands.Cog):
         Examples:
             ;handle unmagic_all
         """
-        pairs = await self.bot.user_db.get_handles_for_guild(ctx.guild.id)
+        pairs = await self.bot.user_db.handles.get_handles_for_guild(ctx.guild.id)
         # A moderator's, for every member, so its requests to Codeforces wait
         # their turn.
         async with ctx.typing():
@@ -1401,11 +1403,11 @@ class Handles(commands.Cog):
             new = markdown.code(user.handle)
             try:
                 async with self.bot.user_db.transaction():
-                    renamed = await self.bot.user_db.rename_handle(
+                    renamed = await self.bot.user_db.handles.rename_handle(
                         user_id, guild.id, handle, user.handle
                     )
                     if renamed:
-                        await self.bot.user_db.cache_cf_user(user)
+                        await self.bot.user_db.handles.cache_cf_user(user)
             except db.UniqueConstraintFailed:
                 renames.skipped.append(
                     f'{old} \N{RIGHTWARDS ARROW} {new}: another member here has '
@@ -1468,10 +1470,12 @@ class Handles(commands.Cog):
                 if member is None:
                     continue
                 if score > 0:
-                    handle = await self.bot.user_db.get_handle(user_id, ctx.guild.id)
+                    handle = await self.bot.user_db.handles.get_handle(
+                        user_id, ctx.guild.id
+                    )
                     if handle is None:
                         continue  # unlinked since
-                    user = await self.bot.user_db.fetch_cf_user(handle)
+                    user = await self.bot.user_db.handles.fetch_cf_user(handle)
                     if user is None:
                         continue
                     discord_handle = member.display_name
@@ -1507,7 +1511,7 @@ class Handles(commands.Cog):
         """
         # An empty argument says nothing.
         country_list = [country.title() for country in countries if country]
-        res = await self.bot.user_db.get_cf_users_for_guild(ctx.guild.id)
+        res = await self.bot.user_db.handles.get_cf_users_for_guild(ctx.guild.id)
         users = [
             (member, cf_user.handle, cf_user.rating)
             for user_id, cf_user in res
@@ -1543,7 +1547,7 @@ class Handles(commands.Cog):
         """Update the rank role of each member of ``guild`` with a linked
         handle; see _update_ranks.
         """
-        res = await self.bot.user_db.get_handles_for_guild(guild.id)
+        res = await self.bot.user_db.handles.get_handles_for_guild(guild.id)
         return await self._update_ranks(guild, res)
 
     async def _update_ranks(
@@ -1571,7 +1575,7 @@ class Handles(commands.Cog):
         users = await cf.resolve_redirects(
             builtins.list(member_by_handle), skip_filter=True
         )
-        await self.bot.user_db.cache_cf_users(builtins.list(users.values()))
+        await self.bot.user_db.handles.cache_cf_users(builtins.list(users.values()))
         await self._save_renames(guild, member_by_handle, users)
 
         def not_updated(member: discord.Member, handle: str, reason: _Reason) -> None:
@@ -1639,7 +1643,7 @@ class Handles(commands.Cog):
                 continue
             where = f'member {member.id} in server {guild.name} ({guild.id})'
             try:
-                renamed = await self.bot.user_db.rename_handle(
+                renamed = await self.bot.user_db.handles.rename_handle(
                     member.id, guild.id, handle, user.handle
                 )
             except db.UniqueConstraintFailed:
@@ -1663,7 +1667,9 @@ class Handles(commands.Cog):
         """Make an embed containing a list of rank changes and top rating
         increases for the members of this guild.
         """
-        user_id_handle_pairs = await self.bot.user_db.get_handles_for_guild(guild.id)
+        user_id_handle_pairs = await self.bot.user_db.handles.get_handles_for_guild(
+            guild.id
+        )
         member_handle_pairs = [
             (guild.get_member(user_id), handle)
             for user_id, handle in user_id_handle_pairs
@@ -2084,7 +2090,7 @@ class Handles(commands.Cog):
         # that two referrals at once can't both take the last place; dropped
         # again if the role isn't given.
         cap = None if self._is_staff(author) else _REFERRALS_PER_DAY
-        claim = await self.bot.user_db.claim_referral(
+        claim = await self.bot.user_db.referrals.claim_referral(
             guild.id, author.id, target_user.id, now=time.time(), cap=cap
         )
         if claim.referral_id is None:
@@ -2102,10 +2108,10 @@ class Handles(commands.Cog):
                 reason=f'Referred by {ctx.author.name} ({ctx.author.id})',
             )
         except discord_common.RoleRefused as e:
-            await self.bot.user_db.drop_referral(claim.referral_id)
+            await self.bot.user_db.referrals.drop_referral(claim.referral_id)
             raise HandleCogError(_trusted_refused(e.problem))
         except discord.HTTPException as e:
-            await self.bot.user_db.drop_referral(claim.referral_id)
+            await self.bot.user_db.referrals.drop_referral(claim.referral_id)
             self.logger.warning(
                 f'Could not make {target_user.id} trusted in guild {guild.id}: {e}'
             )
@@ -2227,8 +2233,8 @@ class Handles(commands.Cog):
         """
         guild = ctx.guild
         user_db = self.bot.user_db
-        made_by = await user_db.referrals_of(guild.id, member_id)
-        made = await user_db.referrals_by(guild.id, member_id)
+        made_by = await user_db.referrals.referrals_of(guild.id, member_id)
+        made = await user_db.referrals.referrals_by(guild.id, member_id)
         if made_by:
             latest = made_by[0]
             intro = (

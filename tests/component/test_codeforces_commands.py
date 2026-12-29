@@ -163,7 +163,7 @@ async def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
         monkeypatch.setattr(TLEBot, 'user', property(lambda _: me))
         settings = GuildAccess(frozenset({BOT_CHANNEL_ID}))
         await bot.access.change(GUILD_ID, lambda _: settings)
-        await bot.user_db.cache_cf_user(
+        await bot.user_db.handles.cache_cf_user(
             User(
                 handle=HANDLE,
                 firstName=None,

@@ -1,5 +1,6 @@
 """What the repositories of user.db share: the database as the type checker
-sees it, its rows, and the ``Repository`` they build on.
+sees it, its rows, the errors they raise, and the ``Repository`` they build
+on.
 """
 
 from collections import namedtuple
@@ -7,7 +8,17 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, cast
 
+from discord.ext import commands
+
 from tle.kcpc.core.db import Database, ExecResult
+
+
+class UserDbError(commands.CommandError):
+    pass
+
+
+class DatabaseDisabledError(UserDbError):
+    pass
 
 
 def _expect_one(result: ExecResult) -> None:

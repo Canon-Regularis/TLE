@@ -1,25 +1,37 @@
-import dataclasses
 import sqlite3
 import time
 from collections import namedtuple
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Mapping
 from contextlib import AbstractAsyncContextManager
 from enum import IntEnum
 from typing import Any, Literal, cast, overload
 
-from discord.ext import commands
-
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.migrations import open_database
-from tle.util import codeforces_api as cf
 from tle.util.db import user_migrations
 from tle.util.db.user._base import (
+    DatabaseDisabledError as DatabaseDisabledError,
+    UserDbError as UserDbError,
     _NamedRowDatabase as _NamedRowDatabase,
     _expect_one as _expect_one,
     namedtuple_factory as namedtuple_factory,
 )
 from tle.util.db.user.access_settings import AccessSettingsRepo
 from tle.util.db.user.bot_roles import BotRoleRepo
+from tle.util.db.user.handles import (
+    MASS_INACTIVE_MIN as MASS_INACTIVE_MIN,
+    HandleRepo,
+    StatusChange as StatusChange,
+    TooManyInactiveError as TooManyInactiveError,
+    UniqueConstraintFailed as UniqueConstraintFailed,
+    too_many_inactive as too_many_inactive,
+)
+from tle.util.db.user.referrals import (
+    REFERRAL_WINDOW as REFERRAL_WINDOW,
+    Referral as Referral,
+    ReferralClaim as ReferralClaim,
+    ReferralRepo,
+)
 from tle.util.db.user.starboard import StarboardRepo
 
 DEFAULT_VC_RATING = 1500
@@ -79,56 +91,6 @@ class ResultsPost(IntEnum):
     DONE = 2
 
 
-class UserDbError(commands.CommandError):
-    pass
-
-
-class DatabaseDisabledError(UserDbError):
-    pass
-
-
-class UniqueConstraintFailed(UserDbError):
-    """A handle that another member of the server has linked."""
-
-    def __init__(self, handle: str) -> None:
-        super().__init__(f'The handle {handle!r} is linked to another member.')
-        self.handle = handle
-
-
-class TooManyInactiveError(UserDbError):
-    """A status update that would mark too many of a server's handles inactive
-    at once (see ``too_many_inactive``); nothing was changed.
-    """
-
-    def __init__(self, count: int, active: int) -> None:
-        super().__init__(f'{count} of the {active} active handles would go inactive.')
-        self.count = count
-        self.active = active
-
-
-# Fewer handles than this may always go inactive at once.
-MASS_INACTIVE_MIN = 10
-
-
-def too_many_inactive(count: int, active: int) -> bool:
-    """Whether marking ``count`` of a server's ``active`` handles inactive at
-    once is too many to trust: at least ``MASS_INACTIVE_MIN``, and more than
-    half. A member list that only partly loaded looks like that.
-    """
-    return count >= MASS_INACTIVE_MIN and count * 2 > active
-
-
-@dataclasses.dataclass(frozen=True)
-class StatusChange:
-    """What a status update changed: handles ``activated`` and
-    ``deactivated``, and how many are ``active`` after it.
-    """
-
-    activated: int
-    deactivated: int
-    active: int
-
-
 # A member's open gitgud challenge. ``guild_id`` is the server it was given
 # in and ``handle`` the one it is judged with; both None for one given before
 # migration 8. ``p_index`` is the problem's index, as text: its column is one
@@ -156,56 +118,6 @@ class RatedVcBusyError(UserDbError):
         self.user_ids = user_ids
 
 
-# How far back the limit on ;handle refer counts a member's referrals.
-REFERRAL_WINDOW = 24 * 60 * 60
-
-
-@dataclasses.dataclass(frozen=True)
-class ReferralClaim:
-    """A referral that ``claim_referral`` recorded, as ``referral_id``; or,
-    with ``referral_id`` None, one it refused because the limit is reached,
-    and when the referrer may refer again, as ``free_at``.
-    """
-
-    referral_id: int | None
-    free_at: float | None
-
-
-@dataclasses.dataclass(frozen=True)
-class Referral:
-    """``referrer_id`` made ``target_id`` trusted at ``referred_at``."""
-
-    referrer_id: int
-    target_id: int
-    referred_at: float
-
-
-def _referral(row: Any) -> Referral:
-    return Referral(row.referrer_id, row.target_id, float(row.referred_at))
-
-
-_CF_USER_UPSERT = """
-    INSERT INTO cf_user_cache
-    (
-        handle, first_name, last_name, country, city, organization,
-        contribution, rating, maxRating, last_online_time,
-        registration_time, friend_of_count, title_photo)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT (handle) DO UPDATE SET
-        first_name = excluded.first_name,
-        last_name = excluded.last_name,
-        country = excluded.country,
-        city = excluded.city,
-        organization = excluded.organization,
-        contribution = excluded.contribution,
-        rating = excluded.rating,
-        maxRating = excluded.maxRating,
-        last_online_time = excluded.last_online_time,
-        registration_time = excluded.registration_time,
-        friend_of_count = excluded.friend_of_count,
-        title_photo = excluded.title_photo
-"""
-
 # A member's latest rating in rated vcs, for a query that names the member
 # u.user_id; NULL if they have none.
 _LATEST_VC_RATING = """
@@ -229,6 +141,8 @@ class UserDbConn:
         # Each feature's SQL, on the database connected now.
         self.access_settings = AccessSettingsRepo(lambda: self.database)
         self.bot_roles = BotRoleRepo(lambda: self.database)
+        self.handles = HandleRepo(lambda: self.database)
+        self.referrals = ReferralRepo(lambda: self.database)
         self.starboard = StarboardRepo(lambda: self.database)
 
     @property
@@ -461,159 +375,6 @@ class UserDbConn:
             _expect_one(await db.execute(query1, (user_id, challenge_id)))
             _expect_one(await db.execute(query2, (status, challenge_id, Gitgud.GITGUD)))
             return 1
-
-    async def cache_cf_user(self, user: Any) -> int:
-        result = await self.database.execute(_CF_USER_UPSERT, user)
-        return result.rowcount
-
-    async def cache_cf_users(self, users: Iterable[Any]) -> int:
-        """Cache each of ``users``, in one statement; the rows changed."""
-        return await self.database.executemany(_CF_USER_UPSERT, users)
-
-    async def fetch_cf_user(self, handle: str) -> Any:
-        query = """
-            SELECT
-                handle, first_name, last_name, country, city, organization,
-                contribution, rating, maxRating, last_online_time,
-                registration_time, friend_of_count, title_photo
-            FROM cf_user_cache
-            WHERE UPPER(handle) = UPPER(?)
-        """
-        user = await self.database.fetchone(query, (handle,))
-        return cf.fix_urls(cf.User._make(user)) if user else None
-
-    async def set_handle(self, user_id: int, guild_id: int, handle: str) -> int:
-        """Link ``handle`` to the member, in place of any handle they had.
-
-        A handle that another member of the server has linked raises
-        ``UniqueConstraintFailed``, and changes nothing.
-        """
-        query = """
-            INSERT INTO user_handle (user_id, guild_id, handle, active)
-            VALUES (?, ?, ?, 1)
-            ON CONFLICT (user_id, guild_id)
-            DO UPDATE SET handle = excluded.handle, active = 1
-        """
-        try:
-            result = await self.database.execute(query, (user_id, guild_id, handle))
-        except sqlite3.IntegrityError as error:
-            # The other unique key: the server's handles.
-            if 'user_handle.guild_id, user_handle.handle' not in str(error):
-                raise
-            raise UniqueConstraintFailed(handle) from error
-        return result.rowcount
-
-    async def rename_handle(
-        self, user_id: int, guild_id: int, old: str, new: str
-    ) -> bool:
-        """Link the member to ``new``, the handle Codeforces now gives their
-        account ``old``; whether it was renamed. A member whose handle is no
-        longer ``old`` is left as they are.
-
-        A handle that another member of the server has linked, in any case,
-        raises ``UniqueConstraintFailed``, and changes nothing.
-        """
-        async with self.transaction() as db:
-            other = await db.fetchone(
-                """
-                SELECT user_id FROM user_handle
-                WHERE guild_id = ? AND UPPER(handle) = UPPER(?) AND user_id != ?
-                """,
-                (guild_id, new, user_id),
-            )
-            if other is not None:
-                raise UniqueConstraintFailed(new)
-            result = await db.execute(
-                """
-                UPDATE user_handle SET handle = ?
-                WHERE user_id = ? AND guild_id = ? AND handle = ?
-                """,
-                (new, user_id, guild_id, old),
-            )
-        return result.rowcount == 1
-
-    async def set_inactive(self, guild_id_user_id_pairs: list[tuple[int, int]]) -> int:
-        query = """
-            UPDATE user_handle SET active = 0
-            WHERE guild_id = ? AND user_id = ?
-        """
-        return await self.database.executemany(query, guild_id_user_id_pairs)
-
-    async def get_handle(self, user_id: int, guild_id: int) -> str | None:
-        query = """
-            SELECT handle FROM user_handle
-            WHERE user_id = ? AND guild_id = ?
-        """
-        res = await self.database.fetchone(query, (user_id, guild_id))
-        return res[0] if res else None
-
-    async def get_user_id(self, handle: str, guild_id: int) -> int | None:
-        query = """
-            SELECT user_id FROM user_handle
-            WHERE UPPER(handle) = UPPER(?) AND guild_id = ?
-        """
-        res = await self.database.fetchone(query, (handle, guild_id))
-        return res[0] if res else None
-
-    async def remove_handle(self, handle: str, guild_id: int) -> int:
-        # The rows are found by a SELECT: as a DELETE's own WHERE, SQLite
-        # searches the server's handles by guild alone, not by UPPER(handle).
-        query = """
-            DELETE FROM user_handle WHERE rowid IN (
-                SELECT rowid FROM user_handle
-                WHERE UPPER(handle) = UPPER(?) AND guild_id = ?
-            )
-        """
-        result = await self.database.execute(query, (handle, guild_id))
-        return result.rowcount
-
-    async def get_handles_for_guild(self, guild_id: int) -> list[tuple[int, str]]:
-        query = """
-            SELECT
-                user_id,
-                handle
-            FROM user_handle
-            WHERE guild_id = ? AND active = 1
-        """
-        res = await self.database.fetchall(query, (guild_id,))
-        return [(user_id, handle) for user_id, handle in res]
-
-    async def get_handles_anywhere(self, user_id: int) -> list[str]:
-        """The member's handles in every server, linked now or before they
-        left it.
-        """
-        query = 'SELECT handle FROM user_handle WHERE user_id = ?'
-        return [row.handle for row in await self.database.fetchall(query, (user_id,))]
-
-    async def get_cf_users_for_guild(self, guild_id: int) -> list[Any]:
-        """(member id, Codeforces account) of each active member of the server
-        with a handle, from the cache.
-
-        The account is found whatever the handle's case, the exact case first.
-        A member whose account isn't cached comes with their handle alone, and
-        no rating.
-        """
-        query = """
-            SELECT
-                u.user_id, u.handle AS stored, c.handle, c.first_name,
-                c.last_name, c.country, c.city, c.organization, c.contribution,
-                c.rating, c.maxRating, c.last_online_time, c.registration_time,
-                c.friend_of_count, c.title_photo
-            FROM user_handle AS u
-            LEFT JOIN cf_user_cache AS c
-            ON UPPER(c.handle) = UPPER(u.handle)
-            WHERE u.guild_id = ? AND u.active = 1
-        """
-        found: dict[int, cf.User] = {}
-        for row in await self.database.fetchall(query, (guild_id,)):
-            user_id = row.user_id
-            if user_id in found and row.handle != row.stored:
-                continue  # a row of another case; the exact one wins
-            user = cf.User._make(row[2:])
-            if user.handle is None:  # not cached
-                user = user._replace(handle=row.stored)
-            found[user_id] = user
-        return list(found.items())
 
     async def get_reminder_settings(self, guild_id: int) -> Any:
         query = """
@@ -1119,59 +880,6 @@ class UserDbConn:
         query = 'SELECT 1 AS x FROM auto_role_update WHERE guild_id = ?'
         return await self.database.fetchone(query, (guild_id,)) is not None
 
-    async def update_status(self, guild_id: int, active_ids: list[int]) -> int:
-        placeholders = ', '.join(['?'] * len(active_ids))
-        if not active_ids:
-            return 0
-        active_query = """
-            UPDATE user_handle
-            SET active = 1
-            WHERE user_id IN ({})
-            AND guild_id = ?
-        """.format(placeholders)
-        result = await self.database.execute(active_query, (*active_ids, guild_id))
-        return result.rowcount
-
-    async def mark_active_members(
-        self, guild_id: int, member_ids: Collection[int], *, force: bool = False
-    ) -> StatusChange:
-        """Mark the handles of the server's members ``member_ids`` active and
-        all others inactive, in one transaction.
-
-        Unless ``force``, a change that would mark too many handles inactive at
-        once (see ``too_many_inactive``) raises ``TooManyInactiveError``, and
-        changes nothing.
-        """
-        present = set(member_ids)
-        async with self.transaction() as db:
-            rows = await db.fetchall(
-                'SELECT user_id, active FROM user_handle WHERE guild_id = ?',
-                (guild_id,),
-            )
-            active = [row.user_id for row in rows if row.active == 1]
-            inactive = [row.user_id for row in rows if row.active != 1]
-            to_activate = [user_id for user_id in inactive if user_id in present]
-            to_deactivate = [user_id for user_id in active if user_id not in present]
-            if not force and too_many_inactive(len(to_deactivate), len(active)):
-                raise TooManyInactiveError(len(to_deactivate), len(active))
-            if to_activate:
-                await db.executemany(
-                    'UPDATE user_handle SET active = 1'
-                    ' WHERE user_id = ? AND guild_id = ?',
-                    [(user_id, guild_id) for user_id in to_activate],
-                )
-            if to_deactivate:
-                await db.executemany(
-                    'UPDATE user_handle SET active = 0'
-                    ' WHERE user_id = ? AND guild_id = ?',
-                    [(user_id, guild_id) for user_id in to_deactivate],
-                )
-        return StatusChange(
-            activated=len(to_activate),
-            deactivated=len(to_deactivate),
-            active=len(active) - len(to_deactivate) + len(to_activate),
-        )
-
     # Rated VC stuff
 
     async def create_rated_vc(
@@ -1522,84 +1230,19 @@ class UserDbConn:
             )
             return RatedVcLeave.LATE
 
-    # Trust referrals
+    # Members' handles: their repository's methods that the KCPC bridge
+    # (tle/kcpc/bot/codeforces_links.py) reads, here too, as it reaches the
+    # bot's user_db without importing tle.util.db (see its fake in KCPC's
+    # tests).
 
-    async def claim_referral(
-        self,
-        guild_id: int,
-        referrer_id: int,
-        target_id: int,
-        *,
-        now: float,
-        cap: int | None,
-    ) -> ReferralClaim:
-        """Record that ``referrer_id`` makes ``target_id`` trusted in server
-        ``guild_id`` at ``now``, unless they already made ``cap`` members
-        trusted there in the 24 hours before; ``cap`` None is no limit.
+    async def get_handle(self, user_id: int, guild_id: int) -> str | None:
+        return await self.handles.get_handle(user_id, guild_id)
 
-        Counting and recording happen in one transaction, which every other
-        task waits for, so that two referrals at once can't both take the
-        last place.
-        """
-        since = now - REFERRAL_WINDOW
-        count_query = """
-            SELECT COUNT(*) AS n, MIN(referred_at) AS oldest FROM (
-                SELECT referred_at FROM trust_referral
-                WHERE guild_id = ? AND referrer_id = ? AND referred_at > ?
-                ORDER BY referred_at DESC LIMIT ?
-            )
-        """
-        insert_query = """
-            INSERT INTO trust_referral (guild_id, referrer_id, target_id, referred_at)
-            VALUES (?, ?, ?, ?)
-        """
-        async with self.transaction() as db:
-            if cap is not None:
-                row = await db.fetchone(
-                    count_query, (guild_id, referrer_id, since, cap)
-                )
-                assert row is not None, 'COUNT always gives a row'
-                if row.n >= cap:
-                    # A place comes free when the oldest of the last ``cap``
-                    # turns 24 hours old.
-                    return ReferralClaim(None, float(row.oldest) + REFERRAL_WINDOW)
-            result = await db.execute(
-                insert_query, (guild_id, referrer_id, target_id, now)
-            )
-            assert result.lastrowid is not None
-            return ReferralClaim(result.lastrowid, None)
+    async def get_user_id(self, handle: str, guild_id: int) -> int | None:
+        return await self.handles.get_user_id(handle, guild_id)
 
-    async def drop_referral(self, referral_id: int) -> None:
-        """Forget a referral that didn't make its member trusted after all, so
-        that it doesn't count toward the limit.
-        """
-        await self.database.execute(
-            'DELETE FROM trust_referral WHERE id = ?', (referral_id,)
-        )
-
-    async def referrals_by(self, guild_id: int, member_id: int) -> list[Referral]:
-        """The members ``member_id`` made trusted in server ``guild_id``,
-        newest first.
-        """
-        query = """
-            SELECT referrer_id, target_id, referred_at FROM trust_referral
-            WHERE guild_id = ? AND referrer_id = ?
-            ORDER BY referred_at DESC
-        """
-        rows = await self.database.fetchall(query, (guild_id, member_id))
-        return [_referral(row) for row in rows]
-
-    async def referrals_of(self, guild_id: int, member_id: int) -> list[Referral]:
-        """Who made ``member_id`` trusted in server ``guild_id``, newest
-        first: more than one if they lost the role and were referred again.
-        """
-        query = """
-            SELECT referrer_id, target_id, referred_at FROM trust_referral
-            WHERE guild_id = ? AND target_id = ?
-            ORDER BY referred_at DESC
-        """
-        rows = await self.database.fetchall(query, (guild_id, member_id))
-        return [_referral(row) for row in rows]
+    async def get_handles_for_guild(self, guild_id: int) -> list[tuple[int, str]]:
+        return await self.handles.get_handles_for_guild(guild_id)
 
     # The roles the bot gives, and the access settings: their repositories'
     # methods, here too for tle/access and tle/util/bot_roles, which take any

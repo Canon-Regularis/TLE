@@ -91,9 +91,9 @@ async def cog_env(user_db):
     bot.user_db = user_db
 
     # Register a handle for our test user
-    await user_db.set_handle(12345, 1, 'tourist')
+    await user_db.handles.set_handle(12345, 1, 'tourist')
     cf_user = _make_user(handle='tourist', rating=3000)
-    await user_db.cache_cf_user(cf_user)
+    await user_db.handles.cache_cf_user(cf_user)
 
     # Set up cf_cache mock
     contest = _make_contest(id=1)
@@ -209,7 +209,7 @@ class TestGimme:
         mock_cf.user.status = AsyncMock(return_value=[])
 
         # Need to rebind fetch_cf_user since we need the handle
-        bot.user_db.fetch_cf_user = AsyncMock(
+        bot.user_db.handles.fetch_cf_user = AsyncMock(
             return_value=_make_user(handle='tourist', rating=3000)
         )
 
@@ -233,7 +233,7 @@ class TestGimme:
 
         mock_cf.user.status = AsyncMock(return_value=[])
 
-        bot.user_db.fetch_cf_user = AsyncMock(
+        bot.user_db.handles.fetch_cf_user = AsyncMock(
             return_value=_make_user(handle='tourist', rating=9999)
         )
 
@@ -668,7 +668,7 @@ class TestJudgedAsGiven:
     async def test_staff_of_another_server_cannot_skip_it(self, cog_env, codeforces):
         cog, ctx, bot, problems = cog_env
         _origin(bot, 'works')
-        await bot.user_db.set_handle(OTHER_ID, HERE, 'other')
+        await bot.user_db.handles.set_handle(OTHER_ID, HERE, 'other')
         await bot.user_db.new_challenge(
             OTHER_ID, ISSUED, problems[0], 0, guild_id=THERE, handle='other'
         )
@@ -700,7 +700,7 @@ class TestJudgedAsGiven:
         # The member left, not the moderator, who uses it (MEMBER_ID).
         _origin(bot, situation, left=(OTHER_ID,))
         if linked_here:
-            await bot.user_db.set_handle(OTHER_ID, HERE, 'other')
+            await bot.user_db.handles.set_handle(OTHER_ID, HERE, 'other')
         await bot.user_db.new_challenge(
             OTHER_ID,
             ISSUED,
@@ -728,7 +728,7 @@ class TestJudgedAsGiven:
         cog, ctx, bot, problems = cog_env
         # The moderator (MEMBER_ID) left THERE; the member is still in it.
         _origin(bot, 'member left', left=(MEMBER_ID,))
-        await bot.user_db.set_handle(OTHER_ID, HERE, 'other')
+        await bot.user_db.handles.set_handle(OTHER_ID, HERE, 'other')
         await bot.user_db.new_challenge(
             OTHER_ID, ISSUED, problems[0], 0, guild_id=THERE, handle='other'
         )

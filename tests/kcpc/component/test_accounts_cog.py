@@ -765,7 +765,7 @@ async def test_link_codeforces_refuses_a_member_who_has_a_handle(
     repo: AccountRepo,
     codeforces: FakeCodeforces,
 ) -> None:
-    await user_db.set_handle(MEMBER, GUILD, 'OldCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'OldCoder')
     codeforces.add('FakeCoder')
 
     with pytest.raises(KcpcUserError) as raised:
@@ -786,7 +786,7 @@ async def test_link_codeforces_refuses_a_handle_another_member_has(
     repo: AccountRepo,
     codeforces: FakeCodeforces,
 ) -> None:
-    await user_db.set_handle(OTHER_MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(OTHER_MEMBER, GUILD, 'FakeCoder')
     codeforces.add('FakeCoder')
 
     with pytest.raises(HandleTaken):
@@ -803,11 +803,11 @@ async def test_link_codeforces_refuses_a_handle_a_member_who_left_has(
     repo: AccountRepo,
     codeforces: FakeCodeforces,
 ) -> None:
-    await user_db.set_handle(OTHER_MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(OTHER_MEMBER, GUILD, 'FakeCoder')
     # TLE keeps the handle of a member who leaves, marked inactive, and won't
     # link it to anyone else.
-    await user_db.set_inactive([(GUILD, OTHER_MEMBER)])
-    assert await user_db.get_handles_for_guild(GUILD) == []
+    await user_db.handles.set_inactive([(GUILD, OTHER_MEMBER)])
+    assert await user_db.handles.get_handles_for_guild(GUILD) == []
     codeforces.add('FakeCoder')
 
     with pytest.raises(HandleTaken, match='ask a moderator or admin to remove it'):
@@ -1158,7 +1158,7 @@ async def test_verify_codeforces_links_the_handle_for_tle_too(
         "TLE's commands, such as gitgud, duels and rank roles, use it too."
     )
     # In TLE's table, with the rank role, as ;handle set would.
-    assert await user_db.get_handle(MEMBER, GUILD) == 'FakeCoder'
+    assert await user_db.handles.get_handle(MEMBER, GUILD) == 'FakeCoder'
     expert = server.roles['Expert']
     assert member.roles == [expert]
     member.add_roles.assert_awaited_once_with(
@@ -1193,7 +1193,7 @@ async def test_other_features_read_a_verified_atcoder_handle_until_it_is_unlinke
     assert await handles.linked_handles(GUILD, 'atcoder') == [(MEMBER, 'FakeAtCoder')]
     assert await handles.linked_handles(OTHER_GUILD, 'atcoder') == []
     # Codeforces handles are TLE's, which features read through the bridge.
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     assert await handles.linked_handle(GUILD, MEMBER, 'codeforces') is None
     assert await handles.linked_handles(GUILD, 'codeforces') == []
 
@@ -1255,12 +1255,12 @@ async def test_verify_codeforces_refuses_once_a_moderator_set_a_handle(
 ) -> None:
     codeforces.add('FakeCoder', organization=TOKEN)
     await start_linking(bot, server, member, 'codeforces', 'FakeCoder')
-    await user_db.set_handle(MEMBER, GUILD, 'ModsChoice')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'ModsChoice')
 
     with pytest.raises(KcpcUserError, match='already set to ModsChoice'):
         await run(bot, 'link verify', ctx, 'codeforces')
 
-    assert await user_db.get_handle(MEMBER, GUILD) == 'ModsChoice'
+    assert await user_db.handles.get_handle(MEMBER, GUILD) == 'ModsChoice'
 
 
 async def test_verify_codeforces_links_nothing_if_tle_refuses_the_handle(
@@ -1275,12 +1275,12 @@ async def test_verify_codeforces_links_nothing_if_tle_refuses_the_handle(
     codeforces.add('FakeCoder', organization=TOKEN)
     await start_linking(bot, server, member, 'codeforces', 'FakeCoder')
     # Another member gets the handle meanwhile, e.g. from a moderator.
-    await user_db.set_handle(OTHER_MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(OTHER_MEMBER, GUILD, 'FakeCoder')
 
     with pytest.raises(KcpcUserError, match='already associated with another user'):
         await run(bot, 'link verify', ctx, 'codeforces')
 
-    assert await user_db.get_handle(MEMBER, GUILD) is None
+    assert await user_db.handles.get_handle(MEMBER, GUILD) is None
     assert member.roles == []
     # The member can try again once the handle is theirs.
     assert await repo.get_challenge(GUILD, MEMBER, 'codeforces') is not None
@@ -1429,7 +1429,7 @@ async def test_a_codeforces_link_is_completed_if_discord_refuses_the_rank_roles(
         'the role.'
     )
     # The handle is linked all the same, so the link is completed.
-    assert await user_db.get_handle(MEMBER, GUILD) == 'Fake_Coder'
+    assert await user_db.handles.get_handle(MEMBER, GUILD) == 'Fake_Coder'
     assert await repo.get_challenge(GUILD, MEMBER, 'codeforces') is None
     assert await repo.snapshot('codeforces', 'Fake_Coder') == AccountSnapshot(
         'codeforces', 'Fake_Coder', 1700, 1800, 'expert', None, NOW
@@ -1703,7 +1703,7 @@ async def test_unlink_atcoder_without_a_link_says_so(
 async def test_unlink_codeforces_points_to_the_moderators(
     bot: KcpcBot, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
 
     with pytest.raises(KcpcUserError) as raised:
         await run(bot, 'unlink', ctx, 'codeforces')
@@ -1714,7 +1714,7 @@ async def test_unlink_codeforces_points_to_the_moderators(
         'Your Codeforces handle is also used by gitgud, duels and rank roles, so '
         'a moderator or admin unlinks it, with `;handle remove`.'
     )
-    assert await user_db.get_handle(MEMBER, GUILD) == 'FakeCoder'
+    assert await user_db.handles.get_handle(MEMBER, GUILD) == 'FakeCoder'
 
 
 # /kcpc accounts
@@ -1788,7 +1788,7 @@ async def test_the_admin_commands_are_for_admins_only(
 
 async def link_both(user_db: UserDbConn, repo: AccountRepo, user_id: int) -> None:
     """Link FakeCoder on Codeforces and FakeAtCoder on AtCoder to the member."""
-    await user_db.set_handle(user_id, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(user_id, GUILD, 'FakeCoder')
     await repo.link(
         LinkedAccount(
             GUILD, user_id, 'atcoder', 'FakeAtCoder', 'affiliation-token', NOW
@@ -1897,7 +1897,7 @@ async def test_profile_shows_stale_ratings_with_a_note_if_they_cant_be_refreshed
     clock: FakeClock,
 ) -> None:
     await link_both(user_db, repo, MEMBER)
-    await user_db.set_handle(MEMBER, GUILD, 'Fake_Coder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'Fake_Coder')
     await repo.save_snapshots(
         [
             snapshot('codeforces', 'Fake_Coder', 1500, rank='specialist'),
@@ -1989,7 +1989,7 @@ async def test_profile_of_accounts_without_ratings(
 async def test_profile_leaves_out_a_peak_it_doesnt_know(
     bot: KcpcBot, ctx: MagicMock, user_db: UserDbConn, repo: AccountRepo
 ) -> None:
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
     await repo.save_snapshots(
         [AccountSnapshot('codeforces', 'FakeCoder', 1700, None, 'expert', None, NOW)]
     )
@@ -2028,7 +2028,7 @@ async def add_ranked(
     for n in range(count):
         user_id = 1_500_000_000_000_000_000 + n
         server.add_member(user_id)
-        await user_db.set_handle(user_id, GUILD, f'Coder{n:02}')
+        await user_db.handles.set_handle(user_id, GUILD, f'Coder{n:02}')
         await repo.save_snapshots(
             [snapshot('codeforces', f'Coder{n:02}', 2000 - 10 * n, rank='master')]
         )
@@ -2042,10 +2042,10 @@ async def test_rank_lists_members_by_rating_unrated_last_and_where_you_are(
     repo: AccountRepo,
 ) -> None:
     server.add_member(OTHER_MEMBER)
-    await user_db.set_handle(MEMBER, GUILD, 'Fake_Coder')
-    await user_db.set_handle(OTHER_MEMBER, GUILD, 'TopCoder')
-    await user_db.set_handle(1_600_000_000_000_000_001, GUILD, 'Unfetched')
-    await user_db.set_handle(LEFT, GUILD, 'LeftCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'Fake_Coder')
+    await user_db.handles.set_handle(OTHER_MEMBER, GUILD, 'TopCoder')
+    await user_db.handles.set_handle(1_600_000_000_000_000_001, GUILD, 'Unfetched')
+    await user_db.handles.set_handle(LEFT, GUILD, 'LeftCoder')
     await repo.save_snapshots(
         [
             snapshot('codeforces', 'fake_coder', 1700, rank='expert'),
@@ -2113,7 +2113,7 @@ async def test_rank_atcoder_ranks_the_atcoder_links(
     user_db: UserDbConn,
     repo: AccountRepo,
 ) -> None:
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')  # not on this one
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')  # not on this one
     server.add_member(OTHER_MEMBER)
     for user_id, handle in ((MEMBER, 'FakeAtCoder'), (OTHER_MEMBER, 'Better')):
         await repo.link(
@@ -2170,9 +2170,9 @@ async def test_the_refresh_job_refreshes_the_accounts_of_the_bots_guilds_members
     second.add_member(MEMBER)
     second.add_member(OTHER_MEMBER)
     bot.test_guilds = [first.guild, second.guild]
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
-    await user_db.set_handle(MEMBER, OTHER_GUILD, 'FakeCoder')
-    await user_db.set_handle(OTHER_MEMBER, OTHER_GUILD, 'OtherCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(MEMBER, OTHER_GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(OTHER_MEMBER, OTHER_GUILD, 'OtherCoder')
     for guild_id in (GUILD, OTHER_GUILD):
         await repo.link(
             LinkedAccount(
@@ -2180,7 +2180,7 @@ async def test_the_refresh_job_refreshes_the_accounts_of_the_bots_guilds_members
             )
         )
     # Nothing shows the ratings of someone who left, so they aren't fetched.
-    await user_db.set_handle(LEFT, GUILD, 'LeftCoder')
+    await user_db.handles.set_handle(LEFT, GUILD, 'LeftCoder')
     await repo.link(
         LinkedAccount(GUILD, LEFT, 'atcoder', 'LeftAtCoder', 'affiliation-token', NOW)
     )
@@ -2218,8 +2218,8 @@ async def test_the_refresh_job_leaves_out_a_guild_the_allow_list_leaves_out(
     bot.access = SimpleNamespace(  # type: ignore[attr-defined]
         guild_allowed=lambda guild_id: guild_id == GUILD
     )
-    await user_db.set_handle(MEMBER, GUILD, 'FakeCoder')
-    await user_db.set_handle(OTHER_MEMBER, OTHER_GUILD, 'OtherCoder')
+    await user_db.handles.set_handle(MEMBER, GUILD, 'FakeCoder')
+    await user_db.handles.set_handle(OTHER_MEMBER, OTHER_GUILD, 'OtherCoder')
     await repo.link(
         LinkedAccount(
             OTHER_GUILD,

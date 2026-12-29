@@ -373,7 +373,7 @@ async def resolve_handle_pairs(
     server_handles: list[str] = []
     if '+server' in unique:
         unique.remove('+server')
-        linked = await get_user_db().get_handles_for_guild(ctx.guild.id)
+        linked = await get_user_db().handles.get_handles_for_guild(ctx.guild.id)
         server_handles = [handle for _, handle in linked if handle not in unique]
     # Counted before any lookup, so that a long list costs nothing.
     count = len(unique) + len(server_handles)
@@ -394,7 +394,7 @@ async def resolve_handle_pairs(
             if isinstance(name, str)
             else name
         )
-        handle = await get_user_db().get_handle(member.id, ctx.guild.id)
+        handle = await get_user_db().handles.get_handle(member.id, ctx.guild.id)
         if handle is None:
             raise HandleNotRegisteredError(member)
         pairs.append((name, handle))
@@ -437,7 +437,7 @@ async def members_to_handles(
 ) -> list[str]:
     handles = []
     for member in members:
-        handle = await get_user_db().get_handle(member.id, guild_id)
+        handle = await get_user_db().handles.get_handle(member.id, guild_id)
         if handle is None:
             raise HandleNotRegisteredError(member)
         handles.append(handle)
