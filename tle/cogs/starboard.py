@@ -302,7 +302,9 @@ class Starboard(commands.Cog):
         """The server's starboard emojis, those with ``current`` in them first."""
         if interaction.guild_id is None:
             return []  # in a DM: no server, no emojis
-        emojis = await self.bot.user_db.get_starboard_emojis(interaction.guild_id)
+        emojis = await self.bot.user_db.starboard.get_starboard_emojis(
+            interaction.guild_id
+        )
         # Discord takes no suggestion longer than 100 characters.
         emojis = [emoji for emoji in emojis if len(emoji) <= _CHOICE_LIMIT]
         typed = current.strip()
@@ -322,7 +324,7 @@ class Starboard(commands.Cog):
         if not discord_common.bot_works_in(self.bot, guild_id):
             return  # ALLOWED_GUILD_IDS leaves the server out: nothing is reposted
         emoji = str(payload.emoji)
-        entry = await self.bot.user_db.get_starboard_entry(guild_id, emoji)
+        entry = await self.bot.user_db.starboard.get_starboard_entry(guild_id, emoji)
         if entry is None:
             return
         channel_id, threshold, color = entry
@@ -352,20 +354,22 @@ class Starboard(commands.Cog):
         of the others, unless the server keeps them.
         """
         user_db = self.bot.user_db
-        follow = await user_db.get_starboard_follow_deletes(guild_id)
+        follow = await user_db.starboard.get_starboard_follow_deletes(guild_id)
         to_delete: list[tuple[str, int, int | None]] = []
         # A repost being made holds the lock until it is recorded, so it is
         # found here; one made later sees the message was deleted.
         async with self.locks.setdefault(guild_id, asyncio.Lock()):
             for message_id in message_ids:
                 self.deleted[message_id] = None
-                if await user_db.remove_starboard_message(starboard_msg_id=message_id):
+                if await user_db.starboard.remove_starboard_message(
+                    starboard_msg_id=message_id
+                ):
                     self.logger.info(f'Forgot repost {message_id}, which was deleted')
                 if not follow:
                     continue
-                for repost in await user_db.get_starboard_reposts(message_id):
+                for repost in await user_db.starboard.get_starboard_reposts(message_id):
                     to_delete.append(repost)
-                    await user_db.remove_starboard_message(
+                    await user_db.starboard.remove_starboard_message(
                         original_msg_id=message_id, emoji=repost[0]
                     )
             while len(self.deleted) > _DELETED_KEPT:
@@ -380,7 +384,9 @@ class Starboard(commands.Cog):
         made before channels were recorded, in ``emoji``'s starboard channel.
         """
         if channel_id is None:
-            entry = await self.bot.user_db.get_starboard_entry(guild_id, emoji)
+            entry = await self.bot.user_db.starboard.get_starboard_entry(
+                guild_id, emoji
+            )
             channel_id = None if entry is None else entry[0]
         channel = discord_common.message_channel(
             None if channel_id is None else self.bot.get_channel(channel_id)
@@ -547,7 +553,9 @@ class Starboard(commands.Cog):
         async with lock:
             if message.id in self.deleted:
                 return
-            if await self.bot.user_db.check_exists_starboard_message(message.id, emoji):
+            if await self.bot.user_db.starboard.check_exists_starboard_message(
+                message.id, emoji
+            ):
                 return
             # Not `color or ...`: 0, which is #000000, is a colour too.
             if color is None:
@@ -571,7 +579,7 @@ class Starboard(commands.Cog):
                 ('read starred messages', channel.id),
                 ('repost them', starboard_channel.id),
             )
-            await self.bot.user_db.add_starboard_message(
+            await self.bot.user_db.starboard.add_starboard_message(
                 message.id, star_msg.id, guild.id, emoji, starboard_channel.id
             )
             self.logger.info(f'Added message {message.id} to starboard under {emoji}')
@@ -669,11 +677,13 @@ class Starboard(commands.Cog):
         if not is_emoji(emoji):
             raise StarboardCogError(BAD_EMOJI_TEXT)
         colour = constants._DEFAULT_COLOR if color is None else parse_colour(color)
-        await self.bot.user_db.add_starboard_emoji(
+        await self.bot.user_db.starboard.add_starboard_emoji(
             ctx.guild.id, emoji, threshold, colour
         )
         reactions = _reactions(threshold, emoji)
-        entry = await self.bot.user_db.get_starboard_entry(ctx.guild.id, emoji)
+        entry = await self.bot.user_db.starboard.get_starboard_entry(
+            ctx.guild.id, emoji
+        )
         if entry is None:
             text = ADDED_WITHOUT_CHANNEL_TEXT.format(
                 emoji=emoji, reactions=reactions, colour=_colour_text(colour)
@@ -697,7 +707,9 @@ class Starboard(commands.Cog):
         Examples:
             /starboard delete ⭐
         """
-        if not await self.bot.user_db.delete_starboard_emoji(ctx.guild.id, emoji):
+        if not await self.bot.user_db.starboard.delete_starboard_emoji(
+            ctx.guild.id, emoji
+        ):
             raise StarboardCogError(NOT_ON_STARBOARD_TEXT.format(emoji=emoji))
         await ctx.send(
             embed=discord_common.embed_success(DELETED_TEXT.format(emoji=emoji))
@@ -720,7 +732,7 @@ class Starboard(commands.Cog):
         Examples:
             /starboard edit_threshold ⭐ 10
         """
-        changed = await self.bot.user_db.update_starboard_threshold(
+        changed = await self.bot.user_db.starboard.update_starboard_threshold(
             ctx.guild.id, emoji, threshold
         )
         if not changed:
@@ -743,7 +755,7 @@ class Starboard(commands.Cog):
             ;starboard edit_color ⭐ ffd700
         """
         colour = parse_colour(color)
-        changed = await self.bot.user_db.update_starboard_color(
+        changed = await self.bot.user_db.starboard.update_starboard_color(
             ctx.guild.id, emoji, colour
         )
         if not changed:
@@ -773,7 +785,9 @@ class Starboard(commands.Cog):
         emoji = emoji.strip()
         if not is_emoji(emoji):
             raise StarboardCogError(BAD_EMOJI_TEXT)
-        await self.bot.user_db.set_starboard_channel(ctx.guild.id, emoji, channel.id)
+        await self.bot.user_db.starboard.set_starboard_channel(
+            ctx.guild.id, emoji, channel.id
+        )
         text = HERE_TEXT.format(emoji=emoji, channel=channel.mention)
         missing = _missing(channel, ctx.guild.me, _POST_PERMISSIONS)
         if not missing:
@@ -799,7 +813,9 @@ class Starboard(commands.Cog):
         Examples:
             /starboard clear ⭐
         """
-        cleared = await self.bot.user_db.clear_starboard_channel(ctx.guild.id, emoji)
+        cleared = await self.bot.user_db.starboard.clear_starboard_channel(
+            ctx.guild.id, emoji
+        )
         if not cleared:
             raise StarboardCogError(NO_CHANNEL_TEXT.format(emoji=emoji))
         await ctx.send(
@@ -829,14 +845,14 @@ class Starboard(commands.Cog):
         """
         message_id = message_id_in(message, ctx.guild.id)
         user_db = self.bot.user_db
-        removed = await user_db.remove_starboard_message(
+        removed = await user_db.starboard.remove_starboard_message(
             original_msg_id=message_id, emoji=emoji
         )
         if not removed:
             # The link of the repost, then.
-            found = await user_db.get_starboard_original(message_id)
+            found = await user_db.starboard.get_starboard_original(message_id)
             if found is not None:
-                removed = await user_db.remove_starboard_message(
+                removed = await user_db.starboard.remove_starboard_message(
                     original_msg_id=found[0], emoji=emoji
                 )
         if not removed:
@@ -859,9 +875,13 @@ class Starboard(commands.Cog):
             ;starboard follow_deletes yes
         """
         if on is None:
-            on = await self.bot.user_db.get_starboard_follow_deletes(ctx.guild.id)
+            on = await self.bot.user_db.starboard.get_starboard_follow_deletes(
+                ctx.guild.id
+            )
         else:
-            await self.bot.user_db.set_starboard_follow_deletes(ctx.guild.id, on)
+            await self.bot.user_db.starboard.set_starboard_follow_deletes(
+                ctx.guild.id, on
+            )
         text = FOLLOWING_DELETES_TEXT if on else KEEPING_REPOSTS_TEXT
         await ctx.send(embed=discord_common.embed_success(text))
 

@@ -190,13 +190,13 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ('gitlog', lambda db: db.gitlog(1), 'ix_challenge_user_id_issue_time', None),
     (
         'get_starboard_original',
-        lambda db: db.get_starboard_original(1),
+        lambda db: db.starboard.get_starboard_original(1),
         'ix_starboard_message_v1_starboard_msg_id',
         None,
     ),
     (
         'remove_starboard_message by repost',
-        lambda db: db.remove_starboard_message(starboard_msg_id=1),
+        lambda db: db.starboard.remove_starboard_message(starboard_msg_id=1),
         'ix_starboard_message_v1_starboard_msg_id',
         None,
     ),
