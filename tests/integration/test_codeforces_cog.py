@@ -154,7 +154,7 @@ class TestValidateGitgudStatus:
         cog, ctx, bot, problems = cog_env
         # Create an active challenge
         p = problems[0]
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             12345, datetime.datetime.now().timestamp(), p, 0, guild_id=None, handle=None
         )
         with pytest.raises(CodeforcesCogError, match='active challenge'):
@@ -184,7 +184,7 @@ class TestGitgud:
         assert call_args.kwargs['embed'] is not None
 
         # Should have stored challenge in DB
-        active = await bot.user_db.check_challenge(12345)
+        active = await bot.user_db.gitgud.check_challenge(12345)
         assert active is not None
 
 
@@ -327,31 +327,33 @@ class TestForcedNogud:
 
     async def test_so_does_a_member_whose_challenges_are_all_finished(self, cog_env):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             OTHER_ID, ISSUED, problems[0], 0, guild_id=None, handle=None
         )
-        challenge_id, *_ = await bot.user_db.check_challenge(OTHER_ID)
-        await bot.user_db.complete_challenge(OTHER_ID, challenge_id, ISSUED + 60, 8)
+        challenge_id, *_ = await bot.user_db.gitgud.check_challenge(OTHER_ID)
+        await bot.user_db.gitgud.complete_challenge(
+            OTHER_ID, challenge_id, ISSUED + 60, 8
+        )
 
         with pytest.raises(CodeforcesCogError, match='has no gitgud challenge'):
             await Codeforces._nogud.callback(cog, ctx, _member())
 
         # The finished challenge stays in their history.
-        assert len(await bot.user_db.gitlog(OTHER_ID)) == 1
+        assert len(await bot.user_db.gitgud.gitlog(OTHER_ID)) == 1
 
     async def test_an_active_challenge_is_skipped_and_leaves_the_history(self, cog_env):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             OTHER_ID, ISSUED, problems[0], 0, guild_id=1, handle='other'
         )
 
         await Codeforces._nogud.callback(cog, ctx, _member())
 
         ctx.send.assert_awaited_once_with('Challenge skip forced.')
-        assert await bot.user_db.check_challenge(OTHER_ID) is None
-        assert await bot.user_db.gitlog(OTHER_ID) == []
+        assert await bot.user_db.gitgud.check_challenge(OTHER_ID) is None
+        assert await bot.user_db.gitgud.gitlog(OTHER_ID) == []
         # Unlike after their own nogud, gitgud may give them the problem again.
-        assert await bot.user_db.get_noguds(OTHER_ID) == set()
+        assert await bot.user_db.gitgud.get_noguds(OTHER_ID) == set()
 
 
 # --- One gitgud command at a time ---
@@ -370,7 +372,7 @@ class TestOneGitgudCommandAtATime:
     ):
         cog, ctx, bot, problems = cog_env
         # An old challenge, which each of them would act on if it ran.
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, ISSUED, problems[0], 0, guild_id=None, handle=None
         )
         arguments = (_member(MEMBER_ID),) if name == '_nogud' else ()
@@ -382,13 +384,13 @@ class TestOneGitgudCommandAtATime:
         # It did nothing: no answer, no request, and the challenge is as it was.
         ctx.send.assert_not_awaited()
         assert codeforces.asked_while_typing == []
-        assert await bot.user_db.check_challenge(MEMBER_ID) is not None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is not None
         # The command already running still holds the member.
         assert MEMBER_ID in cf_common.active_groups['gitgud']
 
     async def test_the_command_already_running_carries_on(self, cog_env, codeforces):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, ISSUED, problems[0], 0, guild_id=None, handle=None
         )
         asked, release = asyncio.Event(), asyncio.Event()
@@ -464,7 +466,7 @@ class TestJudgedAsGiven:
     async def test_another_server_is_refused_and_named(self, cog_env, codeforces, name):
         cog, ctx, bot, problems = cog_env
         _origin(bot, 'works')
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, ISSUED, problems[0], 0, guild_id=THERE, handle='tourist'
         )
         codeforces.status.return_value = [_make_submission(problems[0])]
@@ -478,8 +480,8 @@ class TestJudgedAsGiven:
         )
         assert codeforces.asked_while_typing == []
         cf_common.resolve_handles.assert_not_awaited()
-        assert await bot.user_db.check_challenge(MEMBER_ID) is not None
-        assert await bot.user_db.get_noguds(MEMBER_ID) == set()
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is not None
+        assert await bot.user_db.gitgud.get_noguds(MEMBER_ID) == set()
 
     @pytest.mark.parametrize('situation', ['left', 'unlisted', 'member left'])
     async def test_once_the_bot_no_longer_works_there_it_is_claimed_anywhere(
@@ -487,7 +489,7 @@ class TestJudgedAsGiven:
     ):
         cog, ctx, bot, problems = cog_env
         _origin(bot, situation)
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, GIVEN, problems[0], 0, guild_id=THERE, handle='Given'
         )
         codeforces.status.return_value = [_sent_at(problems[0], int(GIVEN) + 60)]
@@ -499,13 +501,13 @@ class TestJudgedAsGiven:
         assert codeforces.status.await_args.kwargs == {'handle': 'Given'}
         cf_common.resolve_handles.assert_not_awaited()
         assert 'Given gained 8 points' in ctx.send.await_args.args[0]
-        assert await bot.user_db.check_challenge(MEMBER_ID) is None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is None
 
     async def test_a_renamed_account_is_judged_under_its_new_handle(
         self, cog_env, codeforces, monkeypatch
     ):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, GIVEN, problems[0], 0, guild_id=HERE, handle='OldName'
         )
 
@@ -530,7 +532,7 @@ class TestJudgedAsGiven:
 
     async def test_nogud_needs_no_handle_linked_here(self, cog_env, codeforces):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, ISSUED, problems[0], 0, guild_id=HERE, handle='tourist'
         )
 
@@ -538,7 +540,7 @@ class TestJudgedAsGiven:
 
         ctx.send.assert_awaited_once_with('Challenge skipped.')
         cf_common.resolve_handles.assert_not_awaited()
-        assert await bot.user_db.check_challenge(MEMBER_ID) is None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is None
 
     @pytest.mark.parametrize(
         ('situation', 'given_in'),
@@ -555,7 +557,7 @@ class TestJudgedAsGiven:
     ):
         cog, ctx, bot, problems = cog_env
         _origin(bot, situation)
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID,
             ISSUED,
             problems[0],
@@ -567,11 +569,11 @@ class TestJudgedAsGiven:
         await Codeforces.nogud.callback(cog, ctx)
 
         ctx.send.assert_awaited_once_with('Challenge skipped.')
-        assert await bot.user_db.check_challenge(MEMBER_ID) is None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is None
 
     async def test_the_handle_it_was_given_with_judges_it(self, cog_env, codeforces):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, GIVEN, problems[0], 0, guild_id=HERE, handle='Given'
         )
         # Solved by the handle linked here now: it doesn't count.
@@ -585,7 +587,7 @@ class TestJudgedAsGiven:
         assert [call.kwargs for call in codeforces.status.await_args_list] == [
             {'handle': 'Given'}
         ]
-        assert await bot.user_db.check_challenge(MEMBER_ID) is not None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is not None
 
     @pytest.mark.parametrize(
         ('at', 'counts'),
@@ -597,7 +599,7 @@ class TestJudgedAsGiven:
         self, cog_env, codeforces, at, counts, handle
     ):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID,
             GIVEN,
             problems[0],
@@ -613,7 +615,7 @@ class TestJudgedAsGiven:
         else:
             with pytest.raises(CodeforcesCogError, match="haven't completed"):
                 await Codeforces.gotgud.callback(cog, ctx)
-        assert (await bot.user_db.check_challenge(MEMBER_ID) is None) == counts
+        assert (await bot.user_db.gitgud.check_challenge(MEMBER_ID) is None) == counts
 
     @pytest.mark.parametrize(
         ('contest_id', 'index', 'counts'),
@@ -624,7 +626,7 @@ class TestJudgedAsGiven:
         self, cog_env, codeforces, contest_id, index, counts
     ):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, GIVEN, problems[0], 0, guild_id=HERE, handle='tourist'
         )
         twin = _make_problem(contestId=contest_id, index=index, name='Easy')
@@ -635,27 +637,27 @@ class TestJudgedAsGiven:
         else:
             with pytest.raises(CodeforcesCogError, match="haven't completed"):
                 await Codeforces.gotgud.callback(cog, ctx)
-        assert (await bot.user_db.check_challenge(MEMBER_ID) is None) == counts
+        assert (await bot.user_db.gitgud.check_challenge(MEMBER_ID) is None) == counts
 
     async def test_an_index_kept_as_a_number_still_matches(self, cog_env, codeforces):
         cog, ctx, bot, _ = cog_env
         # Its column holds numbers, so the index 1 comes back as one.
         problem = _make_problem(contestId=1, index='1', name='Numbered')
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, GIVEN, problem, 0, guild_id=HERE, handle='tourist'
         )
         codeforces.status.return_value = [_sent_at(problem, int(GIVEN) + 60)]
 
         await Codeforces.gotgud.callback(cog, ctx)
 
-        assert await bot.user_db.check_challenge(MEMBER_ID) is None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is None
 
     async def test_an_older_challenge_is_judged_with_the_handle_linked_here(
         self, cog_env, codeforces
     ):
         cog, ctx, bot, problems = cog_env
         _origin(bot, 'works')
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, GIVEN, problems[0], 0, guild_id=None, handle=None
         )
         codeforces.status.return_value = [_sent_at(problems[0], int(GIVEN) + 60)]
@@ -669,7 +671,7 @@ class TestJudgedAsGiven:
         cog, ctx, bot, problems = cog_env
         _origin(bot, 'works')
         await bot.user_db.handles.set_handle(OTHER_ID, HERE, 'other')
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             OTHER_ID, ISSUED, problems[0], 0, guild_id=THERE, handle='other'
         )
 
@@ -680,7 +682,7 @@ class TestJudgedAsGiven:
             rf"<@{OTHER_ID}>'s challenge was given in **Far \*Club\***."
             ' Use the command there.'
         )
-        assert await bot.user_db.check_challenge(OTHER_ID) is not None
+        assert await bot.user_db.gitgud.check_challenge(OTHER_ID) is not None
 
     @pytest.mark.parametrize('linked_here', [True, False])
     @pytest.mark.parametrize(
@@ -701,7 +703,7 @@ class TestJudgedAsGiven:
         _origin(bot, situation, left=(OTHER_ID,))
         if linked_here:
             await bot.user_db.handles.set_handle(OTHER_ID, HERE, 'other')
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             OTHER_ID,
             ISSUED,
             problems[0],
@@ -720,7 +722,9 @@ class TestJudgedAsGiven:
                 f'<@{OTHER_ID}> has no Codeforces handle linked in this server,'
                 " so their challenge can't be skipped here."
             )
-        assert (await bot.user_db.check_challenge(OTHER_ID) is None) == linked_here
+        assert (
+            await bot.user_db.gitgud.check_challenge(OTHER_ID) is None
+        ) == linked_here
 
     async def test_a_moderator_who_left_it_does_not_make_it_skippable_elsewhere(
         self, cog_env, codeforces
@@ -729,21 +733,21 @@ class TestJudgedAsGiven:
         # The moderator (MEMBER_ID) left THERE; the member is still in it.
         _origin(bot, 'member left', left=(MEMBER_ID,))
         await bot.user_db.handles.set_handle(OTHER_ID, HERE, 'other')
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             OTHER_ID, ISSUED, problems[0], 0, guild_id=THERE, handle='other'
         )
 
         with pytest.raises(CodeforcesCogError, match='was given in'):
             await Codeforces._nogud.callback(cog, ctx, _member())
 
-        assert await bot.user_db.check_challenge(OTHER_ID) is not None
+        assert await bot.user_db.gitgud.check_challenge(OTHER_ID) is not None
 
     @pytest.mark.parametrize(
         'verdict', ['WRONG_ANSWER', 'COMPILATION_ERROR', 'TESTING']
     )
     async def test_only_an_accepted_solution_counts(self, cog_env, codeforces, verdict):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, GIVEN, problems[0], 0, guild_id=HERE, handle='tourist'
         )
         codeforces.status.return_value = [
@@ -755,7 +759,7 @@ class TestJudgedAsGiven:
         with pytest.raises(CodeforcesCogError, match="haven't completed"):
             await Codeforces.gotgud.callback(cog, ctx)
 
-        assert await bot.user_db.check_challenge(MEMBER_ID) is not None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is not None
 
 
 # --- Typing ---
@@ -786,7 +790,7 @@ class TestSlowCommandsTypeWhileTheyAskCodeforces:
 
     async def test_gotgud(self, cog_env, codeforces):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, ISSUED, problems[0], 0, guild_id=None, handle=None
         )
         codeforces.status.return_value = [_make_submission(problems[0])]
@@ -818,7 +822,7 @@ class TestSlowCommandsTypeWhileTheyAskCodeforces:
     @pytest.mark.parametrize('name', ['gitgud', 'upsolve'])
     async def test_so_is_a_challenge_already_active(self, cog_env, codeforces, name):
         cog, ctx, bot, problems = cog_env
-        await bot.user_db.new_challenge(
+        await bot.user_db.gitgud.new_challenge(
             MEMBER_ID, ISSUED, problems[0], 0, guild_id=None, handle=None
         )
 
@@ -847,7 +851,7 @@ class TestUpsolve:
 
         embed = ctx.send.await_args.kwargs['embed']
         assert embed.title == 'Select a problem to upsolve (1-3):'
-        assert await bot.user_db.check_challenge(MEMBER_ID) is None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is None
 
     async def test_a_number_from_the_list_makes_that_problem_the_challenge(
         self, cog_env, rated
@@ -856,7 +860,7 @@ class TestUpsolve:
 
         await Codeforces.upsolve.callback(cog, ctx, 2)
 
-        active = await bot.user_db.check_challenge(MEMBER_ID)
+        active = await bot.user_db.gitgud.check_challenge(MEMBER_ID)
         assert (active.problem_name, active.rating_delta) == ('Medium', 100)
         # Given here, and judged with the handle linked here.
         assert (active.guild_id, active.handle) == (1, 'tourist')
@@ -869,7 +873,7 @@ class TestUpsolve:
 
         embed = ctx.send.await_args.kwargs['embed']
         assert embed.title == 'Select a problem to upsolve (1-3):'
-        assert await bot.user_db.check_challenge(MEMBER_ID) is None
+        assert await bot.user_db.gitgud.check_challenge(MEMBER_ID) is None
 
     def test_its_prefix_form_shows_no_default_number(self):
         # As /help shows how to type it.

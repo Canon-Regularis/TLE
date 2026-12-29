@@ -454,7 +454,7 @@ def cases(sizes: Sizes) -> list[Case]:
         same(lambda c: c.user.check_duel_challenge(member), 'check_duel_challenge'),
         same(lambda c: c.user.get_duels(member), 'get_duels'),
         same(lambda c: c.user.get_num_duel_completed(member), 'get_num_duel_completed'),
-        same(lambda c: c.user.gitlog(member), 'gitlog'),
+        same(lambda c: c.user.gitgud.gitlog(member), 'gitlog'),
         same(
             lambda c: c.user.starboard.get_starboard_original(1),
             'get_starboard_original',

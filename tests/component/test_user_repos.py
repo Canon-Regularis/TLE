@@ -7,6 +7,7 @@ bridge call passed on to them.
 import asyncio
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -15,10 +16,11 @@ from discord.ext import commands
 
 from tle.util import db
 from tle.util.db import user_db_conn
-from tle.util.db.user import handles, referrals
+from tle.util.db.user import gitgud, handles, referrals
 from tle.util.db.user._base import Repository
 from tle.util.db.user.access_settings import AccessSettingsRepo
 from tle.util.db.user.bot_roles import BotRoleRepo
+from tle.util.db.user.gitgud import GitgudRepo
 from tle.util.db.user.handles import HandleRepo
 from tle.util.db.user.referrals import ReferralRepo
 from tle.util.db.user.starboard import StarboardRepo
@@ -32,6 +34,7 @@ from tle.util.db.user_db_conn import (
 REPOSITORIES = {
     'access_settings': AccessSettingsRepo,
     'bot_roles': BotRoleRepo,
+    'gitgud': GitgudRepo,
     'handles': HandleRepo,
     'referrals': ReferralRepo,
     'starboard': StarboardRepo,
@@ -43,6 +46,8 @@ MOVED_TABLES = (
     'access_settings',
     'cf_user_cache',
     'trust_referral',
+    'challenge',
+    'user_challenge',
 )
 # Written by a repository alone; other features' queries still read it, until
 # their own repositories take them.
@@ -105,6 +110,8 @@ def test_their_sql_is_in_the_repositories_alone() -> None:
         'DELETE FROM "main"."user_handle"',
         'SELECT 1 FROM trust_referral',
         'SELECT 1 FROM main.cf_user_cache',
+        'UPDATE user_challenge SET score = 0',
+        'SELECT 1 FROM challenge WHERE id = 1',
     ],
 )
 def test_sql_left_behind_would_be_found(statement: str) -> None:
@@ -154,6 +161,8 @@ def test_only_those_they_are_for_call_the_flat_methods() -> None:
         ('Referral', referrals),
         ('ReferralClaim', referrals),
         ('REFERRAL_WINDOW', referrals),
+        ('Gitgud', gitgud),
+        ('ActiveChallenge', gitgud),
     ],
 )
 def test_their_types_are_where_they_were(name: str, home: Any) -> None:
@@ -295,6 +304,7 @@ async def test_they_use_a_database_set_after_they_were_made(
         other.access_settings.get_all_access_settings(),
         other.handles.get_handle(1, 1),
         other.referrals.referrals_by(1, 1),
+        other.gitgud.check_challenge(1),
     ):
         with pytest.raises(AssertionError, match='not connected'):
             await read
@@ -304,11 +314,14 @@ async def test_they_use_a_database_set_after_they_were_made(
     await other.access_settings.set_access_settings(1, '{}')
     await other.handles.set_handle(1, 1, 'tourist')
     await other.referrals.claim_referral(1, 2, 3, now=10.0, cap=None)
+    problem = SimpleNamespace(name='A', contestId=1, index='A')
+    await other.gitgud.new_challenge(1, 5.0, problem, 10, guild_id=1, handle='tourist')
     assert await user_db.starboard.get_starboard_emojis(1) == ['star']
     assert await user_db.get_bot_roles(1) == {'duel': 5}
     assert await user_db.get_all_access_settings() == [(1, '{}')]
     assert await user_db.handles.get_handle(1, 1) == 'tourist'
     assert [r.target_id for r in await user_db.referrals.referrals_by(1, 2)] == [3]
+    assert (await user_db.gitgud.check_challenge(1)).problem_name == 'A'
 
 
 @pytest.mark.parametrize('name', REPOSITORIES)

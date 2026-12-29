@@ -1279,7 +1279,7 @@ class Graphs(commands.Cog):
         # shift the [-300, 300] gitgud range to center the text
         hist_bins = list(range(-300 - 50, 300 + 50 + 1, 100))
         deltas = [
-            [x[0] for x in await self.bot.user_db.howgud(member.id)]
+            [x[0] for x in await self.bot.user_db.gitgud.howgud(member.id)]
             for member in members
         ]
         if not any(deltas):

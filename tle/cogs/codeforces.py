@@ -84,7 +84,7 @@ class Codeforces(commands.Cog):
             )
 
         user_id = ctx.message.author.id
-        active = await self.bot.user_db.check_challenge(user_id)
+        active = await self.bot.user_db.gitgud.check_challenge(user_id)
         if active is not None:
             url = f'{cf.CONTEST_BASE_URL}{active.contest_id}/problem/{active.p_index}'
             discord_common.undo_cooldown(ctx)
@@ -103,7 +103,7 @@ class Codeforces(commands.Cog):
         issue_time = datetime.datetime.now().timestamp()
         # Judged with this handle, and claimed in this server while the member
         # can act here (see gotgud).
-        rc = await self.bot.user_db.new_challenge(
+        rc = await self.bot.user_db.gitgud.new_challenge(
             user_id, issue_time, problem, delta, guild_id=ctx.guild.id, handle=handle
         )
         if rc != 1:
@@ -448,7 +448,7 @@ class Codeforces(commands.Cog):
         async with ctx.typing():
             submissions = await cf.user.status(handle=handle)
         solved = {sub.problem.name for sub in submissions}
-        noguds = await self.bot.user_db.get_noguds(ctx.message.author.id)
+        noguds = await self.bot.user_db.gitgud.get_noguds(ctx.message.author.id)
 
         problems = [
             prob
@@ -527,7 +527,7 @@ class Codeforces(commands.Cog):
             embed = discord_common.cf_color_embed(description=log_str)
             return message, embed
 
-        data = await self.bot.user_db.gitlog(shown.id)
+        data = await self.bot.user_db.gitgud.gitlog(shown.id)
         if not data:
             raise CodeforcesCogError(f'{shown.mention} has no gitgud history.')
 
@@ -559,7 +559,7 @@ class Codeforces(commands.Cog):
             ;gotgud
         """
         user_id = ctx.message.author.id
-        active = await self.bot.user_db.check_challenge(user_id)
+        active = await self.bot.user_db.gitgud.check_challenge(user_id)
         if not active:
             raise CodeforcesCogError('You do not have an active challenge')
         refusal = await discord_common.elsewhere_refusal(
@@ -589,7 +589,7 @@ class Codeforces(commands.Cog):
         challenge_id, issue_time = active.id, active.issue_time
         delta = _GITGUD_SCORE_DISTRIB[active.rating_delta // 100 + 3]
         finish_time = int(datetime.datetime.now().timestamp())
-        rc = await self.bot.user_db.complete_challenge(
+        rc = await self.bot.user_db.gitgud.complete_challenge(
             user_id, challenge_id, finish_time, delta
         )
         if rc == 1:
@@ -615,7 +615,7 @@ class Codeforces(commands.Cog):
             ;nogud
         """
         user_id = ctx.message.author.id
-        active = await self.bot.user_db.check_challenge(user_id)
+        active = await self.bot.user_db.gitgud.check_challenge(user_id)
         if not active:
             raise CodeforcesCogError('You do not have an active challenge')
         refusal = await discord_common.elsewhere_refusal(
@@ -636,7 +636,9 @@ class Codeforces(commands.Cog):
             )
             await ctx.send(f'Think more. You can skip your challenge in {skip_time}.')
             return
-        await self.bot.user_db.skip_challenge(user_id, challenge_id, Gitgud.NOGUD)
+        await self.bot.user_db.gitgud.skip_challenge(
+            user_id, challenge_id, Gitgud.NOGUD
+        )
         await ctx.send('Challenge skipped.')
 
     @hybrid.command(brief="Skip a member's gitgud challenge for them")
@@ -655,7 +657,7 @@ class Codeforces(commands.Cog):
             /_nogud member:@alice
             ;_nogud @alice
         """
-        active = await self.bot.user_db.check_challenge(member.id)
+        active = await self.bot.user_db.gitgud.check_challenge(member.id)
         if active is None:
             raise CodeforcesCogError(
                 f'{member.mention} has no gitgud challenge to skip.'
@@ -678,7 +680,7 @@ class Codeforces(commands.Cog):
                 f'{member.mention} has no Codeforces handle linked in this server,'
                 " so their challenge can't be skipped here."
             )
-        rc = await self.bot.user_db.skip_challenge(
+        rc = await self.bot.user_db.gitgud.skip_challenge(
             member.id, active.id, Gitgud.FORCED_NOGUD
         )
         if rc == 1:
