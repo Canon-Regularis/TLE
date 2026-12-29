@@ -1075,18 +1075,18 @@ class VcRatings:
     who have none.
     """
 
-    def __init__(self, rating_by_member: dict[str, int]) -> None:
+    def __init__(self, rating_by_member: dict[int, int]) -> None:
         self.rating_by_member = rating_by_member
 
     async def get_vc_rating(
-        self, user_id: str, default_if_not_exist: bool = True
+        self, user_id: int | None, default_if_not_exist: bool = True
     ) -> int:
         return self.rating_by_member.get(user_id, 1500)
 
 
 @pytest.fixture
 def vc_ratings(monkeypatch: pytest.MonkeyPatch) -> VcRatings:
-    ratings = VcRatings({'1': 1650})
+    ratings = VcRatings({1: 1650})
     monkeypatch.setattr(cf_common, 'user_db', ratings)
     return ratings
 
@@ -1170,7 +1170,7 @@ async def test_a_member_s_virtual_row_is_ranked_among_the_official_rows(
     # A at 10 minutes: 500 - 500 * 10 / 250.
     alice = participation(make_submission('alice', 'A', 10))
 
-    ranklist = await cache.generate_vc_ranklist(DIV2, {'alice': '1'}, {'alice': alice})
+    ranklist = await cache.generate_vc_ranklist(DIV2, {'alice': 1}, {'alice': alice})
 
     row = ranklist.get_standing_row('ALICE')
     assert (row.party, row.points, row.rank) == (alice.party, 480.0, 2)
@@ -1198,7 +1198,7 @@ async def test_until_a_member_takes_part_codeforces_is_not_asked(
 ) -> None:
     vc_standings(codeforces)
 
-    ranklist = await cache.generate_vc_ranklist(DIV2, {'alice': '1'}, {})
+    ranklist = await cache.generate_vc_ranklist(DIV2, {'alice': 1}, {})
 
     assert ranklist.standings == []
     assert ranklist.contest == CONTESTS[DIV2]
@@ -1213,7 +1213,7 @@ async def test_a_contest_the_bot_cannot_score_has_no_rows(
 ) -> None:
     alice = participation(make_submission('alice', 'A', 10))
 
-    ranklist = await cache.generate_vc_ranklist(IOI, {'alice': '1'}, {'alice': alice})
+    ranklist = await cache.generate_vc_ranklist(IOI, {'alice': 1}, {'alice': alice})
 
     assert ranklist.standings == []
     assert codeforces.requests == []
@@ -1229,7 +1229,7 @@ async def test_a_finished_contest_s_decay_constant_is_worked_out_once(
     alice = participation(make_submission('alice', 'A', 10))
 
     for _ in range(2):
-        await cache.generate_vc_ranklist(DIV2, {'alice': '1'}, {'alice': alice})
+        await cache.generate_vc_ranklist(DIV2, {'alice': 1}, {'alice': alice})
 
     assert len(decay.calls) == 1
     # The standings and the rating changes were kept too.
@@ -1257,7 +1257,7 @@ async def test_an_icpc_contest_needs_no_decay_constant(
         make_submission('alice', 'A', 20),
     )
 
-    ranklist = await cache.generate_vc_ranklist(DIV3, {'alice': '1'}, {'alice': alice})
+    ranklist = await cache.generate_vc_ranklist(DIV3, {'alice': 1}, {'alice': alice})
 
     row = ranklist.get_standing_row('alice')
     assert (row.points, row.penalty, row.rank) == (1.0, 30, 2)
@@ -1283,7 +1283,7 @@ async def test_scoring_and_rating_predictions_run_off_the_event_loop(
     monkeypatch.setattr(Ranklist, 'predict', lambda *args: predict(*args))
     alice = participation(make_submission('alice', 'A', 10))
 
-    await cache.generate_vc_ranklist(DIV2, {'alice': '1'}, {'alice': alice})
+    await cache.generate_vc_ranklist(DIV2, {'alice': 1}, {'alice': alice})
     await cache.generate_ranklist(RUNNING, predict_changes=True)
 
     loop_thread = threading.get_ident()

@@ -806,7 +806,7 @@ async def test_link_codeforces_refuses_a_handle_a_member_who_left_has(
     await user_db.set_handle(OTHER_MEMBER, GUILD, 'FakeCoder')
     # TLE keeps the handle of a member who leaves, marked inactive, and won't
     # link it to anyone else.
-    await user_db.set_inactive([(str(GUILD), str(OTHER_MEMBER))])
+    await user_db.set_inactive([(GUILD, OTHER_MEMBER)])
     assert await user_db.get_handles_for_guild(GUILD) == []
     codeforces.add('FakeCoder')
 

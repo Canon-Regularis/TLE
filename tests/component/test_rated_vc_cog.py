@@ -886,8 +886,8 @@ async def test_the_contest_starts_for_exactly_those_who_joined(
 
     [vc_id] = await user_db.get_ongoing_rated_vc_ids()
     assert await user_db.get_rated_vc_user_ids(vc_id) == [
-        str(MEMBER_ID),
-        str(OTHER_ID),
+        MEMBER_ID,
+        OTHER_ID,
     ]
     vc = await user_db.get_rated_vc(vc_id)
     # The contest's 2 hours, and the 10 minutes to start it.
@@ -942,7 +942,7 @@ async def test_the_sign_up_shows_it_closed_once_the_contest_is_stored(
 
     # ;ratedvc leave finds the contest whenever the sign-up looks closed.
     [[vc_id]] = stored_by_then
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [MEMBER_ID]
 
 
 async def test_a_closed_sign_up_is_never_shown_open_again(
@@ -1009,7 +1009,7 @@ async def test_a_member_in_a_contest_by_the_start_is_left_out_and_named(
 
     ongoing = await user_db.get_ongoing_rated_vc_ids()
     [vc_id] = [vc_id for vc_id in ongoing if vc_id != elsewhere]
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [MEMBER_ID]
     starting, alert = signup.channel.send.await_args_list
     assert starting.kwargs['embed'].description == (
         f'[alice]({cf.PROFILE_BASE_URL}alice)\n\nLeft out, as they are in another '
@@ -1053,7 +1053,7 @@ async def test_the_contest_starts_once_the_sign_up_time_has_passed(
     await asyncio.wait_for(signup.task, 5)
 
     [vc_id] = await user_db.get_ongoing_rated_vc_ids()
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [MEMBER_ID]
     assert cog._signups == {}
 
 
@@ -1095,8 +1095,8 @@ async def test_leave_under_the_start_takes_the_member_out_of_that_contest(
     assert await press_leave(cog, other, alice) == RATED_VC_NOT_IN_TEXT
     assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_TEXT
 
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(OTHER_ID)]
-    assert await user_db.get_rated_vc_user_ids(other) == [str(THIRD_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [OTHER_ID]
+    assert await user_db.get_rated_vc_user_ids(other) == [THIRD_ID]
     assert sorted(await user_db.get_ongoing_rated_vc_ids()) == sorted([vc_id, other])
     assert await press_leave(cog, vc_id, carol) == RATED_VC_NOT_IN_TEXT
 
@@ -1117,7 +1117,7 @@ async def test_the_leave_under_the_start_switched_off_is_refused_privately(
 
     assert await press_leave(cog, vc_id, alice) != RATED_VC_LEFT_TEXT
 
-    assert str(MEMBER_ID) in await user_db.get_rated_vc_user_ids(vc_id)
+    assert MEMBER_ID in await user_db.get_rated_vc_user_ids(vc_id)
 
 
 async def test_the_last_member_to_leave_ends_the_contest(
@@ -1143,7 +1143,7 @@ async def test_leave_after_the_end_says_the_contest_has_ended(
         await user_db.finish_rated_vc(vc_id)
 
     assert await press_leave(cog, vc_id, alice) == RATED_VC_ENDED_TEXT
-    assert str(MEMBER_ID) in await user_db.get_rated_vc_user_ids(vc_id)
+    assert MEMBER_ID in await user_db.get_rated_vc_user_ids(vc_id)
 
 
 async def test_a_press_does_not_put_off_the_end_of_the_leave_under_the_start(
@@ -1198,7 +1198,7 @@ async def test_ratedvc_leave_takes_the_member_out_of_this_server_s_contest(
     await type(cog).ratedvc_leave.callback(cog, ctx)
 
     assert sent_embed(ctx).description == RATED_VC_LEFT_TEXT
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(OTHER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [OTHER_ID]
 
 
 async def test_ratedvc_leave_with_nothing_to_leave_says_so(
@@ -1215,7 +1215,7 @@ async def test_ratedvc_leave_with_nothing_to_leave_says_so(
         await type(cog).ratedvc_leave.callback(cog, ctx)
 
     assert str(refused.value) == RATED_VC_NOTHING_TO_LEAVE_TEXT
-    assert await user_db.get_rated_vc_user_ids(elsewhere) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(elsewhere) == [MEMBER_ID]
 
 
 def test_ratedvc_help_states_the_limit_and_the_times(cog: RatedVc) -> None:
@@ -1232,7 +1232,7 @@ async def test_unregistervc_takes_a_member_out_of_their_ongoing_contest_only(
     alice = make_member()
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), alice)
     old = await user_db.create_rated_vc(CONTEST_ID, 0.0, 1.0, GUILD_ID, [MEMBER_ID])
-    await user_db.record_rated_vc_results(old, {str(MEMBER_ID): 100})
+    await user_db.record_rated_vc_results(old, {MEMBER_ID: 100})
 
     with pytest.raises(ContestCogError) as refused:
         await type(cog)._unregistervc.callback(cog, ctx, alice)
@@ -1263,7 +1263,7 @@ async def test_unregistervc_leaves_another_servers_contest_alone(
     assert str(refused.value) == (
         f"<@{MEMBER_ID}> isn't in a rated virtual contest of this server."
     )
-    assert await user_db.get_rated_vc_user_ids(elsewhere) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(elsewhere) == [MEMBER_ID]
 
 
 @pytest.fixture
@@ -1321,7 +1321,7 @@ async def test_vcratings_leaves_out_a_member_who_left(
     # Bob left while the bot was down: his handle is still marked active.
     vc_id = await user_db.create_rated_vc(CONTEST_ID, 2.0, 3.0, GUILD_ID, [OTHER_ID])
     await user_db.set_handle(OTHER_ID, GUILD_ID, 'petr')
-    await user_db.record_rated_vc_results(vc_id, {str(OTHER_ID): 40})
+    await user_db.record_rated_vc_results(vc_id, {OTHER_ID: 40})
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
 
     async def find(ctx: Any, argument: str) -> MagicMock:
@@ -1737,7 +1737,7 @@ async def tick(cog: RatedVc) -> None:
 
 
 async def vc_rating(user_db: UserDbConn, member_id: int) -> int | None:
-    return await user_db.get_vc_rating(str(member_id), default_if_not_exist=False)
+    return await user_db.get_vc_rating(member_id, default_if_not_exist=False)
 
 
 def logged(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str, bool]]:
@@ -1779,7 +1779,7 @@ async def test_while_a_rated_virtual_contest_runs_its_standings_are_posted(
     assert heading.timestamp == dt.datetime.fromtimestamp(clock.now, dt.timezone.utc)
     assert standings_rows(message.embeds) == [['1', 'alice:#', '1', '+0']]
     assert 'delete_after' not in vc_channel.send.await_args.kwargs
-    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == str(message.id)
+    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == message.id
     assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]
 
 
@@ -1803,7 +1803,7 @@ async def test_at_its_end_a_rated_virtual_contest_saves_and_posts_the_ratings(
     assert await user_db.get_ongoing_rated_vc_ids() == []
     assert await vc_rating(user_db, MEMBER_ID) == 1540
     # Those who took no part leave it, so that it doesn't rate them.
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [MEMBER_ID]
     # The standings, then the results below them.
     standings, results = vc_channel.fake.messages
     assert standings.embeds[0].author.name == 'Final standings'
@@ -1857,7 +1857,7 @@ async def test_a_handle_codeforces_does_not_know_takes_no_part(
     [(level, text, traceback)] = logged(caplog)
     assert (level, traceback) == (logging.INFO, False)
     assert text.startswith(f'Rated virtual contest {vc_id}: renamed took no part.')
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [MEMBER_ID]
     assert await vc_rating(user_db, MEMBER_ID) == 1540
 
 
@@ -1944,7 +1944,7 @@ async def test_a_member_may_start_up_to_10_minutes_before_it(
     assert list(scored) == ['alice']
     assert await vc_rating(user_db, MEMBER_ID) == 1540
     assert await vc_rating(user_db, OTHER_ID) is None
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [MEMBER_ID]
 
 
 async def test_a_contest_that_ends_while_its_submissions_come_waits_a_tick(
@@ -2039,7 +2039,7 @@ async def test_a_contest_whose_channel_is_gone_finishes_an_hour_late_unposted(
     assert sorted(submissions.requests) == ['alice', 'bob']
     assert await user_db.get_ongoing_rated_vc_ids() == []
     assert await vc_rating(user_db, MEMBER_ID) == 1540
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(MEMBER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [MEMBER_ID]
     assert logged(caplog) == [
         (logging.INFO, f'Rated virtual contest {vc_id} has no channel yet.', False),
         (
@@ -2183,7 +2183,7 @@ async def test_the_standings_message_is_edited_on_each_tick(
     assert edited == message.id
     assert embeds[0].timestamp == dt.datetime.fromtimestamp(clock.now, dt.timezone.utc)
     assert standings_rows(embeds) == [['1', 'alice:#', '2', '+0']]
-    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == str(message.id)
+    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == message.id
 
 
 async def test_a_deleted_standings_message_is_posted_again(
@@ -2203,7 +2203,7 @@ async def test_a_deleted_standings_message_is_posted_again(
     await tick(cog)
 
     [_, second] = vc_channel.fake.messages
-    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == str(second.id)
+    assert (await user_db.get_rated_vc(vc_id)).standings_message_id == second.id
     await tick(cog)
     assert len(vc_channel.fake.messages) == 2
     assert [edited for edited, _ in vc_channel.fake.edits] == [second.id]
@@ -2489,7 +2489,7 @@ async def test_results_not_started_are_posted_without_reading_the_channel(
     vc_id = await start_vc(user_db, {MEMBER_ID: 'alice'})
     clock.now = VC_FINISH + 60
     # The ratings are saved, then the bot stops before posting anything.
-    await user_db.record_rated_vc_results(vc_id, {str(MEMBER_ID): 40}, post=True)
+    await user_db.record_rated_vc_results(vc_id, {MEMBER_ID: 40}, post=True)
 
     await tick(await restart(bot))
 
@@ -2783,7 +2783,7 @@ async def test_a_leave_after_the_first_standings_still_rates_what_was_sent_by_th
     assert await press_leave(cog, vc_id, alice) == RATED_VC_LEFT_LATE_TEXT
     assert await press_leave(cog, vc_id, alice) == RATED_VC_ALREADY_LEFT_TEXT
     assert sorted(await user_db.get_rated_vc_user_ids(vc_id)) == sorted(
-        [str(MEMBER_ID), str(OTHER_ID)]
+        [MEMBER_ID, OTHER_ID]
     )
 
     clock.now = VC_START + 45 * 60
@@ -2834,7 +2834,7 @@ async def test_a_participation_started_after_leaving_takes_no_part(
 
     assert 'alice' not in vc_standings.scored[-1]
     assert await vc_rating(user_db, MEMBER_ID) is None
-    assert await user_db.get_rated_vc_user_ids(vc_id) == [str(OTHER_ID)]
+    assert await user_db.get_rated_vc_user_ids(vc_id) == [OTHER_ID]
     assert await vc_rating(user_db, OTHER_ID) == 1530
 
 
@@ -3015,7 +3015,7 @@ async def test_ratedvc_leave_after_the_first_standings_says_it_still_rates(
     await type(cog).ratedvc_leave.callback(cog, ctx)
 
     assert sent_embed(ctx).description == RATED_VC_LEFT_LATE_TEXT
-    assert str(MEMBER_ID) in await user_db.get_rated_vc_user_ids(vc_id)
+    assert MEMBER_ID in await user_db.get_rated_vc_user_ids(vc_id)
     with pytest.raises(ContestCogError, match='left this rated virtual contest'):
         await type(cog).ratedvc_leave.callback(cog, ctx)
 
@@ -3034,7 +3034,7 @@ async def test_the_results_mention_the_rank_role_the_server_chose(
     vc = SimpleNamespace(id=1, contest_id=CONTEST_ID)
     rows = [
         SimpleNamespace(
-            user_id=str(MEMBER_ID), handle='alice', old_rating=None, new_rating=1700
+            user_id=MEMBER_ID, handle='alice', old_rating=None, new_rating=1700
         )
     ]
 

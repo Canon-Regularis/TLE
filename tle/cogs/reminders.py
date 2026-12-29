@@ -306,9 +306,9 @@ class Reminders(commands.Cog):
                 settings = await self.bot.user_db.get_reminder_settings(guild_id)
         wanted: dict[_ReminderKey, list[Any]] = {}
         if settings is not None and self.start_time_map:
-            channel_id, role_id = int(settings[0]), int(settings[1])
+            channel_id, role_id = settings[0], settings[1]
             before = json.loads(settings[2])
-            guild = self.bot.get_guild(int(guild_id))
+            guild = self.bot.get_guild(guild_id)
             if guild is None or guild.unavailable:
                 # Such as a server unavailable as the bot reconnects: the
                 # reminders it has still work, until one that can see it.
@@ -596,7 +596,7 @@ class Reminders(commands.Cog):
             await ctx.send(embed=discord_common.embed_neutral(NO_REMINDERS_TEXT))
             return
         channel_id, role_id, before = settings
-        channel_id, role_id, before = int(channel_id), int(role_id), json.loads(before)
+        before = json.loads(before)
         channel, role = ctx.guild.get_channel(channel_id), ctx.guild.get_role(role_id)
         if channel is None:
             raise ContestCogError(REMINDER_CHANNEL_GONE_TEXT)
@@ -624,7 +624,7 @@ class Reminders(commands.Cog):
         if settings is None:
             raise ContestCogError(NO_REMINDERS_TEXT)
         _, role_id, _ = settings
-        role = guild.get_role(int(role_id))
+        role = guild.get_role(role_id)
         if role is None:
             raise ContestCogError(REMINDER_ROLE_GONE_TEXT)
         return role

@@ -196,7 +196,7 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'remove_starboard_message by repost',
-        lambda db: db.remove_starboard_message(starboard_msg_id='1'),
+        lambda db: db.remove_starboard_message(starboard_msg_id=1),
         'ix_starboard_message_v1_starboard_msg_id',
         None,
     ),
@@ -222,19 +222,19 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'get_vc_rating',
-        lambda db: db.get_vc_rating('1'),
+        lambda db: db.get_vc_rating(1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
     (
         'get_vc_rating_history',
-        lambda db: db.get_vc_rating_history('1'),
+        lambda db: db.get_vc_rating_history(1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
     (
         'leave_ongoing_rated_vc',
-        lambda db: db.leave_ongoing_rated_vc('1', 1),
+        lambda db: db.leave_ongoing_rated_vc(1, 1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
@@ -258,13 +258,13 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'get_ongoing_rated_vc_of',
-        lambda db: db.get_ongoing_rated_vc_of('1'),
+        lambda db: db.get_ongoing_rated_vc_of(1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
     (
         'leave_rated_vc',
-        lambda db: db.leave_rated_vc(1, '1', now=0.0),
+        lambda db: db.leave_rated_vc(1, 1, now=0.0),
         'sqlite_autoindex_rated_vc_users_1',
         None,
     ),
@@ -321,10 +321,10 @@ async def test_gitlog_reads_a_members_challenges_in_order(user_db: UserDbConn) -
 async def test_finishing_a_rated_vc_reads_each_members_rating_by_an_index(
     user_db: UserDbConn,
 ) -> None:
-    vc_id = await user_db.create_rated_vc(1, 0.0, 1.0, 'g', ['1', '2'])
+    vc_id = await user_db.create_rated_vc(1, 0.0, 1.0, 7, [1, 2])
     steps = await plans_of(
         user_db.database,
-        lambda: user_db.record_rated_vc_results(vc_id, {'1': 5, '2': None}),
+        lambda: user_db.record_rated_vc_results(vc_id, {1: 5, 2: None}),
     )
     check(steps, 'ix_rated_vc_users_user_id_vc_id')
 
@@ -350,7 +350,7 @@ async def test_finishing_a_rated_vc_reads_each_members_rating_by_an_index(
 async def test_the_triggers_check_by_an_index(
     user_db: UserDbConn, trigger_query: str
 ) -> None:
-    params = (1, 2, 1, 2) if 'duel' in trigger_query else ('1', 1)
+    params = (1, 2, 1, 2) if 'duel' in trigger_query else (1, 1)
     rows = await user_db.database.fetchall(
         f'EXPLAIN QUERY PLAN {trigger_query}', params
     )

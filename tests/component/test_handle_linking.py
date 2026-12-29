@@ -1060,7 +1060,7 @@ class TestHandlesCog:
         # TLE keeps the handle of a member who leaves, marked inactive, and
         # /link codeforces sends whoever owns the account here to free it.
         await user_db.set_handle(OTHER_MEMBER_ID, GUILD_ID, HANDLE)
-        await user_db.set_inactive([(str(GUILD_ID), str(OTHER_MEMBER_ID))])
+        await user_db.set_inactive([(GUILD_ID, OTHER_MEMBER_ID)])
         guild.get_member.return_value = None  # they left
 
         await cog.remove.callback(cog, ctx, HANDLE)

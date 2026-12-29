@@ -3051,7 +3051,7 @@ async def test_the_status_task_marks_who_left_inactive_and_who_came_back_active(
 ) -> None:
     stayed, came_back, left = await linked_here(user_db, guild, 3, present=2)
     # Back while the bot was offline, so no join marked them active.
-    await user_db.set_inactive([(str(GUILD_ID), str(came_back))])
+    await user_db.set_inactive([(GUILD_ID, came_back)])
 
     await status_task(cog, bot, [guild])
 
@@ -3212,7 +3212,7 @@ async def test_updatestatus_says_how_many_came_back(
     cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
     stayed, came_back, _ = await linked_here(user_db, ctx.guild, 3, present=2)
-    await user_db.set_inactive([(str(GUILD_ID), str(came_back))])
+    await user_db.set_inactive([(GUILD_ID, came_back)])
 
     await type(cog)._updatestatus.callback(cog, ctx)
 

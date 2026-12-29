@@ -1058,7 +1058,7 @@ class Graphs(commands.Cog):
         """
 
         def in_purgatory(userid: int) -> bool:
-            member = ctx.guild.get_member(int(userid))
+            member = ctx.guild.get_member(userid)
             return not member or discord_common.has_role(
                 member, constants.TLE_PURGATORY
             )

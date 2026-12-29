@@ -623,7 +623,7 @@ class Handles(commands.Cog):
         if handle is None:  # unlinked since
             return
         try:
-            report = await self._update_ranks(member.guild, [(int(member.id), handle)])
+            report = await self._update_ranks(member.guild, [(member.id, handle)])
         except cf.CodeforcesApiError as e:
             # Such as Codeforces being down: no bug, so not left to
             # discord.py's handler, which would log it as an error with its
@@ -1464,7 +1464,7 @@ class Handles(commands.Cog):
             rankings = []
             index = 0
             for user_id, score in res:
-                member = ctx.guild.get_member(int(user_id))
+                member = ctx.guild.get_member(user_id)
                 if member is None:
                     continue
                 if score > 0:

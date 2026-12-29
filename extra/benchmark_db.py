@@ -362,7 +362,7 @@ class Case:
 
 def cases(sizes: Sizes) -> list[Case]:
     member = 7
-    vc_member = '7'
+    vc_member = 7
     many_users = min(5_000, sizes.cf_users)
     contests = range(1, sizes.contests + 1)
     some_contests = list(contests)[:300]
@@ -408,7 +408,7 @@ def cases(sizes: Sizes) -> list[Case]:
 
     async def vcratings_before(c: Connections) -> None:
         for user_id, _ in await c.user.get_handles_for_guild(int(SMALL_GUILD)):
-            await c.user.get_vc_rating(str(user_id), default_if_not_exist=False)
+            await c.user.get_vc_rating(user_id, default_if_not_exist=False)
 
     async def ranklist_before(c: Connections) -> None:
         for user_id, _ in await c.user.get_duelists():
@@ -455,13 +455,13 @@ def cases(sizes: Sizes) -> list[Case]:
         same(lambda c: c.user.gitlog(member), 'gitlog'),
         same(lambda c: c.user.get_starboard_original(1), 'get_starboard_original'),
         same(
-            lambda c: c.user.remove_starboard_message(starboard_msg_id='1'),
+            lambda c: c.user.remove_starboard_message(starboard_msg_id=1),
             'remove_starboard_message',
         ),
         same(lambda c: c.user.get_ongoing_rated_vc_ids(), 'get_ongoing_rated_vc_ids'),
         same(lambda c: c.user.get_vc_rating(vc_member), 'get_vc_rating'),
         same(
-            lambda c: c.user.leave_ongoing_rated_vc('nobody', BIG_GUILD),
+            lambda c: c.user.leave_ongoing_rated_vc(0, int(BIG_GUILD)),
             'leave_ongoing_rated_vc',
         ),
         same(

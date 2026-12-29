@@ -1480,7 +1480,7 @@ async def make_it_so(
     if situation == 'left':
         del guild.members_by_id[BOB]
         # As the handles cog does: the handle is kept, marked inactive.
-        await user_db.set_inactive([(str(GUILD_ID), str(BOB))])
+        await user_db.set_inactive([(GUILD_ID, BOB)])
     elif situation == 'no handle':
         await user_db.remove_handle('bob', GUILD_ID)
     elif situation == 'problem gone':

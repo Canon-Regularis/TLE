@@ -351,7 +351,7 @@ class RanklistCache:
     async def generate_vc_ranklist(
         self,
         contest_id: int,
-        handle_to_member_id: Mapping[str, Any],
+        handle_to_member_id: Mapping[str, int],
         participations: Mapping[str, virtual.VirtualParticipation],
     ) -> Ranklist:
         """The standings of a rated virtual contest: the rows that the members'
