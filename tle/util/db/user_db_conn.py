@@ -2,17 +2,25 @@ import dataclasses
 import sqlite3
 import time
 from collections import namedtuple
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import Any, Literal, cast, overload
 
 from discord.ext import commands
 
-from tle.kcpc.core.db import Database, ExecResult
+from tle.kcpc.core.db import Database
 from tle.kcpc.core.migrations import open_database
 from tle.util import codeforces_api as cf
 from tle.util.db import user_migrations
+from tle.util.db.user._base import (
+    _NamedRowDatabase as _NamedRowDatabase,
+    _expect_one as _expect_one,
+    namedtuple_factory as namedtuple_factory,
+)
+from tle.util.db.user.access_settings import AccessSettingsRepo
+from tle.util.db.user.bot_roles import BotRoleRepo
+from tle.util.db.user.starboard import StarboardRepo
 
 DEFAULT_VC_RATING = 1500
 # How long a challenge to a duel waits to be accepted, in seconds.
@@ -207,37 +215,6 @@ _LATEST_VC_RATING = """
 """
 
 
-def _expect_one(result: ExecResult) -> None:
-    """A statement that the transaction's own check guarantees changes one row;
-    otherwise the transaction is rolled back.
-    """
-    if result.rowcount != 1:
-        raise RuntimeError(f'Expected to change 1 row, changed {result.rowcount}')
-
-
-def namedtuple_factory(cursor: Any, row: tuple[Any, ...]) -> Any:
-    """Returns sqlite rows as named tuples."""
-    fields = [col[0] for col in cursor.description]
-    for f in fields:
-        if not f.isidentifier():
-            raise ValueError(f'Column name {f!r} is not a valid identifier')
-    Row = namedtuple('Row', fields)  # type: ignore[misc]  # its fields are known only at runtime
-    return Row(*row)
-
-
-class _NamedRowDatabase(Database):
-    """The user database's connection, as the type checker sees it. Its rows
-    are named tuples of each query's columns (``namedtuple_factory``), with
-    no type to check their fields against, so they are ``Any``.
-    """
-
-    if TYPE_CHECKING:
-
-        async def fetchone(self, sql: str, params: Sequence[Any] = ()) -> Any: ...
-
-        async def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[Any]: ...
-
-
 class UserDbConn:
     """The bot's data about members and servers, in one SQLite file.
 
@@ -249,6 +226,10 @@ class UserDbConn:
     def __init__(self, dbfile: str) -> None:
         self.db_file = dbfile
         self._db: Database | None = None
+        # Each feature's SQL, on the database connected now.
+        self.access_settings = AccessSettingsRepo(lambda: self.database)
+        self.bot_roles = BotRoleRepo(lambda: self.database)
+        self.starboard = StarboardRepo(lambda: self.database)
 
     @property
     def database(self) -> _NamedRowDatabase:
@@ -660,234 +641,6 @@ class UserDbConn:
             DELETE FROM reminder WHERE guild_id = ?
         """
         await self.database.execute(query, (guild_id,))
-
-    async def get_starboard_entry(
-        self, guild_id: int, emoji: str
-    ) -> tuple[int, int, int] | None:
-        async with self.transaction():  # both reads see the same data
-            return await self._get_starboard_entry(guild_id, emoji)
-
-    async def _get_starboard_entry(
-        self, guild_id: int, emoji: str
-    ) -> tuple[int, int, int] | None:
-        cfg = await self.database.fetchone(
-            """
-            SELECT channel_id
-            FROM starboard_config_v1 WHERE guild_id=? AND emoji=?
-            """,
-            (guild_id, emoji),
-        )
-        if not cfg:
-            return None
-        emo = await self.database.fetchone(
-            """
-            SELECT threshold, color
-            FROM starboard_emoji_v1 WHERE guild_id=? AND emoji=?
-            """,
-            (guild_id, emoji),
-        )
-        if not emo:
-            # A channel was set for an emoji that was never added, or was
-            # deleted: nothing to repost with.
-            return None
-        return (cfg[0], int(emo[0]), int(emo[1]))
-
-    async def add_starboard_emoji(
-        self, guild_id: int, emoji: str, threshold: int, color: int
-    ) -> int:
-        query = """
-            INSERT INTO starboard_emoji_v1 (guild_id, emoji, threshold, color)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (guild_id, emoji) DO UPDATE SET
-                threshold = excluded.threshold, color = excluded.color
-        """
-        result = await self.database.execute(query, (guild_id, emoji, threshold, color))
-        return result.rowcount
-
-    async def delete_starboard_emoji(self, guild_id: int, emoji: str) -> bool:
-        """Delete the emoji and its channel, together; whether there was
-        either.
-        """
-        async with self.transaction() as db:
-            removed = await db.execute(
-                'DELETE FROM starboard_emoji_v1 WHERE guild_id = ? AND emoji = ?',
-                (guild_id, emoji),
-            )
-            cleared = await db.execute(
-                'DELETE FROM starboard_config_v1 WHERE guild_id = ? AND emoji = ?',
-                (guild_id, emoji),
-            )
-            return bool(removed.rowcount or cleared.rowcount)
-
-    async def update_starboard_threshold(
-        self, guild_id: int, emoji: str, threshold: int
-    ) -> int:
-        result = await self.database.execute(
-            """
-            UPDATE starboard_emoji_v1
-            SET threshold=?
-            WHERE guild_id=? AND emoji=?
-            """,
-            (threshold, guild_id, emoji),
-        )
-        return result.rowcount
-
-    async def update_starboard_color(
-        self, guild_id: int, emoji: str, color: int
-    ) -> int:
-        result = await self.database.execute(
-            """
-            UPDATE starboard_emoji_v1
-            SET color=?
-            WHERE guild_id=? AND emoji=?
-            """,
-            (color, guild_id, emoji),
-        )
-        return result.rowcount
-
-    async def set_starboard_channel(
-        self, guild_id: int, emoji: str, channel_id: int
-    ) -> int:
-        query = """
-            INSERT INTO starboard_config_v1 (guild_id, emoji, channel_id)
-            VALUES (?, ?, ?)
-            ON CONFLICT (guild_id, emoji) DO UPDATE SET
-                channel_id = excluded.channel_id
-        """
-        result = await self.database.execute(query, (guild_id, emoji, channel_id))
-        return result.rowcount
-
-    async def clear_starboard_channel(self, guild_id: int, emoji: str) -> int:
-        result = await self.database.execute(
-            """
-            DELETE FROM starboard_config_v1
-            WHERE guild_id = ? AND emoji = ?
-            """,
-            (guild_id, emoji),
-        )
-        return result.rowcount
-
-    async def add_starboard_message(
-        self,
-        original_msg_id: int,
-        starboard_msg_id: int,
-        guild_id: int,
-        emoji: str,
-        starboard_channel_id: int | None = None,
-    ) -> None:
-        await self.database.execute(
-            """
-            INSERT INTO
-                starboard_message_v1
-                (original_msg_id, starboard_msg_id, guild_id, emoji,
-                 starboard_channel_id)
-            VALUES (?,?,?,?,?)
-            """,
-            (original_msg_id, starboard_msg_id, guild_id, emoji, starboard_channel_id),
-        )
-
-    async def get_starboard_reposts(
-        self, original_msg_id: int
-    ) -> list[tuple[str, int, int | None]]:
-        """The reposts of a message: (emoji, repost id, its channel's id, or
-        None if it wasn't recorded).
-        """
-        rows = await self.database.fetchall(
-            """
-            SELECT emoji, starboard_msg_id, starboard_channel_id
-            FROM starboard_message_v1
-            WHERE original_msg_id = ?
-            """,
-            (original_msg_id,),
-        )
-        return [(emoji, repost, channel) for emoji, repost, channel in rows]
-
-    async def get_starboard_emojis(self, guild_id: int) -> list[str]:
-        """The server's starboard emojis: those added, and those with a channel."""
-        rows = await self.database.fetchall(
-            """
-            SELECT emoji FROM starboard_emoji_v1 WHERE guild_id = ?
-            UNION
-            SELECT emoji FROM starboard_config_v1 WHERE guild_id = ?
-            ORDER BY emoji
-            """,
-            (guild_id, guild_id),
-        )
-        return [emoji for (emoji,) in rows]
-
-    async def get_starboard_original(
-        self, starboard_msg_id: int
-    ) -> tuple[int, str] | None:
-        """The original message and emoji of a repost; None if it isn't one."""
-        row = await self.database.fetchone(
-            """
-            SELECT original_msg_id, emoji FROM starboard_message_v1
-            WHERE starboard_msg_id = ?
-            """,
-            (starboard_msg_id,),
-        )
-        return None if row is None else (row[0], row[1])
-
-    async def get_starboard_follow_deletes(self, guild_id: int) -> bool:
-        """Whether deleting a message in the server deletes its reposts."""
-        row = await self.database.fetchone(
-            'SELECT follow_deletes FROM starboard_settings_v1 WHERE guild_id = ?',
-            (guild_id,),
-        )
-        return True if row is None else bool(row[0])
-
-    async def set_starboard_follow_deletes(self, guild_id: int, on: bool) -> None:
-        await self.database.execute(
-            """
-            INSERT INTO starboard_settings_v1 (guild_id, follow_deletes)
-            VALUES (?, ?)
-            ON CONFLICT (guild_id)
-            DO UPDATE SET follow_deletes = excluded.follow_deletes
-            """,
-            (guild_id, int(on)),
-        )
-
-    async def check_exists_starboard_message(
-        self, original_msg_id: int, emoji: str
-    ) -> bool:
-        row = await self.database.fetchone(
-            """
-            SELECT 1 AS x
-            FROM starboard_message_v1
-            WHERE original_msg_id = ? AND emoji = ?
-            """,
-            (original_msg_id, emoji),
-        )
-        return bool(row)
-
-    async def remove_starboard_message(
-        self,
-        *,
-        original_msg_id: int | None = None,
-        emoji: str | None = None,
-        starboard_msg_id: int | None = None,
-    ) -> int:
-        if original_msg_id is not None and emoji is not None:
-            result = await self.database.execute(
-                """
-                DELETE FROM starboard_message_v1
-                WHERE original_msg_id = ? AND emoji = ?
-                """,
-                (original_msg_id, emoji),
-            )
-            rc = result.rowcount
-        elif starboard_msg_id is not None:
-            result = await self.database.execute(
-                """
-                DELETE FROM starboard_message_v1
-                WHERE starboard_msg_id = ?
-                """,
-                (starboard_msg_id,),
-            )
-            rc = result.rowcount
-        else:
-            rc = 0
-        return rc
 
     async def check_duel_challenge(self, userid: int) -> Any:
         query = """
@@ -1848,74 +1601,27 @@ class UserDbConn:
         rows = await self.database.fetchall(query, (guild_id, member_id))
         return [_referral(row) for row in rows]
 
-    # The roles the bot gives
+    # The roles the bot gives, and the access settings: their repositories'
+    # methods, here too for tle/access and tle/util/bot_roles, which take any
+    # object that has them (see their fakes) and don't depend on TLE's bot.
 
     async def get_bot_roles(self, guild_id: int) -> dict[str, int]:
-        """The roles the server ``guild_id`` chose, by ID, by purpose."""
-        query = 'SELECT role_key, role_id FROM bot_role WHERE guild_id = ?'
-        rows = await self.database.fetchall(query, (guild_id,))
-        return {row.role_key: row.role_id for row in rows}
+        return await self.bot_roles.get_bot_roles(guild_id)
 
     async def set_bot_role(self, guild_id: int, key: str, role_id: int) -> None:
-        query = """
-            INSERT INTO bot_role (guild_id, role_key, role_id) VALUES (?, ?, ?)
-            ON CONFLICT (guild_id, role_key) DO UPDATE SET role_id = excluded.role_id
-        """
-        await self.database.execute(query, (guild_id, key, role_id))
+        await self.bot_roles.set_bot_role(guild_id, key, role_id)
 
     async def adopt_bot_role(self, guild_id: int, key: str, role_id: int) -> int:
-        """Choose ``role_id`` for ``key`` unless a role is chosen already; the
-        role chosen, so that two first uses at once agree.
-        """
-        async with self.transaction() as db:
-            await db.execute(
-                'INSERT INTO bot_role (guild_id, role_key, role_id) VALUES (?, ?, ?)'
-                ' ON CONFLICT (guild_id, role_key) DO NOTHING',
-                (guild_id, key, role_id),
-            )
-            row = await db.fetchone(
-                'SELECT role_id FROM bot_role WHERE guild_id = ? AND role_key = ?',
-                (guild_id, key),
-            )
-        role: int = row.role_id
-        return role
+        return await self.bot_roles.adopt_bot_role(guild_id, key, role_id)
 
     async def clear_bot_role(self, guild_id: int, key: str) -> int:
-        query = 'DELETE FROM bot_role WHERE guild_id = ? AND role_key = ?'
-        result = await self.database.execute(query, (guild_id, key))
-        return result.rowcount
-
-    # Access settings
+        return await self.bot_roles.clear_bot_role(guild_id, key)
 
     async def get_all_access_settings(self) -> list[tuple[int, str]]:
-        """Returns every server's (guild id, settings) row, sorted by guild id.
-
-        A row that set_access_settings could not have written raises ValueError
-        instead of being skipped, since skipping it could drop a server's limits.
-        Its guild id is an integer (see migration 11); its settings may not be.
-        """
-        query = 'SELECT guild_id, settings FROM access_settings ORDER BY guild_id'
-        rows: list[tuple[int, str]] = []
-        for guild_id, settings in await self.database.fetchall(query):
-            if not isinstance(settings, str):
-                raise ValueError(
-                    f'Unreadable access_settings row for guild {guild_id!r}'
-                )
-            rows.append((guild_id, settings))
-        return rows
+        return await self.access_settings.get_all_access_settings()
 
     async def set_access_settings(self, guild_id: int, settings: str) -> None:
-        """Stores a server's access settings, replacing any it had."""
-        # Other types could store a row that makes every later read fail.
-        if type(guild_id) is not int:
-            raise TypeError(f'guild_id must be an int, not {type(guild_id).__name__}')
-        if not isinstance(settings, str):
-            raise TypeError(f'settings must be a str, not {type(settings).__name__}')
-        query = """
-            INSERT INTO access_settings (guild_id, settings) VALUES (?, ?)
-            ON CONFLICT (guild_id) DO UPDATE SET settings = excluded.settings
-        """
-        await self.database.execute(query, (guild_id, settings))
+        await self.access_settings.set_access_settings(guild_id, settings)
 
     async def close(self) -> None:
         if self._db is not None:

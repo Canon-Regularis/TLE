@@ -1053,95 +1053,99 @@ class TestRatedVC:
 
 class TestStarboard:
     async def test_add_and_get_emoji(self, user_db):
-        await user_db.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
-        await user_db.set_starboard_channel(1001, 'star', 123456)
-        entry = await user_db.get_starboard_entry(1001, 'star')
+        await user_db.starboard.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
+        await user_db.starboard.set_starboard_channel(1001, 'star', 123456)
+        entry = await user_db.starboard.get_starboard_entry(1001, 'star')
         assert entry is not None
         channel_id, threshold, color = entry
         assert channel_id == 123456
         assert threshold == 5
 
     async def test_not_found(self, user_db):
-        entry = await user_db.get_starboard_entry(1001, 'nonexistent')
+        entry = await user_db.starboard.get_starboard_entry(1001, 'nonexistent')
         assert entry is None
 
     async def test_a_channel_without_the_emoji_is_no_entry(self, user_db):
         # /starboard here before /starboard add, or after /starboard delete:
         # the listener asks at every reaction, which must not raise.
-        await user_db.set_starboard_channel(1001, 'star', 123456)
-        entry = await user_db.get_starboard_entry(1001, 'star')
+        await user_db.starboard.set_starboard_channel(1001, 'star', 123456)
+        entry = await user_db.starboard.get_starboard_entry(1001, 'star')
         assert entry is None
 
     async def test_delete_emoji(self, user_db):
-        await user_db.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
-        await user_db.set_starboard_channel(1001, 'star', 123)
-        await user_db.set_starboard_channel(1001, 'heart', 123)
-        assert await user_db.delete_starboard_emoji(1001, 'star') is True
-        assert await user_db.get_starboard_emojis(1001) == ['heart']
-        assert await user_db.delete_starboard_emoji(1001, 'star') is False
+        await user_db.starboard.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
+        await user_db.starboard.set_starboard_channel(1001, 'star', 123)
+        await user_db.starboard.set_starboard_channel(1001, 'heart', 123)
+        assert await user_db.starboard.delete_starboard_emoji(1001, 'star') is True
+        assert await user_db.starboard.get_starboard_emojis(1001) == ['heart']
+        assert await user_db.starboard.delete_starboard_emoji(1001, 'star') is False
 
     async def test_update_threshold(self, user_db):
-        await user_db.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
-        rc = await user_db.update_starboard_threshold(1001, 'star', 10)
+        await user_db.starboard.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
+        rc = await user_db.starboard.update_starboard_threshold(1001, 'star', 10)
         assert rc == 1
 
     async def test_update_color(self, user_db):
-        await user_db.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
-        rc = await user_db.update_starboard_color(1001, 'star', 0xFF0000)
+        await user_db.starboard.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
+        rc = await user_db.starboard.update_starboard_color(1001, 'star', 0xFF0000)
         assert rc == 1
 
     async def test_message_add_and_exists(self, user_db):
-        await user_db.add_starboard_message(4001, 4002, 1001, 'star')
-        exists = await user_db.check_exists_starboard_message(4001, 'star')
+        await user_db.starboard.add_starboard_message(4001, 4002, 1001, 'star')
+        exists = await user_db.starboard.check_exists_starboard_message(4001, 'star')
         assert exists is True
 
     async def test_message_not_exists(self, user_db):
-        exists = await user_db.check_exists_starboard_message('nonexistent', 'star')
+        exists = await user_db.starboard.check_exists_starboard_message(
+            'nonexistent', 'star'
+        )
         assert exists is False
 
     async def test_remove_message_by_original(self, user_db):
-        await user_db.add_starboard_message(4001, 4002, 1001, 'star')
-        rc = await user_db.remove_starboard_message(original_msg_id=4001, emoji='star')
+        await user_db.starboard.add_starboard_message(4001, 4002, 1001, 'star')
+        rc = await user_db.starboard.remove_starboard_message(
+            original_msg_id=4001, emoji='star'
+        )
         assert rc == 1
 
     async def test_a_repost_keeps_its_channel(self, user_db):
-        await user_db.add_starboard_message(11, 12, 1001, 'star', 13)
-        await user_db.add_starboard_message(11, 14, 1001, 'heart')
-        reposts = await user_db.get_starboard_reposts(11)
+        await user_db.starboard.add_starboard_message(11, 12, 1001, 'star', 13)
+        await user_db.starboard.add_starboard_message(11, 14, 1001, 'heart')
+        reposts = await user_db.starboard.get_starboard_reposts(11)
         assert sorted(reposts) == [('heart', 14, None), ('star', 12, 13)]
-        assert await user_db.get_starboard_reposts(99) == []
+        assert await user_db.starboard.get_starboard_reposts(99) == []
 
     async def test_deleting_a_message_deletes_its_reposts_until_switched_off(
         self, user_db
     ):
-        assert await user_db.get_starboard_follow_deletes(1)
-        await user_db.set_starboard_follow_deletes(1, False)
-        assert not await user_db.get_starboard_follow_deletes(1)
-        assert await user_db.get_starboard_follow_deletes(2)
-        await user_db.set_starboard_follow_deletes(1, True)
-        assert await user_db.get_starboard_follow_deletes(1)
+        assert await user_db.starboard.get_starboard_follow_deletes(1)
+        await user_db.starboard.set_starboard_follow_deletes(1, False)
+        assert not await user_db.starboard.get_starboard_follow_deletes(1)
+        assert await user_db.starboard.get_starboard_follow_deletes(2)
+        await user_db.starboard.set_starboard_follow_deletes(1, True)
+        assert await user_db.starboard.get_starboard_follow_deletes(1)
 
     async def test_the_server_s_emojis_are_those_added_or_with_a_channel(self, user_db):
-        await user_db.add_starboard_emoji(1, 'star', 5, 0)
-        await user_db.set_starboard_channel(1, 'star', 9)
-        await user_db.set_starboard_channel(1, 'heart', 9)
-        await user_db.add_starboard_emoji(2, 'fire', 5, 0)
-        assert await user_db.get_starboard_emojis(1) == ['heart', 'star']
-        assert await user_db.get_starboard_emojis(3) == []
+        await user_db.starboard.add_starboard_emoji(1, 'star', 5, 0)
+        await user_db.starboard.set_starboard_channel(1, 'star', 9)
+        await user_db.starboard.set_starboard_channel(1, 'heart', 9)
+        await user_db.starboard.add_starboard_emoji(2, 'fire', 5, 0)
+        assert await user_db.starboard.get_starboard_emojis(1) == ['heart', 'star']
+        assert await user_db.starboard.get_starboard_emojis(3) == []
 
     async def test_a_repost_leads_to_its_original(self, user_db):
-        await user_db.add_starboard_message(11, 12, 1001, 'star', 13)
-        assert await user_db.get_starboard_original(12) == (11, 'star')
-        assert await user_db.get_starboard_original(11) is None
+        await user_db.starboard.add_starboard_message(11, 12, 1001, 'star', 13)
+        assert await user_db.starboard.get_starboard_original(12) == (11, 'star')
+        assert await user_db.starboard.get_starboard_original(11) is None
 
     async def test_remove_message_by_starboard_id(self, user_db):
-        await user_db.add_starboard_message(4001, 4002, 1001, 'star')
-        rc = await user_db.remove_starboard_message(starboard_msg_id=4002)
+        await user_db.starboard.add_starboard_message(4001, 4002, 1001, 'star')
+        rc = await user_db.starboard.remove_starboard_message(starboard_msg_id=4002)
         assert rc == 1
 
     async def test_clear_channel(self, user_db):
-        await user_db.set_starboard_channel(1001, 'star', 123456)
-        rc = await user_db.clear_starboard_channel(1001, 'star')
+        await user_db.starboard.set_starboard_channel(1001, 'star', 123456)
+        rc = await user_db.starboard.clear_starboard_channel(1001, 'star')
         assert rc == 1
 
 
@@ -1404,14 +1408,14 @@ class TestFailureLeavesNoTrace:
         assert await user_db.get_handle(1, 10) == 'New_Name'
 
     async def test_delete_starboard_emoji(self, user_db):
-        await user_db.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
-        await user_db.set_starboard_channel(1001, 'star', 123)
+        await user_db.starboard.add_starboard_emoji(1001, 'star', 5, 0xFFAA10)
+        await user_db.starboard.set_starboard_channel(1001, 'star', 123)
 
         async def change():
-            await user_db.delete_starboard_emoji(1001, 'star')
+            await user_db.starboard.delete_starboard_emoji(1001, 'star')
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 2
-        assert await user_db.get_starboard_emojis(1001) == []
+        assert await user_db.starboard.get_starboard_emojis(1001) == []
 
 
 class TestWritersInterleaved:
@@ -1928,12 +1932,12 @@ class TestUpsertsKeepOneRow:
                 (1, '{"v": 2}'),
             ),
             (
-                lambda db, n: db.add_starboard_emoji(1, 'star', n, n),
+                lambda db, n: db.starboard.add_starboard_emoji(1, 'star', n, n),
                 'SELECT * FROM starboard_emoji_v1',
                 (1, 'star', 2, 2),
             ),
             (
-                lambda db, n: db.set_starboard_channel(1, 'star', n),
+                lambda db, n: db.starboard.set_starboard_channel(1, 'star', n),
                 'SELECT * FROM starboard_config_v1',
                 (1, 'star', 2),
             ),

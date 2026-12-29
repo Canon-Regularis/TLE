@@ -216,11 +216,15 @@ def test_the_access_rules_alone_decide_who_uses_the_starboard() -> None:
 async def test_add_stores_the_emoji_with_its_threshold_and_colour(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
 
     await run(cog, 'add', ctx, STAR, 5, '#ffd700')
 
-    assert await user_db.get_starboard_entry(GUILD_ID, STAR) == (STARBOARD_ID, 5, GOLD)
+    assert await user_db.starboard.get_starboard_entry(GUILD_ID, STAR) == (
+        STARBOARD_ID,
+        5,
+        GOLD,
+    )
     assert reply(ctx) == (
         f'Added {STAR}: a message that gets 5 {STAR} reactions is reposted in '
         f'<#{STARBOARD_ID}>, in colour `#ffd700`.'
@@ -261,7 +265,7 @@ async def test_a_bad_colour_changes_nothing(
     name: str,
     args: tuple[object, ...],
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
 
     assert await refusal(cog, name, ctx, *args) == BAD_COLOUR_TEXT
     assert await stored(user_db) == {STAR: (5, GOLD)}
@@ -270,15 +274,15 @@ async def test_a_bad_colour_changes_nothing(
 async def test_delete_removes_the_emoji_and_its_settings_but_not_its_reposts(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
-    await user_db.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
-    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
+    await user_db.starboard.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
 
     await run(cog, 'delete', ctx, STAR)
 
     assert await stored(user_db) == {}
-    assert await user_db.get_starboard_entry(GUILD_ID, STAR) is None
-    assert await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert await user_db.starboard.get_starboard_entry(GUILD_ID, STAR) is None
+    assert await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
     assert reply(ctx) == f'Deleted {STAR} and its settings. Its reposts stay.'
 
 
@@ -294,7 +298,7 @@ async def test_delete_of_an_emoji_that_isn_t_on_the_starboard_says_so(
 async def test_edit_threshold_changes_how_many_reactions_a_message_needs(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
 
     await run(cog, 'edit_threshold', ctx, STAR, 10)
 
@@ -305,7 +309,7 @@ async def test_edit_threshold_changes_how_many_reactions_a_message_needs(
 async def test_edit_color_changes_the_colour_of_new_reposts(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, DEFAULT_COLOUR)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, DEFAULT_COLOUR)
 
     await run(cog, 'edit_color', ctx, STAR, '0xFFD700')
 
@@ -327,7 +331,7 @@ async def test_editing_an_emoji_that_wasn_t_added_says_to_add_it(
 ) -> None:
     # Choosing its channel doesn't add an emoji. These used to say that they
     # had changed it.
-    await user_db.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
 
     assert await refusal(cog, name, ctx, STAR, *args) == (
         f"{STAR} isn't a starboard emoji. Add it with `/starboard add`."
@@ -338,13 +342,17 @@ async def test_editing_an_emoji_that_wasn_t_added_says_to_add_it(
 async def test_here_makes_this_channel_the_emoji_s_starboard_channel(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
-    await user_db.set_starboard_channel(GUILD_ID, STAR, OTHER_STARBOARD_ID)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, STAR, OTHER_STARBOARD_ID)
 
     await run(cog, 'here', ctx, STAR)
 
     # It replaces the emoji's earlier channel, and keeps its threshold and colour.
-    assert await user_db.get_starboard_entry(GUILD_ID, STAR) == (STARBOARD_ID, 5, GOLD)
+    assert await user_db.starboard.get_starboard_entry(GUILD_ID, STAR) == (
+        STARBOARD_ID,
+        5,
+        GOLD,
+    )
     assert reply(ctx) == f'Reposts for {STAR} now go to <#{STARBOARD_ID}>.'
 
 
@@ -353,7 +361,7 @@ async def test_here_refuses_a_thread(
 ) -> None:
     # The listener finds the starboard channel among the server's channels,
     # which leaves threads out, so nothing was ever reposted there.
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
     ctx.channel = MagicMock(
         spec=discord.Thread,
         id=THREAD_ID,
@@ -362,7 +370,7 @@ async def test_here_refuses_a_thread(
     )
 
     assert await refusal(cog, 'here', ctx, STAR) == NOT_IN_A_THREAD_MESSAGE
-    assert await user_db.get_starboard_entry(GUILD_ID, STAR) is None
+    assert await user_db.starboard.get_starboard_entry(GUILD_ID, STAR) is None
 
 
 async def test_here_refuses_a_channel_the_bot_does_not_know(
@@ -371,13 +379,13 @@ async def test_here_refuses_a_channel_the_bot_does_not_know(
     # A slash command in a channel missing from discord.py's cache, such as a
     # thread it hasn't seen, comes with a PartialMessageable: no channel the
     # listener could find.
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
     ctx.channel = MagicMock(
         spec=discord.PartialMessageable, id=THREAD_ID, mention=f'<#{THREAD_ID}>'
     )
 
     assert await refusal(cog, 'here', ctx, STAR) == NOT_IN_A_THREAD_MESSAGE
-    assert await user_db.get_starboard_entry(GUILD_ID, STAR) is None
+    assert await user_db.starboard.get_starboard_entry(GUILD_ID, STAR) is None
 
 
 def test_here_takes_an_emoji_alone_as_its_help_says() -> None:
@@ -391,12 +399,12 @@ def test_here_takes_an_emoji_alone_as_its_help_says() -> None:
 async def test_clear_stops_reposts_but_keeps_the_threshold_and_colour(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
-    await user_db.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
 
     await run(cog, 'clear', ctx, STAR)
 
-    assert await user_db.get_starboard_entry(GUILD_ID, STAR) is None
+    assert await user_db.starboard.get_starboard_entry(GUILD_ID, STAR) is None
     assert await stored(user_db) == {STAR: (5, GOLD)}
     assert reply(ctx) == (
         f'Stopped posting the starred messages of {STAR}. Its threshold and '
@@ -409,7 +417,7 @@ async def test_clear_stops_reposts_but_keeps_the_threshold_and_colour(
 async def test_clear_of_an_emoji_without_a_channel_says_so(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 5, GOLD)
 
     assert await refusal(cog, 'clear', ctx, STAR) == (
         f'{STAR} has no starboard channel.'
@@ -419,11 +427,11 @@ async def test_clear_of_an_emoji_without_a_channel_says_so(
 async def test_remove_forgets_a_repost_so_that_the_message_can_be_reposted(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    await user_db.starboard.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
 
     await run(cog, 'remove', ctx, STAR, str(MESSAGE_ID))
 
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
     assert reply(ctx) == (
         f"Forgot that message's repost for {STAR}: it can be reposted again."
     )
@@ -432,7 +440,7 @@ async def test_remove_forgets_a_repost_so_that_the_message_can_be_reposted(
 async def test_remove_of_a_message_without_a_repost_says_so(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    await user_db.starboard.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
     other = str(MESSAGE_ID + 100)
 
     assert await refusal(cog, 'remove', ctx, STAR, other) == (
@@ -442,7 +450,7 @@ async def test_remove_of_a_message_without_a_repost_says_so(
     assert await refusal(cog, 'remove', ctx, HEART, str(REPOST_ID)) == (
         f"That message hasn't been reposted with {HEART}."
     )
-    assert await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 # The listener
@@ -453,8 +461,8 @@ async def star(user_db: UserDbConn) -> None:
     """STAR is a starboard emoji: 3 reactions repost a message, in gold, in the
     starboard channel.
     """
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
-    await user_db.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
 
 
 @pytest.fixture
@@ -607,7 +615,7 @@ async def test_a_message_that_gets_enough_reactions_is_reposted(
     embed = repost(channels)
     assert embed.colour == discord.Colour(GOLD)
     assert fields(embed)['Content'] == 'A neat trick'
-    assert await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('staff_channel')
@@ -616,8 +624,8 @@ async def test_a_black_starboard_emoji_reposts_in_black(
 ) -> None:
     # #000000 is 0, which used to count as no colour: the reposts came in the
     # default one, though the reply to the admin had said black.
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 3, 0x000000)
-    await user_db.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 3, 0x000000)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, STAR, STARBOARD_ID)
     starred(channels[GENERAL_ID], reactions=3)
 
     await react(cog, GENERAL_ID)
@@ -641,7 +649,7 @@ async def test_a_message_in_the_staff_channel_is_never_reposted(
     channels[STARBOARD_ID].send.assert_not_awaited()
     # Nor even fetched: nothing of the staff channel's leaves it.
     channel.fetch_message.assert_not_awaited()
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel')
@@ -664,7 +672,7 @@ async def test_a_message_that_some_readers_of_the_starboard_cannot_see_stays_put
 
     channels[STARBOARD_ID].send.assert_not_awaited()
     channel.fetch_message.assert_not_awaited()
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel')
@@ -677,7 +685,7 @@ async def test_a_reaction_in_a_server_the_bot_has_left_reposts_nothing(
     await react(cog, GENERAL_ID)
 
     channels[STARBOARD_ID].send.assert_not_awaited()
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel')
@@ -692,7 +700,7 @@ async def test_a_starboard_channel_that_takes_no_messages_gets_no_repost(
     await react(cog, GENERAL_ID)
 
     send.assert_not_awaited()
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel', 'roles')
@@ -707,7 +715,7 @@ async def test_a_message_in_a_private_thread_stays_put(
 
     channels[STARBOARD_ID].send.assert_not_awaited()
     thread.fetch_message.assert_not_awaited()
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel')
@@ -903,7 +911,7 @@ async def test_an_age_restricted_message_stays_out_of_a_normal_starboard(
 
     channels[STARBOARD_ID].send.assert_not_awaited()
     channel.fetch_message.assert_not_awaited()
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel', 'roles')
@@ -946,7 +954,7 @@ async def test_a_message_hidden_from_one_member_who_reads_the_starboard_stays_pu
     await react(cog, GENERAL_ID)
 
     channels[STARBOARD_ID].send.assert_not_awaited()
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel')
@@ -1075,7 +1083,7 @@ async def deleted(cog: Starboard, *message_ids: int) -> None:
 
 
 async def reposts_of(user_db: UserDbConn, message_id: int) -> list[Any]:
-    return await user_db.get_starboard_reposts(message_id)
+    return await user_db.starboard.get_starboard_reposts(message_id)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel')
@@ -1112,7 +1120,7 @@ async def test_a_server_the_allow_list_leaves_out_gets_no_reposts(
 
     await react(cog, GENERAL_ID)
 
-    reposted = await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    reposted = await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
     if allow_list == 'unlisted':
         assert not reposted
         channels[STARBOARD_ID].send.assert_not_awaited()
@@ -1132,7 +1140,7 @@ async def test_a_server_the_allow_list_leaves_out_still_loses_deleted_reposts(
 ) -> None:
     # Upkeep: a deleted message doesn't stay reposted.
     staff_channel.allowed_guilds = ALLOW_LISTS['unlisted']
-    await user_db.add_starboard_message(
+    await user_db.starboard.add_starboard_message(
         MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
     )
 
@@ -1146,10 +1154,10 @@ async def test_a_server_the_allow_list_leaves_out_still_loses_deleted_reposts(
 async def test_deleting_a_message_deletes_its_reposts_for_every_emoji(
     cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock]
 ) -> None:
-    await user_db.add_starboard_message(
+    await user_db.starboard.add_starboard_message(
         MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
     )
-    await user_db.add_starboard_message(
+    await user_db.starboard.add_starboard_message(
         MESSAGE_ID, OTHER_REPOST_ID, GUILD_ID, HEART, OTHER_STARBOARD_ID
     )
 
@@ -1164,10 +1172,10 @@ async def test_deleting_a_message_deletes_its_reposts_for_every_emoji(
 async def test_a_bulk_deletion_deletes_the_reposts_of_each_message(
     cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock]
 ) -> None:
-    await user_db.add_starboard_message(
+    await user_db.starboard.add_starboard_message(
         MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
     )
-    await user_db.add_starboard_message(
+    await user_db.starboard.add_starboard_message(
         OTHER_MESSAGE_ID, OTHER_REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
     )
 
@@ -1185,7 +1193,7 @@ async def test_an_old_repost_is_looked_for_in_its_emoji_s_starboard(
     cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock]
 ) -> None:
     # Made before reposts recorded their channel.
-    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    await user_db.starboard.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
 
     await deleted(cog, MESSAGE_ID)
 
@@ -1209,7 +1217,7 @@ async def test_a_repost_that_can_t_be_deleted_is_forgotten_all_the_same(
     failure: discord.HTTPException,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    await user_db.add_starboard_message(
+    await user_db.starboard.add_starboard_message(
         MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
     )
     reposts[REPOST_ID] = AsyncMock(side_effect=failure)
@@ -1229,8 +1237,12 @@ async def test_a_repost_in_a_channel_the_bot_can_t_find_is_forgotten(
     cog: Starboard, user_db: UserDbConn
 ) -> None:
     # Its channel was deleted, say; and an old one whose emoji has no channel.
-    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, 5)
-    await user_db.add_starboard_message(MESSAGE_ID, OTHER_REPOST_ID, GUILD_ID, HEART)
+    await user_db.starboard.add_starboard_message(
+        MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, 5
+    )
+    await user_db.starboard.add_starboard_message(
+        MESSAGE_ID, OTHER_REPOST_ID, GUILD_ID, HEART
+    )
 
     await deleted(cog, MESSAGE_ID)
 
@@ -1298,8 +1310,8 @@ async def test_the_cog_remembers_only_the_latest_deletions(
 async def test_a_server_that_keeps_reposts_keeps_them(
     cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock]
 ) -> None:
-    await user_db.set_starboard_follow_deletes(GUILD_ID, False)
-    await user_db.add_starboard_message(
+    await user_db.starboard.set_starboard_follow_deletes(GUILD_ID, False)
+    await user_db.starboard.add_starboard_message(
         MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
     )
 
@@ -1315,21 +1327,21 @@ async def test_a_server_that_keeps_reposts_keeps_them(
 async def test_deleting_a_repost_only_forgets_it(
     cog: Starboard, user_db: UserDbConn, reposts: dict[int, AsyncMock], follow: bool
 ) -> None:
-    await user_db.set_starboard_follow_deletes(GUILD_ID, follow)
-    await user_db.add_starboard_message(
+    await user_db.starboard.set_starboard_follow_deletes(GUILD_ID, follow)
+    await user_db.starboard.add_starboard_message(
         MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
     )
 
     await deleted(cog, REPOST_ID)
 
     assert reposts == {}
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 async def test_a_deletion_outside_a_server_is_ignored(
     cog: Starboard, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    await user_db.starboard.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
     for event in (discord.RawMessageDeleteEvent, discord.RawBulkMessageDeleteEvent):
         payload = MagicMock(
             spec=event, guild_id=None, message_id=REPOST_ID, message_ids={REPOST_ID}
@@ -1341,7 +1353,7 @@ async def test_a_deletion_outside_a_server_is_ignored(
         )
         await listener(payload)
 
-    assert await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 async def test_follow_deletes_sets_and_shows_the_server_s_choice(
@@ -1359,7 +1371,7 @@ async def test_follow_deletes_sets_and_shows_the_server_s_choice(
         KEEPING_REPOSTS_TEXT,
         FOLLOWING_DELETES_TEXT,
     ]
-    assert await user_db.get_starboard_follow_deletes(GUILD_ID)
+    assert await user_db.starboard.get_starboard_follow_deletes(GUILD_ID)
 
 
 # Clear commands: links, emojis, thresholds and suggestions
@@ -1444,13 +1456,13 @@ def test_anything_else_is_refused_with_how_to_give_it(text: str, refusal: str) -
 async def test_remove_takes_the_link_or_id_of_the_message_or_its_repost(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn, given: str
 ) -> None:
-    await user_db.add_starboard_message(
+    await user_db.starboard.add_starboard_message(
         MESSAGE_ID, REPOST_ID, GUILD_ID, STAR, STARBOARD_ID
     )
 
     await run(cog, 'remove', ctx, STAR, given)
 
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
     assert reply(ctx) == starboard.FORGOTTEN_TEXT.format(emoji=STAR)
 
 
@@ -1547,10 +1559,12 @@ def interaction_in(guild_id: int) -> MagicMock:
 async def test_the_emoji_is_suggested_from_the_server_s_own(
     cog: Starboard, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
-    await user_db.set_starboard_channel(GUILD_ID, HEART, STARBOARD_ID)
-    await user_db.add_starboard_emoji(GUILD_ID, '<:kcpc:1500000000000000001>', 3, GOLD)
-    await user_db.add_starboard_emoji(GUILD_ID + 1, '\N{FIRE}', 3, GOLD)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, HEART, STARBOARD_ID)
+    await user_db.starboard.add_starboard_emoji(
+        GUILD_ID, '<:kcpc:1500000000000000001>', 3, GOLD
+    )
+    await user_db.starboard.add_starboard_emoji(GUILD_ID + 1, '\N{FIRE}', 3, GOLD)
 
     choices = await cog.emoji_autocomplete(interaction_in(GUILD_ID), '')
     typed = await cog.emoji_autocomplete(interaction_in(GUILD_ID), HEART)
@@ -1564,7 +1578,7 @@ async def test_the_emoji_is_suggested_from_the_server_s_own(
 async def test_no_emoji_is_suggested_outside_a_server(
     cog: Starboard, user_db: UserDbConn
 ) -> None:
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
     interaction = MagicMock(spec=discord.Interaction, guild_id=None)
 
     assert await cog.emoji_autocomplete(interaction, '') == []
@@ -1574,7 +1588,7 @@ async def test_at_most_25_emojis_are_suggested(
     cog: Starboard, user_db: UserDbConn
 ) -> None:
     for number in range(30):
-        await user_db.add_starboard_emoji(
+        await user_db.starboard.add_starboard_emoji(
             GUILD_ID, f'<:e{number:02}:{1500000000000000000 + number}>', 3, GOLD
         )
 
@@ -1713,7 +1727,9 @@ async def test_a_problem_is_reported_again_once_a_repost_has_worked(
         bot_may(board, view_channel=True, send_messages=True, embed_links=True)
         await react(cog, GENERAL_ID)
         repost(channels)
-        await user_db.remove_starboard_message(original_msg_id=MESSAGE_ID, emoji=STAR)
+        await user_db.starboard.remove_starboard_message(
+            original_msg_id=MESSAGE_ID, emoji=STAR
+        )
         bot_may(board, view_channel=True)
         await react(cog, GENERAL_ID)
         await react(cog, GENERAL_ID)
@@ -1733,8 +1749,8 @@ async def test_a_problem_with_one_channel_stays_reported_while_others_work(
     channels[OTHER_STARBOARD_ID] = text_channel(OTHER_STARBOARD_ID)
     channels[OTHER_STARBOARD_ID].name = 'hearts'
     bot_may(channels[OTHER_STARBOARD_ID], view_channel=True)
-    await user_db.add_starboard_emoji(GUILD_ID, HEART, 3, GOLD)
-    await user_db.set_starboard_channel(GUILD_ID, HEART, OTHER_STARBOARD_ID)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, HEART, 3, GOLD)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, HEART, OTHER_STARBOARD_ID)
     message = starred(channels[GENERAL_ID], reactions=3)
     heart = MagicMock(spec=discord.Reaction, count=3)
     heart.__str__.return_value = HEART
@@ -1744,7 +1760,7 @@ async def test_a_problem_with_one_channel_stays_reported_while_others_work(
         for _ in range(2):
             await react_with(cog, GENERAL_ID, HEART)
             await react(cog, GENERAL_ID)
-            await user_db.remove_starboard_message(
+            await user_db.starboard.remove_starboard_message(
                 original_msg_id=MESSAGE_ID, emoji=STAR
             )
 
@@ -1808,7 +1824,7 @@ async def test_any_refusal_to_post_is_reported_once_without_a_traceback(
     (warning,) = warnings_in(caplog)
     assert f'{failure.status} {failure.text}' in warning.getMessage()
     assert warning.exc_info is None
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel')
@@ -1831,7 +1847,7 @@ async def test_a_refusal_from_discord_is_reported_once_and_nothing_is_recorded(
     (warning,) = warnings_in(caplog)
     assert 'Discord refused to let me post in' in warning.getMessage()
     assert warning.exc_info is None
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.usefixtures('star', 'staff_channel')
@@ -1864,7 +1880,7 @@ async def test_here_refuses_what_is_no_emoji(
     cog: Starboard, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
     assert await refusal(cog, 'here', ctx, 'star') == starboard.BAD_EMOJI_TEXT
-    assert await user_db.get_starboard_emojis(GUILD_ID) == []
+    assert await user_db.starboard.get_starboard_emojis(GUILD_ID) == []
 
 
 @pytest.mark.parametrize('embeds', [True, False], ids=['embed links', 'none'])
@@ -2299,7 +2315,7 @@ async def test_an_admin_can_keep_reposts_of_deleted_messages(
     )
 
     assert answers(ctx, posted) == [(KEEPING_REPOSTS_TEXT, False)]
-    assert not await user_db.get_starboard_follow_deletes(GUILD_ID)
+    assert not await user_db.starboard.get_starboard_follow_deletes(GUILD_ID)
 
 
 @pytest.mark.parametrize('slash', [False, True], ids=['prefix', 'slash'])
@@ -2317,7 +2333,7 @@ async def test_members_can_t_change_what_deletions_do(
     )
 
     assert answers(ctx, posted) == ([(NOT_ALLOWED_MESSAGE, True)] if slash else [])
-    assert await user_db.get_starboard_follow_deletes(GUILD_ID)
+    assert await user_db.starboard.get_starboard_follow_deletes(GUILD_ID)
 
 
 @pytest.mark.parametrize('slash', [False, True], ids=['prefix', 'slash'])
@@ -2328,7 +2344,7 @@ async def test_an_admin_forgets_a_repost_by_the_message_s_link(
     posted: AsyncMock,
     slash: bool,
 ) -> None:
-    await user_db.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
+    await user_db.starboard.add_starboard_message(MESSAGE_ID, REPOST_ID, GUILD_ID, STAR)
     admin = make_member(guild, ADMIN_ID, manage_guild=True)
 
     ctx = await use(
@@ -2344,7 +2360,7 @@ async def test_an_admin_forgets_a_repost_by_the_message_s_link(
     assert answers(ctx, posted) == [
         (starboard.FORGOTTEN_TEXT.format(emoji=STAR), False)
     ]
-    assert not await user_db.check_exists_starboard_message(MESSAGE_ID, STAR)
+    assert not await user_db.starboard.check_exists_starboard_message(MESSAGE_ID, STAR)
 
 
 @pytest.mark.parametrize('threshold', [0, 1001])
@@ -2417,8 +2433,8 @@ async def test_an_emoji_too_long_for_discord_s_suggestions_is_left_out(
 ) -> None:
     # Stored before emojis were checked: Discord refuses every suggestion if
     # one is over 100 characters.
-    await user_db.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
-    await user_db.set_starboard_channel(GUILD_ID, 'x' * 101, STARBOARD_ID)
+    await user_db.starboard.add_starboard_emoji(GUILD_ID, STAR, 3, GOLD)
+    await user_db.starboard.set_starboard_channel(GUILD_ID, 'x' * 101, STARBOARD_ID)
 
     choices = await cog.emoji_autocomplete(interaction_in(GUILD_ID), '')
 

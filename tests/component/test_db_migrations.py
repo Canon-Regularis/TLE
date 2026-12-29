@@ -251,13 +251,13 @@ async def test_an_old_user_db_keeps_its_data(tmp_path: Path) -> None:
         assert await db.get_handle(1, int(GUILD)) == 'tourist'
         assert await db.get_duel_rating(1) == 1600
         # The old starboard, in the tables of today's.
-        assert await db.get_starboard_emojis(int(GUILD)) == [STAR]
-        assert await db.get_starboard_entry(GUILD, STAR) == (
+        assert await db.starboard.get_starboard_emojis(int(GUILD)) == [STAR]
+        assert await db.starboard.get_starboard_entry(GUILD, STAR) == (
             200,
             5,
             constants._DEFAULT_COLOR,
         )
-        assert await db.get_starboard_reposts(11) == [(STAR, 12, None)]
+        assert await db.starboard.get_starboard_reposts(11) == [(STAR, 12, None)]
     finally:
         await db.close()
 
@@ -294,8 +294,8 @@ async def test_a_starboard_deleted_before_the_upgrade_stays_deleted(
     db = UserDbConn(str(path))
     await db.connect()
     try:
-        assert await db.get_starboard_emojis(int(GUILD)) == []
-        assert await db.get_starboard_reposts(77) == []
+        assert await db.starboard.get_starboard_emojis(int(GUILD)) == []
+        assert await db.starboard.get_starboard_reposts(77) == []
     finally:
         await db.close()
     assert not OLD_TABLES & set(schema(path))
@@ -310,8 +310,12 @@ async def test_a_starboard_kept_is_not_copied_over_again(tmp_path: Path) -> None
     await db.connect()
     try:
         # As the server set it, not as the old table had it.
-        assert await db.get_starboard_emojis(int(GUILD)) == ['star']
-        assert await db.get_starboard_entry(GUILD, 'star') == (200, 3, 0x123456)
+        assert await db.starboard.get_starboard_emojis(int(GUILD)) == ['star']
+        assert await db.starboard.get_starboard_entry(GUILD, 'star') == (
+            200,
+            3,
+            0x123456,
+        )
     finally:
         await db.close()
 
@@ -323,12 +327,12 @@ async def test_a_starboard_deleted_after_the_upgrade_stays_deleted(
     load(USER_DB_BEFORE_V1_STARBOARDS, path)
     db = UserDbConn(str(path))
     await db.connect()
-    await db.delete_starboard_emoji(GUILD, STAR)
+    await db.starboard.delete_starboard_emoji(GUILD, STAR)
     await db.close()
 
     await db.connect()
     try:
-        assert await db.get_starboard_emojis(int(GUILD)) == []
+        assert await db.starboard.get_starboard_emojis(int(GUILD)) == []
     finally:
         await db.close()
 
@@ -349,9 +353,9 @@ async def test_reposts_made_before_their_channel_was_kept_stay(tmp_path: Path) -
     db = UserDbConn(str(path))
     await db.connect()
     try:
-        assert await db.get_starboard_reposts(11) == [('star', 12, None)]
-        await db.add_starboard_message(21, 22, 100, 'star', 23)
-        assert await db.get_starboard_reposts(21) == [('star', 22, 23)]
+        assert await db.starboard.get_starboard_reposts(11) == [('star', 12, None)]
+        await db.starboard.add_starboard_message(21, 22, 100, 'star', 23)
+        assert await db.starboard.get_starboard_reposts(21) == [('star', 22, 23)]
     finally:
         await db.close()
 
