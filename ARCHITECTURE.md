@@ -220,8 +220,8 @@ still told by its name.
 
 `UserDbConn` (`tle/util/db/user_db_conn.py`) opens `user.db`. The SQL of each feature
 moves into a repository of its own in `tle/util/db/user`, which `UserDbConn` holds:
-`access_settings`, `bot_roles`, `handles` (members' handles and the Codeforces accounts
-cached for them), `referrals` and `starboard` so far, reached as
+`access_settings`, `bot_roles`, `gitgud`, `handles` (members' handles and the Codeforces
+accounts cached for them), `referrals` and `starboard` so far, reached as
 `bot.user_db.handles.<method>`. The rest is still in `UserDbConn`, until #72 moves it.
 
 Every day, `kcpc/core/backups.py` copies `user.db` and `kcpc.db` into a `backups` folder
@@ -558,10 +558,10 @@ open.
 | Give `;` commands slash forms | `tle/cogs/graphs.py`, `tle/cogs/duel.py` | Most plots take free-form arguments |
 | Split logic from Discord in TLE's cogs | `tle/cogs` | KCPC's features are the model. #72 does it by feature: the duel rules are in `tle/util/duel_rules.py`, the data behind the plots in `tle/util/plot_data.py`, rated virtual contests are the `RatedVc` cog, sharing `tle/util/standings.py` with `;ranklist`, and contest reminders are the `Reminders` cog, sharing `tle/util/contest_format.py` with `/clist` |
 | Remove the globals of `codeforces_common` | `tle/util` | The import cycle is the obstacle |
-| Type the user database's rows | `tle/util/db/user_db_conn.py` | #92: 29 methods return rows as `Any`, so a cog's `row.field` is unchecked |
+| Type the user database's rows | `tle/util/db/user_db_conn.py`, `tle/util/db/user` | #92: 29 methods return rows as `Any`, so a cog's `row.field` is unchecked |
 | Add a health check | `Dockerfile` | Needs a sign of life first; the only HTTP server is optional |
 | Keep rated virtual contests working when a member leaves or a contest disappears | `tle/cogs/rated_vc.py` | Left from #22: the results post leaves out members who left, and a contest gone from the cache stalls its watcher (its results post doesn't need it) |
-| Look up the rest without reading whole tables | `tle/util/db/user_db_conn.py`, `tle/cogs` | Left from #21: the duel lookups by status, gudgitters, and the lookups per member in rated vcs, `;vcrating` and `;duel profile`. Also `ANALYZE`, which changes every plan |
+| Look up the rest without reading whole tables | `tle/util/db/user_db_conn.py`, `tle/util/db/user/gitgud.py`, `tle/cogs` | Left from #21: the duel lookups by status, gudgitters, and the lookups per member in rated vcs, `;vcrating` and `;duel profile`. Also `ANALYZE`, which changes every plan |
 | Copy the backups off the machine | `docker-compose.yaml` | The daily copies are on the same disk as the databases |
 | Let members delete their data | `tle/util/db`, `tle/kcpc/core` | `/unlink atcoder` removes only that link |
 | Test against a real Discord server | `tests` | Needs a test server and token |
