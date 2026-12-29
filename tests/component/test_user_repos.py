@@ -16,10 +16,11 @@ from discord.ext import commands
 
 from tle.util import db
 from tle.util.db import user_db_conn
-from tle.util.db.user import gitgud, handles, referrals
+from tle.util.db.user import duels, gitgud, handles, referrals
 from tle.util.db.user._base import Repository
 from tle.util.db.user.access_settings import AccessSettingsRepo
 from tle.util.db.user.bot_roles import BotRoleRepo
+from tle.util.db.user.duels import DuelRepo
 from tle.util.db.user.gitgud import GitgudRepo
 from tle.util.db.user.handles import HandleRepo
 from tle.util.db.user.referrals import ReferralRepo
@@ -34,6 +35,7 @@ from tle.util.db.user_db_conn import (
 REPOSITORIES = {
     'access_settings': AccessSettingsRepo,
     'bot_roles': BotRoleRepo,
+    'duels': DuelRepo,
     'gitgud': GitgudRepo,
     'handles': HandleRepo,
     'referrals': ReferralRepo,
@@ -48,6 +50,8 @@ MOVED_TABLES = (
     'trust_referral',
     'challenge',
     'user_challenge',
+    'duel',
+    'duelist',
 )
 # Written by a repository alone; other features' queries still read it, until
 # their own repositories take them.
@@ -112,6 +116,8 @@ def test_their_sql_is_in_the_repositories_alone() -> None:
         'SELECT 1 FROM main.cf_user_cache',
         'UPDATE user_challenge SET score = 0',
         'SELECT 1 FROM challenge WHERE id = 1',
+        'UPDATE duelist SET rating = 1',
+        'SELECT id FROM duel WHERE id = 1',
     ],
 )
 def test_sql_left_behind_would_be_found(statement: str) -> None:
@@ -120,7 +126,10 @@ def test_sql_left_behind_would_be_found(statement: str) -> None:
 
 @pytest.mark.parametrize(
     'statement',
-    ['SELECT 1 FROM user_handle AS u', 'SELECT 1 FROM duel LEFT JOIN user_handle AS h'],
+    [
+        'SELECT 1 FROM user_handle AS u',
+        'SELECT 1 FROM other LEFT JOIN user_handle AS h',
+    ],
 )
 def test_other_features_may_still_read_handles(statement: str) -> None:
     assert _moved_sql(f'_READ = {statement!r}') == []
@@ -163,6 +172,11 @@ def test_only_those_they_are_for_call_the_flat_methods() -> None:
         ('REFERRAL_WINDOW', referrals),
         ('Gitgud', gitgud),
         ('ActiveChallenge', gitgud),
+        ('Duel', duels),
+        ('Winner', duels),
+        ('DuelType', duels),
+        ('DuelistBusyError', duels),
+        ('DUEL_EXPIRY_TIME', duels),
     ],
 )
 def test_their_types_are_where_they_were(name: str, home: Any) -> None:
@@ -305,6 +319,7 @@ async def test_they_use_a_database_set_after_they_were_made(
         other.handles.get_handle(1, 1),
         other.referrals.referrals_by(1, 1),
         other.gitgud.check_challenge(1),
+        other.duels.is_duelist(1),
     ):
         with pytest.raises(AssertionError, match='not connected'):
             await read
@@ -316,12 +331,14 @@ async def test_they_use_a_database_set_after_they_were_made(
     await other.referrals.claim_referral(1, 2, 3, now=10.0, cap=None)
     problem = SimpleNamespace(name='A', contestId=1, index='A')
     await other.gitgud.new_challenge(1, 5.0, problem, 10, guild_id=1, handle='tourist')
+    await other.duels.register_duelist(1)
     assert await user_db.starboard.get_starboard_emojis(1) == ['star']
     assert await user_db.get_bot_roles(1) == {'duel': 5}
     assert await user_db.get_all_access_settings() == [(1, '{}')]
     assert await user_db.handles.get_handle(1, 1) == 'tourist'
     assert [r.target_id for r in await user_db.referrals.referrals_by(1, 2)] == [3]
     assert (await user_db.gitgud.check_challenge(1)).problem_name == 'A'
+    assert await user_db.duels.is_duelist(1)
 
 
 @pytest.mark.parametrize('name', REPOSITORIES)

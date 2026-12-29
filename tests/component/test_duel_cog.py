@@ -155,7 +155,7 @@ async def members(
     members of another server are duelists too, with handles linked there.
     """
     for user_id, name in NAMES.items():
-        await user_db.register_duelist(user_id)
+        await user_db.duels.register_duelist(user_id)
         await user_db.handles.cache_cf_user(make_user(handle=name))
         if user_id in IN_SERVER:
             await user_db.handles.set_handle(user_id, GUILD_ID, name)
@@ -241,7 +241,7 @@ async def add_duel(
     """A new duel: pending, ongoing since ``start``, or finished 5 minutes
     after ``start`` and won by its challenger.
     """
-    duelid = await user_db.create_duel(
+    duelid = await user_db.duels.create_duel(
         challenger,
         challengee,
         time.time(),
@@ -255,9 +255,9 @@ async def add_duel(
     if status is Duel.PENDING:
         return duelid
     start = time.time() if start is None else start
-    await user_db.start_duel(duelid, start)
+    await user_db.duels.start_duel(duelid, start)
     if status is Duel.COMPLETE:
-        await user_db.complete_duel(
+        await user_db.duels.complete_duel(
             duelid, Winner.CHALLENGER, start + 300, dtype=DuelType.UNOFFICIAL
         )
     return duelid
@@ -344,7 +344,7 @@ async def test_declining_mentions_both_duelists(
     _, embed = sent(ctx)
     # Mentions, not code spans that show their raw text.
     assert embed.description == f'<@{BOB}> declined a challenge by <@{ALICE}>.'
-    assert await user_db.check_duel_decline(BOB) is None
+    assert await user_db.duels.check_duel_decline(BOB) is None
 
 
 async def test_withdrawing_mentions_both_duelists(
@@ -357,7 +357,7 @@ async def test_withdrawing_mentions_both_duelists(
 
     _, embed = sent(ctx)
     assert embed.description == f'<@{ALICE}> withdrew a challenge to <@{BOB}>.'
-    assert await user_db.check_duel_withdraw(ALICE) is None
+    assert await user_db.duels.check_duel_withdraw(ALICE) is None
 
 
 @pytest.mark.parametrize(
@@ -409,7 +409,7 @@ async def test_invalidating_too_late_says_how_long_a_duel_allows(
     assert str(refused.value) == (
         f'<@{ALICE}>, you can invalidate a duel only in its first 5 minutes.'
     )
-    assert await user_db.check_duel_complete(ALICE) is not None
+    assert await user_db.duels.check_duel_complete(ALICE) is not None
 
 
 async def test_invalidating_in_time_ends_the_duel(
@@ -423,7 +423,7 @@ async def test_invalidating_in_time_ends_the_duel(
     ctx.send.assert_awaited_once_with(
         f'Duel between <@{ALICE}> and <@{BOB}> has been invalidated.'
     )
-    assert await user_db.check_duel_complete(ALICE) is None
+    assert await user_db.duels.check_duel_complete(ALICE) is None
 
 
 async def test_ending_a_duel_that_already_ended_says_so(
@@ -1706,7 +1706,7 @@ async def test_a_draw_offered_by_whoever_is_gone_can_be_accepted(
         user_db, problem, ALICE, other, Duel.ONGOING, start=time.time() - 3600
     )
     # Offered before they left, or in their own server.
-    assert await user_db.offer_draw(duelid, other) == 1
+    assert await user_db.duels.offer_draw(duelid, other) == 1
     await make_it_so(situation, bot, user_db, guild)
     ctx = make_ctx(members[ALICE])
 
@@ -1990,13 +1990,13 @@ def lookups_after_writes_fail(
         'invalidate_duel',
         'offer_draw',
     ):
-        method = getattr(user_db, name)
+        method = getattr(user_db.duels, name)
 
         async def write(*args: Any, _method: Any = method, _name: str = name) -> Any:
             writes.append(_name)
             return await _method(*args)
 
-        monkeypatch.setattr(user_db, name, write)
+        monkeypatch.setattr(user_db.duels, name, write)
     for name in ('get_handle', 'get_handles_anywhere', 'fetch_cf_user'):
         method = getattr(user_db.handles, name)
 
@@ -2068,7 +2068,7 @@ async def test_no_flow_looks_anything_up_after_it_writes(
         start = long_ago if 'draw' in flow else None
         duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.ONGOING, start=start)
         if flow == 'accept a draw':
-            await user_db.offer_draw(duelid, BOB)
+            await user_db.duels.offer_draw(duelid, BOB)
     status.side_effect = lambda handle: (
         [solved(make_submission, problem, int(time.time()) + 60)]
         if handle == 'alice'
@@ -2105,8 +2105,8 @@ async def test_a_challenge_that_expired_while_the_bot_was_down_blocks_nobody(
     await restarted.cog_load()
     try:
         assert await status_of(user_db, duelid) is Duel.EXPIRED
-        assert await user_db.check_duel_challenge(ALICE) is None
-        assert await user_db.check_duel_challenge(BOB) is None
+        assert await user_db.duels.check_duel_challenge(ALICE) is None
+        assert await user_db.duels.check_duel_challenge(BOB) is None
     finally:
         await restarted.cog_unload()
 
@@ -2242,7 +2242,7 @@ async def test_a_challenge_whose_message_fails_still_expires(
     with pytest.raises(discord.HTTPException):
         await challenge_bob(cog, ctx, '2500')
 
-    [(duelid, _)] = [tuple(row) for row in await user_db.get_pending_duels()]
+    [(duelid, _)] = [tuple(row) for row in await user_db.duels.get_pending_duels()]
     assert duelid in cog._expiries
 
 
@@ -2278,17 +2278,17 @@ async def test_an_accept_of_a_challenge_no_longer_pending_says_nothing_of_a_star
 ) -> None:
     duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.PENDING)
     if how == 'expired':
-        await user_db.cancel_duel(duelid, Duel.EXPIRED)
+        await user_db.duels.cancel_duel(duelid, Duel.EXPIRED)
     elif how == 'accepted':
-        await user_db.start_duel(duelid, time.time())
+        await user_db.duels.start_duel(duelid, time.time())
     else:
-        start_duel = user_db.start_duel
+        start_duel = user_db.duels.start_duel
 
         async def withdrawn_first(*args: Any) -> int:
-            await user_db.cancel_duel(duelid, Duel.WITHDRAWN)
+            await user_db.duels.cancel_duel(duelid, Duel.WITHDRAWN)
             return int(await start_duel(*args))
 
-        monkeypatch.setattr(user_db, 'start_duel', withdrawn_first)
+        monkeypatch.setattr(user_db.duels, 'start_duel', withdrawn_first)
     view = DuelChallengeView(
         cog, duelid, ALICE, BOB, problem, expires_at=time.time() + 60, timeout=60
     )
@@ -2397,7 +2397,7 @@ async def given_duel(
     """A duel given in ``guild_id`` with ``handles``: pending, or ongoing
     since ``start``.
     """
-    duelid = await user_db.create_duel(
+    duelid = await user_db.duels.create_duel(
         challenger,
         challengee,
         time.time(),
@@ -2408,7 +2408,7 @@ async def given_duel(
         challengee_handle=handles[1],
     )
     if status is Duel.ONGOING:
-        await user_db.start_duel(duelid, time.time() if start is None else start)
+        await user_db.duels.start_duel(duelid, time.time() if start is None else start)
     return duelid
 
 
@@ -2660,8 +2660,8 @@ async def test_complete_names_the_result_and_rates_it(
     )
     assert row is not None
     assert (Duel(row[0]), row[1], row[2]) == (Duel.COMPLETE, winner, 10_060)
-    alice = await user_db.get_duel_rating(ALICE)
-    bob = await user_db.get_duel_rating(BOB)
+    alice = await user_db.duels.get_duel_rating(ALICE)
+    bob = await user_db.duels.get_duel_rating(BOB)
     if winner is Winner.DRAW:
         assert alice == bob == 1500  # an even draw moves neither
     else:
@@ -3098,7 +3098,7 @@ async def test_a_challenger_waits_to_challenge_the_same_member_again(
     assert str(refused.value) == f'You can challenge bob again in {left}.'
     status.assert_not_awaited()
     ctx.send.assert_not_awaited()
-    assert await user_db.check_duel_challenge(ALICE) is None
+    assert await user_db.duels.check_duel_challenge(ALICE) is None
     ctx.command.reset_cooldown.assert_called_once_with(ctx)
 
 
@@ -3144,7 +3144,7 @@ async def test_the_wait_left_is_rounded_up(
 ) -> None:
     now = time.time()
     duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.PENDING)
-    await user_db.cancel_duel(duelid, Duel.WITHDRAWN, now - ago)
+    await user_db.duels.cancel_duel(duelid, Duel.WITHDRAWN, now - ago)
     monkeypatch.setattr(duel, 'time', SimpleNamespace(time=lambda: now))
 
     with pytest.raises(DuelCogError) as refused:
@@ -3162,13 +3162,13 @@ async def test_after_the_wait_the_same_member_can_be_challenged(
 ) -> None:
     offer(2500)
     duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.PENDING)
-    await user_db.cancel_duel(
+    await user_db.duels.cancel_duel(
         duelid, Duel.WITHDRAWN, time.time() - duel._RECHALLENGE_WAIT - 1
     )
 
     await challenge_bob(cog, make_ctx(members[ALICE]), '2500')
 
-    assert await user_db.check_duel_withdraw(ALICE) is not None
+    assert await user_db.duels.check_duel_withdraw(ALICE) is not None
 
 
 async def test_the_wait_holds_back_only_the_challenger_from_that_member(
@@ -3191,7 +3191,7 @@ async def test_the_wait_holds_back_only_the_challenger_from_that_member(
         cog, make_ctx(members[BOB]), members[ALICE], '2500'
     )
 
-    challenge = await user_db.check_duel_withdraw(BOB)
+    challenge = await user_db.duels.check_duel_withdraw(BOB)
     assert challenge is not None
     assert int(challenge.challengee) == ALICE
 
@@ -3206,13 +3206,13 @@ async def test_a_challenge_s_timer_counts_as_background_work(
     # The timer that duel challenge starts outlives it.
     duelid = await add_duel(user_db, problem, ALICE, BOB, Duel.PENDING)
     counted: list[bool] = []
-    cancel = user_db.cancel_duel
+    cancel = user_db.duels.cancel_duel
 
     async def cancel_duel(*args: Any) -> int:
         counted.append(cf._from_a_command())
         return await cancel(*args)
 
-    monkeypatch.setattr(user_db, 'cancel_duel', cancel_duel)
+    monkeypatch.setattr(user_db.duels, 'cancel_duel', cancel_duel)
 
     async def command() -> None:
         cf.calls_from_command()
