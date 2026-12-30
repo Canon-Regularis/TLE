@@ -231,8 +231,8 @@ async def test_a_moderator_may_not_choose_where_or_whether_rank_changes_go(
     decision = cached_decision(ctx)
     assert decision is not None and decision.outcome is Outcome.NOT_ALLOWED
     posted.assert_not_awaited()
-    assert await bot.user_db.get_rankup_channel(GUILD_ID) is None
-    assert not await bot.user_db.has_auto_role_update_enabled(GUILD_ID)
+    assert await bot.user_db.rank_updates.get_rankup_channel(GUILD_ID) is None
+    assert not await bot.user_db.rank_updates.has_auto_role_update_enabled(GUILD_ID)
 
 
 @pytest.mark.parametrize('command', ['untrust', 'referrals'])
@@ -291,7 +291,7 @@ async def test_an_admin_may_choose_the_rank_change_channel(
 
     decision = cached_decision(ctx)
     assert decision is not None and decision.outcome is Outcome.PUBLIC
-    assert await bot.user_db.get_rankup_channel(GUILD_ID) == GENERAL_ID
+    assert await bot.user_db.rank_updates.get_rankup_channel(GUILD_ID) == GENERAL_ID
     embed, _options = post(posted)
     assert embed.description == (
         'Rank changes will be posted in this channel after each rated contest.'
@@ -315,7 +315,7 @@ async def test_a_limit_on_publish_holds_for_the_channel_command_too(
 
     decision = cached_decision(ctx)
     assert decision is not None and decision.outcome is Outcome.OFF
-    assert await bot.user_db.get_rankup_channel(GUILD_ID) is None
+    assert await bot.user_db.rank_updates.get_rankup_channel(GUILD_ID) is None
 
 
 async def test_the_bot_owner_s_prefix_command_gets_no_reply(

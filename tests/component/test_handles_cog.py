@@ -641,7 +641,7 @@ async def test_a_linked_member_who_joins_gets_their_rank_role(
     expert = make_role(guild, EXPERT_ROLE_ID, 'Expert', position=2)
     guild.roles = [*guild.roles, expert]
     await link(user_db)
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     info = AsyncMock(return_value=[codeforces_user(rating=1700)])
     monkeypatch.setattr(cf.user, 'info', info)
 
@@ -660,7 +660,7 @@ async def test_a_member_unlinked_as_they_join_gets_no_rank_role(
 ) -> None:
     rank_roles(guild, 'Expert')
     await link(user_db)
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     # Their handle goes between the status update and the lookup.
     monkeypatch.setattr(user_db.handles, 'get_handle', AsyncMock(return_value=None))
     info = AsyncMock(return_value=[codeforces_user(rating=1700)])
@@ -701,7 +701,7 @@ async def test_a_member_who_joins_while_codeforces_fails_is_only_logged(
     # Codeforces down, after the client's tries.
     error = cf.ClientError()
     await link(user_db)
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=error))
 
     with caplog.at_level(logging.INFO):
@@ -727,7 +727,7 @@ async def test_a_bug_when_a_member_joins_is_still_raised(
     cog: Any, member: MagicMock, user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await link(user_db)
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=KeyError('rating')))
 
     with pytest.raises(KeyError):
@@ -751,7 +751,7 @@ async def test_only_a_bug_when_a_member_joins_reaches_discords_handler(
     # discord.py logs an event's exception as an error, with its traceback,
     # which the log channel posts.
     await link(user_db)
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     monkeypatch.setattr(cf.user, 'info', AsyncMock(side_effect=error))
 
     with caplog.at_level(logging.INFO):
@@ -975,10 +975,10 @@ async def test_roleupdate_auto_turns_updates_on_and_off(
     cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
     await type(cog).auto.callback(cog, ctx, 'on')
-    assert await user_db.has_auto_role_update_enabled(GUILD_ID)
+    assert await user_db.rank_updates.has_auto_role_update_enabled(GUILD_ID)
 
     await type(cog).auto.callback(cog, ctx, 'off')
-    assert not await user_db.has_auto_role_update_enabled(GUILD_ID)
+    assert not await user_db.rank_updates.has_auto_role_update_enabled(GUILD_ID)
 
     assert replies(ctx) == [
         'Automatic rank role updates are on.',
@@ -994,7 +994,7 @@ async def test_roleupdate_auto_refuses_another_value_politely(
         await type(cog).auto.callback(cog, ctx, 'maybe')
 
     assert str(raised.value) == 'Choose `on` or `off`.'
-    assert not await user_db.has_auto_role_update_enabled(GUILD_ID)
+    assert not await user_db.rank_updates.has_auto_role_update_enabled(GUILD_ID)
 
 
 async def test_roleupdate_channel_here_posts_rank_changes_in_this_channel(
@@ -1002,7 +1002,7 @@ async def test_roleupdate_channel_here_posts_rank_changes_in_this_channel(
 ) -> None:
     await type(cog).channel.callback(cog, ctx, 'here')
 
-    assert await user_db.get_rankup_channel(GUILD_ID) == CHANNEL_ID
+    assert await user_db.rank_updates.get_rankup_channel(GUILD_ID) == CHANNEL_ID
     assert replies(ctx) == [
         'Rank changes will be posted in this channel after each rated contest.'
     ]
@@ -1021,18 +1021,18 @@ async def test_roleupdate_channel_here_refuses_a_thread(
         await type(cog).channel.callback(cog, ctx, 'here')
 
     assert str(raised.value) == NOT_IN_A_THREAD_MESSAGE
-    assert await user_db.get_rankup_channel(GUILD_ID) is None
+    assert await user_db.rank_updates.get_rankup_channel(GUILD_ID) is None
     ctx.send.assert_not_awaited()
 
 
 async def test_roleupdate_channel_off_stops_the_posts(
     handles: ModuleType, cog: Any, ctx: MagicMock, user_db: UserDbConn
 ) -> None:
-    await user_db.set_rankup_channel(GUILD_ID, CHANNEL_ID)
+    await user_db.rank_updates.set_rankup_channel(GUILD_ID, CHANNEL_ID)
 
     await type(cog).channel.callback(cog, ctx, 'off')
 
-    assert await user_db.get_rankup_channel(GUILD_ID) is None
+    assert await user_db.rank_updates.get_rankup_channel(GUILD_ID) is None
     assert replies(ctx) == ['Rank changes will no longer be posted after contests.']
     with pytest.raises(handles.HandleCogError) as raised:
         await type(cog).channel.callback(cog, ctx, 'off')
@@ -1048,7 +1048,7 @@ async def test_roleupdate_channel_refuses_another_value_politely(
         await type(cog).channel.callback(cog, ctx, 'maybe')
 
     assert str(raised.value) == 'Choose `here` or `off`.'
-    assert await user_db.get_rankup_channel(GUILD_ID) is None
+    assert await user_db.rank_updates.get_rankup_channel(GUILD_ID) is None
     ctx.send.assert_not_awaited()
 
 
@@ -1062,7 +1062,7 @@ async def test_roleupdate_publish_here_and_off_point_to_the_channel_command(
     arg: str,
 ) -> None:
     # A moderator may publish, but only an admin may choose the channel.
-    await user_db.set_rankup_channel(GUILD_ID, CHANNEL_ID + 1)
+    await user_db.rank_updates.set_rankup_channel(GUILD_ID, CHANNEL_ID + 1)
     rating_changes = AsyncMock()
     monkeypatch.setattr(cf.contest, 'ratingChanges', rating_changes)
 
@@ -1073,7 +1073,7 @@ async def test_roleupdate_publish_here_and_off_point_to_the_channel_command(
         'Choosing the rank-change channel is now its own admin command: '
         f'`/roleupdate channel arg:{arg}`.'
     )
-    assert await user_db.get_rankup_channel(GUILD_ID) == CHANNEL_ID + 1
+    assert await user_db.rank_updates.get_rankup_channel(GUILD_ID) == CHANNEL_ID + 1
     rating_changes.assert_not_awaited()
     ctx.send.assert_not_awaited()
 
@@ -1093,7 +1093,7 @@ async def test_roleupdate_publish_refuses_another_value_politely(
         await type(cog).publish.callback(cog, ctx, 'soon')
 
     assert str(raised.value) == 'Choose a contest ID, such as `1950`.'
-    assert await user_db.get_rankup_channel(GUILD_ID) is None
+    assert await user_db.rank_updates.get_rankup_channel(GUILD_ID) is None
     rating_changes.assert_not_awaited()
     ctx.defer.assert_not_awaited()
 
@@ -1688,7 +1688,7 @@ async def rankup_channel(user_db: UserDbConn, guild: MagicMock) -> MagicMock:
     channel = MagicMock(spec=discord.TextChannel, id=RANKUP_CHANNEL_ID + guild.id)
     channel.send = AsyncMock()
     guild.get_channel.side_effect = {channel.id: channel}.get
-    await user_db.set_rankup_channel(guild.id, channel.id)
+    await user_db.rank_updates.set_rankup_channel(guild.id, channel.id)
     return channel
 
 
@@ -1746,7 +1746,7 @@ async def test_an_unknown_handle_is_logged_and_the_others_still_get_their_roles(
 ) -> None:
     roles = rank_roles(guild, 'Expert', 'Specialist')
     members = await linked_members(user_db, guild, ['Alice_E', 'Gone_G', 'Carol_S'])
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     channel = await rankup_channel(user_db, guild)
     # Gone_G's account is gone, and Carol_S's renamed: Codeforces answers it
     # under its new handle, so only the handle asked for tells whose it is,
@@ -1816,7 +1816,7 @@ async def test_a_member_discord_refuses_is_logged_and_the_others_and_the_post_go
     roles = rank_roles(guild, 'Expert')
     members = await linked_members(user_db, guild, ['Alice_E', 'Bob_E'])
     members['Alice_E'].add_roles.side_effect = forbidden()
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     channel = await rankup_channel(user_db, guild)
     monkeypatch.setattr(
         cf.user, 'info', CodeforcesUsers({'Alice_E': 1700, 'Bob_E': 1700}).info
@@ -1854,7 +1854,7 @@ async def test_a_rank_without_a_role_is_logged_and_the_others_still_get_theirs(
 ) -> None:
     roles = rank_roles(guild, 'Expert')
     members = await linked_members(user_db, guild, ['Master_M', 'Bob_E'])
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     channel = await rankup_channel(user_db, guild)
     monkeypatch.setattr(
         cf.user, 'info', CodeforcesUsers({'Master_M': 2150, 'Bob_E': 1700}).info
@@ -1901,7 +1901,7 @@ async def test_an_error_in_one_of_two_servers_leaves_the_other_updated(
     roles = rank_roles(elsewhere, 'Expert')
     members = await linked_members(user_db, elsewhere, ['Bob_E'])
     for server in (GUILD_ID, OTHER_GUILD_ID):
-        await user_db.enable_auto_role_update(server)
+        await user_db.rank_updates.enable_auto_role_update(server)
     channels = [await rankup_channel(user_db, server) for server in (guild, elsewhere)]
     codeforces = CodeforcesUsers({'Bob_E': 1700}, errors={'Broken_B': error})
     monkeypatch.setattr(cf.user, 'info', codeforces.info)
@@ -1966,7 +1966,7 @@ async def test_rank_changes_for_a_channel_that_is_gone_are_warned(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     await linked_members(user_db, guild, ['Bob_E'])
-    await user_db.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
+    await user_db.rank_updates.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
     guild.get_channel.side_effect = {}.get
     caplog.set_level(logging.WARNING, logger=cog.logger.name)
 
@@ -1991,7 +1991,7 @@ async def test_rank_changes_for_a_channel_that_takes_no_messages_are_warned(
 ) -> None:
     # Such as a category or a forum, if the channel's id now names one.
     await linked_members(user_db, guild, ['Bob_E'])
-    await user_db.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
+    await user_db.rank_updates.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
     category = MagicMock(spec=discord.CategoryChannel, id=RANKUP_CHANNEL_ID)
     guild.get_channel.side_effect = {RANKUP_CHANNEL_ID: category}.get
     caplog.set_level(logging.WARNING, logger=cog.logger.name)
@@ -2039,7 +2039,7 @@ async def test_a_member_who_joins_but_cannot_get_a_rank_role_is_logged(
     trouble: str,
 ) -> None:
     await link(user_db)
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     if trouble != 'no role':
         rank_roles(guild, 'Expert')
     if trouble == 'refused':
@@ -2096,7 +2096,7 @@ async def test_a_bug_while_updating_a_member_is_logged_with_its_traceback(
     members = await linked_members(user_db, guild, ['Bob_E'])
     bug = KeyError('role')
     members['Bob_E'].add_roles.side_effect = bug
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     channel = await rankup_channel(user_db, guild)
     monkeypatch.setattr(cf.user, 'info', CodeforcesUsers({'Bob_E': 1700}).info)
     caplog.set_level(logging.WARNING, logger=cog.logger.name)
@@ -3410,7 +3410,7 @@ async def test_a_rank_update_leaves_a_renamed_handle_another_member_has(
     members = await linked_members(user_db, guild, ['Alice_E'])
     # Linked to someone who left, and so not updated.
     await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'Taken_T')
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     codeforces = CodeforcesUsers({'Alice_E': 1700}, renamed={'Alice_E': 'taken_t'})
     monkeypatch.setattr(cf.user, 'info', codeforces.info)
     caplog.set_level(logging.INFO, logger=cog.logger.name)
@@ -3461,7 +3461,7 @@ async def test_rank_changes_find_a_member_whose_handle_was_renamed(
     # before the post, saves it.
     rank_roles(guild, 'Expert', 'Specialist')
     members = await linked_members(user_db, guild, ['Carol'])
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     channel = await rankup_channel(user_db, guild)
     codeforces = CodeforcesUsers({'Carol': 1700}, renamed={'Carol': 'CarolNew'})
     monkeypatch.setattr(cf.user, 'info', codeforces.info)
@@ -3727,7 +3727,7 @@ async def test_a_member_who_joins_a_server_left_out_gets_no_rank_role(
     guild.roles = [*guild.roles, expert]
     await link(user_db)
     await user_db.handles.set_inactive([(GUILD_ID, MEMBER_ID)])  # they had left
-    await user_db.enable_auto_role_update(GUILD_ID)
+    await user_db.rank_updates.enable_auto_role_update(GUILD_ID)
     info = AsyncMock(return_value=[codeforces_user(rating=1700)])
     monkeypatch.setattr(cf.user, 'info', info)
     bot.access = AccessService(bot, allowed_guilds=ALLOW_LISTS[allow_list])
@@ -3799,13 +3799,13 @@ async def test_rating_changes_before_the_bot_is_ready_are_left_to_the_catch_up(
     await type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)]))
 
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == set()
 
     bot.is_ready.return_value = True
     await cog._catch_up(NOW)
 
     assert f'{bobby.mention} [Bobby]' in posted_text(channel)
-    assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID}
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == {GUILD_ID}
 
 
 async def test_a_contest_is_handled_once_in_each_server(
@@ -3827,7 +3827,10 @@ async def test_a_contest_is_handled_once_in_each_server(
     channel.send.assert_awaited_once()
     # Nobody there was rated: handled, with nothing to post.
     other_channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID, OTHER_GUILD_ID}
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == {
+        GUILD_ID,
+        OTHER_GUILD_ID,
+    }
 
 
 # ALLOWED_GUILD_IDS: one that leaves the server out, one that lists it, and
@@ -3856,7 +3859,7 @@ async def test_a_server_left_out_gets_no_rank_update(
 
     await type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)]))
 
-    claimed = await user_db.rank_update_claims(CONTEST_ID)
+    claimed = await user_db.rank_updates.rank_update_claims(CONTEST_ID)
     if allow_list == 'unlisted':
         # No post, no role, and unclaimed, for if it is listed again.
         channel.send.assert_not_awaited()
@@ -3887,7 +3890,7 @@ async def test_a_server_left_out_never_makes_the_catch_up_read_changes_again(
 
     read.assert_awaited_once_with(CONTEST_ID)
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == {OTHER_GUILD_ID}
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == {OTHER_GUILD_ID}
 
 
 async def test_the_listener_and_the_catch_up_together_handle_it_once(
@@ -3924,7 +3927,7 @@ async def test_the_catch_up_leaves_contests_rated_long_ago_or_before_it(
     await cog._catch_up(now)
 
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == set()
 
 
 async def test_a_contest_rated_within_48_hours_is_caught_up_on(
@@ -3950,7 +3953,7 @@ async def test_a_server_the_bot_joined_after_the_contest_is_passed_over(
 
     channel.send.assert_not_awaited()
     # Never looked at again.
-    assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID}
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == {GUILD_ID}
 
 
 async def test_one_server_failing_leaves_the_others_handled(
@@ -4072,7 +4075,7 @@ async def test_a_server_not_fully_known_is_left_to_a_later_catch_up(
     await cog._catch_up(NOW)
 
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == set()
 
     guild.unavailable, guild.chunked = False, True
     await cog._catch_up(NOW)
@@ -4105,7 +4108,7 @@ async def test_a_member_list_that_never_loads_holds_the_update_back_30_minutes(
         await cog._catch_up(later)
 
     assert f'{bobby.mention} [Bobby]' in posted_text(channel)
-    assert await user_db.rank_update_claims(CONTEST_ID) == {GUILD_ID}
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == {GUILD_ID}
     warned = [record for record in records(caplog, cog) if record[0] == logging.WARNING]
     # Once, as it was done.
     assert warned == [
@@ -4133,7 +4136,7 @@ async def test_after_a_restart_a_loading_member_list_gets_its_30_minutes(
     await cog._catch_up(restarted)
 
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == set()
 
     guild.chunked = True
     await cog._catch_up(restarted + 10 * 60)
@@ -4158,7 +4161,7 @@ async def test_time_spent_unavailable_is_no_time_spent_loading(
     await cog._catch_up(NOW + 79 * 60)
 
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == set()
 
     await cog._catch_up(NOW + 80 * 60)
 
@@ -4180,7 +4183,7 @@ async def test_a_server_gone_unavailable_since_it_was_noted_still_waits(
     await cog._handle_contest(CONTEST, [change('Bobby', 1500, 1700)], NOW + 40 * 60)
 
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == set()
 
 
 async def test_a_member_list_found_loading_again_later_starts_afresh(
@@ -4220,7 +4223,7 @@ async def test_rating_changes_heard_while_the_member_list_loads_wait(
     await type(cog)._on_rating_changes.func(cog, event([change('Bobby', 1500, 1700)]))
 
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == set()
 
 
 async def test_an_unavailable_server_waits_however_long_it_takes(
@@ -4235,7 +4238,7 @@ async def test_an_unavailable_server_waits_however_long_it_takes(
     await cog._catch_up(RATED_AT + 47 * 60 * 60)
 
     channel.send.assert_not_awaited()
-    assert await user_db.rank_update_claims(CONTEST_ID) == set()
+    assert await user_db.rank_updates.rank_update_claims(CONTEST_ID) == set()
 
 
 async def test_a_contest_every_server_had_is_not_read_again(

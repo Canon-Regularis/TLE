@@ -651,9 +651,9 @@ async def test_ratedvc_refused_before_it_asks_codeforces_costs_no_wait(
     ratedvc = f';ratedvc {CONTEST.id}'
 
     await use_prefix(bot, member, BOT_CHANNEL_ID, ratedvc)
-    await bot.user_db.set_rated_vc_channel(GUILD_ID, GENERAL_ID)
+    await bot.user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, GENERAL_ID)
     await use_prefix(bot, member, BOT_CHANNEL_ID, ratedvc)
-    await bot.user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
+    await bot.user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
     # Members join by pressing Join: names are refused.
     await use_prefix(bot, member, BOT_CHANNEL_ID, f'{ratedvc} <@{OTHER_ID}>')
     await use_prefix(bot, member, BOT_CHANNEL_ID, f';ratedvc {UNKNOWN_CONTEST_ID}')
@@ -687,7 +687,7 @@ async def test_ratedvc_with_a_contest_posts_its_sign_up(
 ) -> None:
     rated = [MagicMock() for _ in range(50)]
     monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=rated))
-    await bot.user_db.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
+    await bot.user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, BOT_CHANNEL_ID)
     member = make_member(guild, MEMBER_ID)
 
     await use_prefix(bot, member, BOT_CHANNEL_ID, f';ratedvc {CONTEST.id}')

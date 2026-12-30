@@ -215,7 +215,7 @@ async def test_remind_here_sets_reminders_up_in_this_channel(
 
     await type(cog).here.callback(cog, ctx, pings_role, 10, 60)
 
-    settings = await user_db.get_reminder_settings(GUILD_ID)
+    settings = await user_db.reminders.get_reminder_settings(GUILD_ID)
     assert settings is not None
     channel_id, role_id, before = settings
     assert (int(channel_id), int(role_id)) == (BOT_CHANNEL_ID, PINGS_ROLE_ID)
@@ -246,7 +246,7 @@ async def test_remind_here_refuses_a_time_it_cannot_post_at(
         'Give one or more times to post reminders, each a number of minutes '
         'from 1 to 43200 (30 days).'
     )
-    assert await user_db.get_reminder_settings(GUILD_ID) is None
+    assert await user_db.reminders.get_reminder_settings(GUILD_ID) is None
 
 
 async def test_remind_here_takes_a_reminder_30_days_before(
@@ -256,7 +256,7 @@ async def test_remind_here_takes_a_reminder_30_days_before(
 
     await type(cog).here.callback(cog, ctx, pings_role, 1, 43200)
 
-    settings = await user_db.get_reminder_settings(GUILD_ID)
+    settings = await user_db.reminders.get_reminder_settings(GUILD_ID)
     assert settings is not None
     assert json.loads(settings[2]) == [43200, 1]
 
@@ -272,7 +272,7 @@ async def test_remind_here_refuses_a_thread(
         await type(cog).here.callback(cog, ctx, pings_role, 10, 60)
 
     assert str(refused.value) == NOT_IN_A_THREAD_MESSAGE
-    assert await user_db.get_reminder_settings(GUILD_ID) is None
+    assert await user_db.reminders.get_reminder_settings(GUILD_ID) is None
     ctx.send.assert_not_awaited()
 
 
@@ -316,14 +316,16 @@ async def test_remind_here_refuses_a_role_the_bot_must_not_hand_out(
         await type(cog).here.callback(cog, ctx, make(guild), 60)
 
     assert str(refused.value) == UNSUITABLE_REMINDER_ROLE_TEXT.format(problem=problem)
-    assert await user_db.get_reminder_settings(GUILD_ID) is None
+    assert await user_db.reminders.get_reminder_settings(GUILD_ID) is None
     ctx.send.assert_not_awaited()
 
 
 async def test_remind_on_gives_you_the_reminder_role(
     cog: Reminders, user_db: UserDbConn, guild: MagicMock, pings_role: discord.Role
 ) -> None:
-    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, '[60]')
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, '[60]'
+    )
     member = make_member()
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
 
@@ -340,7 +342,9 @@ async def test_remind_on_and_off_need_you_still_in_the_server(
     pings_role: discord.Role,
     command: str,
 ) -> None:
-    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, '[60]')
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, '[60]'
+    )
     # A slash command run just after leaving: discord.py gives a User.
     user = MagicMock(spec=discord.User, id=MEMBER_ID)
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), user)
@@ -368,7 +372,9 @@ async def test_remind_on_checks_the_reminder_role_every_time(
     # bot checked roles.
     role = make(guild)
     roles[role.id] = role
-    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]')
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]'
+    )
     member = make_member()
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
 
@@ -424,7 +430,9 @@ async def test_remind_off_refuses_a_role_whose_loss_could_raise_your_rights(
 ) -> None:
     role = make(guild)
     roles[role.id] = role
-    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]')
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]'
+    )
     member = make_member(role)
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
 
@@ -450,7 +458,9 @@ async def test_remind_off_takes_away_a_role_whose_loss_only_lowers_your_rights(
     # It can't be handed out any more, but the pings must still stop.
     role = make(guild)
     roles[role.id] = role
-    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]')
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]'
+    )
     member = make_member(role)
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
 
@@ -470,7 +480,9 @@ async def test_remind_off_without_the_role_says_so_whatever_the_role(
 ) -> None:
     role = tle_role(guild)
     roles[role.id] = role
-    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]')
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]'
+    )
     member = make_member()
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
 
@@ -530,7 +542,7 @@ async def test_remind_here_refuses_a_role_the_bot_gives_for_a_rank(
     assert str(refused.value) == UNSUITABLE_REMINDER_ROLE_TEXT.format(
         problem=RANK_EXPERT
     )
-    assert await user_db.get_reminder_settings(GUILD_ID) is None
+    assert await user_db.reminders.get_reminder_settings(GUILD_ID) is None
     # Checking chose nothing: the role named after the rank isn't kept.
     stored = {} if make is named_rank_role else {'rank:expert': OTHER_ROLE_ID}
     assert await user_db.get_bot_roles(GUILD_ID) == stored
@@ -557,7 +569,7 @@ async def test_remind_here_refuses_a_role_named_after_a_rank_if_several_are(
     assert str(refused.value) == UNSUITABLE_REMINDER_ROLE_TEXT.format(
         problem='it is named after rank Expert, so the rank update takes it away'
     )
-    assert await user_db.get_reminder_settings(GUILD_ID) is None
+    assert await user_db.reminders.get_reminder_settings(GUILD_ID) is None
 
 
 @RANK_ROLES
@@ -570,7 +582,9 @@ async def test_remind_on_refuses_a_reminder_role_that_became_a_rank_role(
 ) -> None:
     # An admin made the reminder role a rank's role after choosing it.
     role = await make(guild, roles, user_db)
-    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]')
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]'
+    )
     member = make_member()
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
 
@@ -593,7 +607,9 @@ async def test_remind_off_still_takes_away_a_rank_role(
 ) -> None:
     # Dropping it only lowers what a member shows, and undoes a self-given rank.
     role = await make(guild, roles, user_db)
-    await user_db.set_reminder_settings(GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]')
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, role.id, '[60]'
+    )
     member = make_member(role)
     ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), member)
 
@@ -722,7 +738,7 @@ async def test_two_reschedules_at_once_leave_one_set_of_reminders(
 ) -> None:
     # The bot ready, and a refresh of the contest list, at the same moment:
     # each used to clear the reminders, then add its own after a read.
-    await user_db.set_reminder_settings(
+    await user_db.reminders.set_reminder_settings(
         GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60, 10])
     )
     guild.get_channel.side_effect = {BOT_CHANNEL_ID: make_channel(BOT_CHANNEL_ID)}.get
@@ -749,7 +765,7 @@ async def test_reminders_stay_while_their_server_cannot_be_seen(
 ) -> None:
     # The bot reconnects while the server is unavailable: none of its channels
     # or roles are known. Its reminders still work, and are kept.
-    await user_db.set_reminder_settings(
+    await user_db.reminders.set_reminder_settings(
         GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
     )
     guild.get_channel.side_effect = {BOT_CHANNEL_ID: make_channel(BOT_CHANNEL_ID)}.get
@@ -903,7 +919,7 @@ async def plan_reminders(
     """Set the server's reminders up, ``before`` minutes before a contest at
     ``start``, and plan them; the server's reminders.
     """
-    await user_db.set_reminder_settings(
+    await user_db.reminders.set_reminder_settings(
         GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps(list(before))
     )
     cog.start_time_map.clear()
@@ -1082,7 +1098,7 @@ async def test_a_refresh_during_a_send_lets_it_finish(
     [reminder] = await plan_reminders(cog, user_db)
     await asyncio.wait_for(sent.wait(), 5)
     if settings == 'cleared':
-        await user_db.clear_reminder_settings(GUILD_ID)
+        await user_db.reminders.clear_reminder_settings(GUILD_ID)
 
     await cog._reschedule_all_tasks()
     release.set()
@@ -1282,7 +1298,7 @@ async def test_a_reminder_no_longer_wanted_is_not_tried_again(
     reminder_channel.send.side_effect = send
     [reminder] = await plan_reminders(cog, user_db)
     await asyncio.wait_for(sent.wait(), 5)
-    await user_db.clear_reminder_settings(GUILD_ID)
+    await user_db.reminders.clear_reminder_settings(GUILD_ID)
     await cog._reschedule_all_tasks()
 
     release.set()
@@ -1330,7 +1346,7 @@ async def test_one_server_s_problem_when_planned_leaves_the_others_reminders(
         before = json.dumps([60])
     else:
         before = 'not json'
-    await user_db.set_reminder_settings(
+    await user_db.reminders.set_reminder_settings(
         OTHER_GUILD_ID, OTHER_CHANNEL_ID, OTHER_PINGS_ROLE_ID, before
     )
 
@@ -1355,7 +1371,7 @@ async def test_one_server_s_failed_send_leaves_the_others_reminders(
     other_channel.send.side_effect = discord_error(
         discord.Forbidden, 403, 'Missing Access'
     )
-    await user_db.set_reminder_settings(
+    await user_db.reminders.set_reminder_settings(
         OTHER_GUILD_ID, OTHER_CHANNEL_ID, OTHER_PINGS_ROLE_ID, json.dumps([60])
     )
     # Both servers planned before the time moves on.
@@ -1552,7 +1568,7 @@ async def test_reminders_cleared_and_set_again_warn_of_a_problem_again(
         view_channel=True, send_messages=True
     )
     await plan_reminders(cog, user_db, start=tomorrow())
-    await user_db.clear_reminder_settings(GUILD_ID)
+    await user_db.reminders.clear_reminder_settings(GUILD_ID)
     await cog._reschedule_all_tasks()
 
     await plan_reminders(cog, user_db, start=tomorrow())
@@ -1764,7 +1780,7 @@ async def test_reminders_of_a_server_left_while_disconnected_stop(
     # Left while the bot was away: no guild_remove, only a server missing
     # once it is ready again.
     other, _ = other_server(bot, guild)
-    await user_db.set_reminder_settings(
+    await user_db.reminders.set_reminder_settings(
         OTHER_GUILD_ID, OTHER_CHANNEL_ID, OTHER_PINGS_ROLE_ID, json.dumps([60])
     )
     [kept] = await plan_reminders(cog, user_db, start=tomorrow())
@@ -1798,7 +1814,7 @@ async def test_a_reminder_being_sent_stops_when_the_cog_unloads(
     reminder_channel.send.side_effect = send
     [reminder] = await plan_reminders(cog, user_db)
     await asyncio.wait_for(sent.wait(), 5)
-    await user_db.clear_reminder_settings(GUILD_ID)
+    await user_db.reminders.clear_reminder_settings(GUILD_ID)
     await cog._reschedule_all_tasks()  # dropped, and left to finish
     assert cog.task_map[GUILD_ID] == {}
 
@@ -1827,7 +1843,7 @@ async def test_a_server_the_allow_list_leaves_out_gets_no_reminders(
 ) -> None:
     # Planned while the server was listed; then the bot starts with the list
     # changed.
-    await user_db.set_reminder_settings(
+    await user_db.reminders.set_reminder_settings(
         GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
     )
     guild.get_channel.side_effect = {BOT_CHANNEL_ID: make_channel(BOT_CHANNEL_ID)}.get
@@ -1849,7 +1865,7 @@ async def test_a_server_the_allow_list_leaves_out_gets_no_reminders(
         assert list(cog.task_map[GUILD_ID].values()) == [planned]
         assert not planned.cancelled()
     # Kept, for if the server is listed again.
-    assert await user_db.get_reminder_settings(GUILD_ID) is not None
+    assert await user_db.reminders.get_reminder_settings(GUILD_ID) is not None
 
 
 async def test_the_reminder_problems_of_a_server_left_out_are_forgotten(
@@ -1861,7 +1877,7 @@ async def test_the_reminder_problems_of_a_server_left_out_are_forgotten(
 ) -> None:
     # Its channel is gone, which is reported; then the bot ignores the server,
     # with no contest coming.
-    await user_db.set_reminder_settings(
+    await user_db.reminders.set_reminder_settings(
         GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
     )
     guild.get_channel.side_effect = lambda channel_id: None

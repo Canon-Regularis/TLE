@@ -1,9 +1,10 @@
 """Tests for the repositories of user.db (tle/util/db/user), which UserDbConn
 holds: each on the one database it connected, their types where they always
-were, and the flat methods that tle/access, tle/util/bot_roles and the KCPC
-bridge call passed on to them.
+were, the flat methods that tle/access, tle/util/bot_roles and the KCPC
+bridge call passed on to them, and no SQL left in UserDbConn itself.
 """
 
+import ast
 import asyncio
 import re
 from pathlib import Path
@@ -16,14 +17,17 @@ from discord.ext import commands
 
 from tle.util import db
 from tle.util.db import user_db_conn
-from tle.util.db.user import duels, gitgud, handles, referrals
+from tle.util.db.user import duels, gitgud, handles, rated_vcs, referrals
 from tle.util.db.user._base import Repository
 from tle.util.db.user.access_settings import AccessSettingsRepo
 from tle.util.db.user.bot_roles import BotRoleRepo
 from tle.util.db.user.duels import DuelRepo
 from tle.util.db.user.gitgud import GitgudRepo
 from tle.util.db.user.handles import HandleRepo
+from tle.util.db.user.rank_updates import RankUpdateRepo
+from tle.util.db.user.rated_vcs import RatedVcRepo
 from tle.util.db.user.referrals import ReferralRepo
+from tle.util.db.user.reminders import ReminderRepo
 from tle.util.db.user.starboard import StarboardRepo
 from tle.util.db.user_db_conn import (
     DatabaseDisabledError,
@@ -38,24 +42,12 @@ REPOSITORIES = {
     'duels': DuelRepo,
     'gitgud': GitgudRepo,
     'handles': HandleRepo,
+    'rank_updates': RankUpdateRepo,
+    'rated_vcs': RatedVcRepo,
     'referrals': ReferralRepo,
+    'reminders': ReminderRepo,
     'starboard': StarboardRepo,
 }
-# The tables whose SQL left UserDbConn for a repository.
-MOVED_TABLES = (
-    'starboard_',
-    'bot_role',
-    'access_settings',
-    'cf_user_cache',
-    'trust_referral',
-    'challenge',
-    'user_challenge',
-    'duel',
-    'duelist',
-)
-# Written by a repository alone; other features' queries still read it, until
-# their own repositories take them.
-WRITTEN_BY_A_REPOSITORY = ('user_handle',)
 # The repositories' methods that UserDbConn passes on: for tle/access and
 # tle/util/bot_roles, and the KCPC bridge, which don't depend on TLE's bot.
 FLAT = {
@@ -65,6 +57,7 @@ FLAT = {
     'clear_bot_role',
     'get_all_access_settings',
     'set_access_settings',
+    'get_rated_vc_channel',
     'get_handle',
     'get_user_id',
     'get_handles_for_guild',
@@ -78,61 +71,80 @@ FLAT_CALLERS = {
 TLE = Path(user_db_conn.__file__).parents[2]  # tle/
 
 
-def _moved_sql(source: str) -> list[str]:
-    """The statements in ``source`` on a table that a repository took."""
-    # With or without a schema: "main".user_handle.
-    schema = r'(?:"?\w+"?\.)?"?'
-    tables = '|'.join(MOVED_TABLES)
-    statements = re.findall(
-        rf'\b(?:FROM|INTO|UPDATE|TABLE|JOIN)\s+{schema}(?:{tables})\w*', source, re.I
-    )
-    written = '|'.join(WRITTEN_BY_A_REPOSITORY)
-    # INSERT OR IGNORE INTO, UPDATE OR REPLACE and the like too.
-    writes = re.findall(
-        rf'\b(?:(?:INSERT|REPLACE)(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?'
-        rf'|DELETE\s+FROM)\s+{schema}(?:{written})\b',
-        source,
-        re.I,
-    )
-    return statements + writes
+# A statement of SQL, as this code base writes it: in capitals.
+_SQL = re.compile(
+    r'\bSELECT\b.*\bFROM\b'
+    r'|\b(?:INSERT|REPLACE)\b.*\bINTO\b'
+    r'|\bUPDATE\s+\S+\s+SET\b'
+    r'|\bDELETE\s+FROM\b'
+    r'|\b(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX|TRIGGER|VIEW)\b'
+    r'|\bWITH\b.*\bAS\s*\(',
+    re.S,
+)
 
 
-def test_their_sql_is_in_the_repositories_alone() -> None:
+def _sql_in(source: str) -> list[str]:
+    """The strings in ``source`` that hold SQL, docstrings aside."""
+    tree = ast.parse(source)
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            first = node.body[0] if node.body else None
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                docstrings.add(id(first.value))
+    texts = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):  # an f-string, read whole
+            texts.append(
+                ''.join(
+                    part.value if isinstance(part, ast.Constant) else '{}'
+                    for part in node.values
+                )
+            )
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) not in docstrings:
+                texts.append(node.value)
+    return [text for text in texts if _SQL.search(text)]
+
+
+def test_userdbconn_holds_no_sql_of_its_own() -> None:
     source = Path(user_db_conn.__file__).read_text(encoding='utf-8')
-    assert _moved_sql(source) == []
+    assert _sql_in(source) == []
 
 
 @pytest.mark.parametrize(
-    'statement',
+    'source',
     [
-        'INSERT INTO user_handle VALUES (1)',
-        'INSERT OR IGNORE INTO user_handle VALUES (1)',
-        'REPLACE INTO user_handle VALUES (1)',
-        'UPDATE user_handle SET active = 0',
-        'UPDATE OR IGNORE user_handle SET active = 0',
-        'DELETE FROM main.user_handle',
-        'DELETE FROM "main"."user_handle"',
-        'SELECT 1 FROM trust_referral',
-        'SELECT 1 FROM main.cf_user_cache',
-        'UPDATE user_challenge SET score = 0',
-        'SELECT 1 FROM challenge WHERE id = 1',
-        'UPDATE duelist SET rating = 1',
-        'SELECT id FROM duel WHERE id = 1',
+        "_LEFT = 'SELECT 1 FROM duel'",
+        "_LEFT = 'INSERT OR IGNORE INTO reminder VALUES (1)'",
+        "_LEFT = 'REPLACE INTO rankup VALUES (1)'",
+        "_LEFT = 'UPDATE rated_vc_users SET rating = 1'",
+        "_LEFT = 'DELETE FROM main.rated_vcs'",
+        "_LEFT = 'CREATE TABLE t (x)'",
+        "_LEFT = 'WITH x AS (SELECT 1) SELECT 2'",
+        '_LEFT = """\n    SELECT id\n    FROM duel\n"""',
+        "def f(x):\n    return f'SELECT {x} FROM duel'",
+        "def f():\n    'A docstring.'\n    return 'DELETE FROM duel'",
     ],
 )
-def test_sql_left_behind_would_be_found(statement: str) -> None:
-    assert _moved_sql(f'_LEFT = {statement!r}') != []
+def test_sql_left_behind_would_be_found(source: str) -> None:
+    assert _sql_in(source) != []
 
 
 @pytest.mark.parametrize(
-    'statement',
+    'source',
     [
-        'SELECT 1 FROM user_handle AS u',
-        'SELECT 1 FROM other LEFT JOIN user_handle AS h',
+        '"""The module, which reads SELECT 1 FROM duel."""',
+        "class C:\n    'Its docstring: DELETE FROM duel.'",
+        'def f():\n    """UPDATE duelist SET rating, said its docstring."""',
+        "_MESSAGE = 'Database not connected. Call connect() first.'",
+        "_MESSAGE = 'Select a channel from the list, then update the settings.'",
     ],
 )
-def test_other_features_may_still_read_handles(statement: str) -> None:
-    assert _moved_sql(f'_READ = {statement!r}') == []
+def test_words_that_are_not_sql_are_not_found(source: str) -> None:
+    assert _sql_in(source) == []
 
 
 def test_of_their_methods_userdbconn_has_the_flat_ones_alone() -> None:
@@ -177,6 +189,11 @@ def test_only_those_they_are_for_call_the_flat_methods() -> None:
         ('DuelType', duels),
         ('DuelistBusyError', duels),
         ('DUEL_EXPIRY_TIME', duels),
+        ('DEFAULT_VC_RATING', rated_vcs),
+        ('RatedVC', rated_vcs),
+        ('RatedVcLeave', rated_vcs),
+        ('ResultsPost', rated_vcs),
+        ('RatedVcBusyError', rated_vcs),
     ],
 )
 def test_their_types_are_where_they_were(name: str, home: Any) -> None:
@@ -307,6 +324,35 @@ async def test_a_rename_is_checked_and_made_at_one_moment(
     assert await user_db.handles.get_handles_for_guild(1) == [(1, 'Tourist2')]
 
 
+async def test_a_leave_is_checked_and_made_at_one_moment(
+    user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vc_id = await user_db.rated_vcs.create_rated_vc(1, 0.0, 100.0, 1, [1, 2])
+    database = user_db.database
+    fetchone = database.fetchone
+    second: list[asyncio.Task[db.RatedVcLeave]] = []
+
+    async def leave_again_after_the_check(sql: str, *args: Any) -> Any:
+        row = await fetchone(sql, *args)
+        if not second:
+            # The member leaves again between the first leave's check and its
+            # change.
+            second.append(
+                asyncio.create_task(user_db.rated_vcs.leave_rated_vc(vc_id, 1, now=6.0))
+            )
+            await asyncio.wait(second, timeout=0.5)
+        return row
+
+    monkeypatch.setattr(database, 'fetchone', leave_again_after_the_check)
+    # The second leave waits for the first's transaction, so the first takes
+    # the member out...
+    left = await user_db.rated_vcs.leave_rated_vc(vc_id, 1, now=5.0)
+    assert left is db.RatedVcLeave.FREE
+    # ...and the second finds them gone.
+    assert await second[0] is db.RatedVcLeave.NOT_IN
+    assert await user_db.rated_vcs.get_rated_vc_user_ids(vc_id) == [2]
+
+
 async def test_they_use_a_database_set_after_they_were_made(
     user_db: UserDbConn,
 ) -> None:
@@ -320,6 +366,9 @@ async def test_they_use_a_database_set_after_they_were_made(
         other.referrals.referrals_by(1, 1),
         other.gitgud.check_challenge(1),
         other.duels.is_duelist(1),
+        other.reminders.get_reminder_settings(1),
+        other.rank_updates.get_rankup_channel(1),
+        other.rated_vcs.get_rated_vc_channel(1),
     ):
         with pytest.raises(AssertionError, match='not connected'):
             await read
@@ -332,6 +381,9 @@ async def test_they_use_a_database_set_after_they_were_made(
     problem = SimpleNamespace(name='A', contestId=1, index='A')
     await other.gitgud.new_challenge(1, 5.0, problem, 10, guild_id=1, handle='tourist')
     await other.duels.register_duelist(1)
+    await other.reminders.set_reminder_settings(1, 2, 3, '[10]')
+    await other.rank_updates.set_rankup_channel(1, 4)
+    await other.rated_vcs.set_rated_vc_channel(1, 6)
     assert await user_db.starboard.get_starboard_emojis(1) == ['star']
     assert await user_db.get_bot_roles(1) == {'duel': 5}
     assert await user_db.get_all_access_settings() == [(1, '{}')]
@@ -339,6 +391,9 @@ async def test_they_use_a_database_set_after_they_were_made(
     assert [r.target_id for r in await user_db.referrals.referrals_by(1, 2)] == [3]
     assert (await user_db.gitgud.check_challenge(1)).problem_name == 'A'
     assert await user_db.duels.is_duelist(1)
+    assert (await user_db.reminders.get_reminder_settings(1)).channel_id == 2
+    assert await user_db.rank_updates.get_rankup_channel(1) == 4
+    assert await user_db.rated_vcs.get_rated_vc_channel(1) == 6
 
 
 @pytest.mark.parametrize('name', REPOSITORIES)
@@ -356,6 +411,7 @@ def test_none_is_reached_under_nodb(name: str) -> None:
         ('clear_bot_role', 'bot_roles', (1, 'duel'), 1),
         ('get_all_access_settings', 'access_settings', (), [(1, '{}')]),
         ('set_access_settings', 'access_settings', (1, '{}'), None),
+        ('get_rated_vc_channel', 'rated_vcs', (1,), 6),
         ('get_handle', 'handles', (1, 2), 'tourist'),
         ('get_user_id', 'handles', ('tourist', 2), 1),
         ('get_handles_for_guild', 'handles', (2,), [(1, 'tourist')]),

@@ -1,8 +1,5 @@
-import time
-from collections.abc import Collection, Mapping
 from contextlib import AbstractAsyncContextManager
-from enum import IntEnum
-from typing import Any, Literal, cast, overload
+from typing import Any, cast
 
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.migrations import open_database
@@ -37,65 +34,33 @@ from tle.util.db.user.handles import (
     UniqueConstraintFailed as UniqueConstraintFailed,
     too_many_inactive as too_many_inactive,
 )
+from tle.util.db.user.rank_updates import RankUpdateRepo
+from tle.util.db.user.rated_vcs import (
+    DEFAULT_VC_RATING as DEFAULT_VC_RATING,
+    RatedVC as RatedVC,
+    RatedVcBusyError as RatedVcBusyError,
+    RatedVcLeave as RatedVcLeave,
+    RatedVcRepo,
+    ResultsPost as ResultsPost,
+)
 from tle.util.db.user.referrals import (
     REFERRAL_WINDOW as REFERRAL_WINDOW,
     Referral as Referral,
     ReferralClaim as ReferralClaim,
     ReferralRepo,
 )
+from tle.util.db.user.reminders import ReminderRepo
 from tle.util.db.user.starboard import StarboardRepo
-
-DEFAULT_VC_RATING = 1500
-
-
-class RatedVC(IntEnum):
-    ONGOING = 0
-    FINISHED = 1
-
-
-class RatedVcLeave(IntEnum):
-    """What leaving a rated vc did."""
-
-    FREE = 0  # before its first standings: taken out, so it doesn't rate them
-    LATE = 1  # after them: kept, and rated on what they had sent by then
-    ALREADY_LEFT = 2
-    NOT_IN = 3  # not in it, or it isn't ongoing
-
-
-class ResultsPost(IntEnum):
-    """How far the post of a finished rated vc's results got. A rated vc that
-    runs has none (NULL).
-    """
-
-    NOT_STARTED = 0
-    STARTED = 1
-    DONE = 2
-
-
-class RatedVcBusyError(UserDbError):
-    """Members already in an ongoing rated virtual contest."""
-
-    def __init__(self, user_ids: list[int]) -> None:
-        names = ', '.join(map(str, user_ids))
-        super().__init__(f'Already in a rated virtual contest: {names}')
-        self.user_ids = user_ids
-
-
-# A member's latest rating in rated vcs, for a query that names the member
-# u.user_id; NULL if they have none.
-_LATEST_VC_RATING = """
-    (SELECT r.rating FROM rated_vc_users AS r
-     WHERE r.user_id = u.user_id AND r.rating IS NOT NULL
-     ORDER BY r.vc_id DESC LIMIT 1)
-"""
 
 
 class UserDbConn:
     """The bot's data about members and servers, in one SQLite file.
 
-    Each method is atomic: a change of several statements, with the check it
-    depends on, runs in one transaction. ``transaction()`` groups several
-    calls into one.
+    It opens the file and holds each feature's repository, which has that
+    feature's SQL (``user_db.duels``, ``user_db.rated_vcs`` and so on). Each
+    of their methods is atomic: a change of several statements, with the
+    check it depends on, runs in one transaction. ``transaction()`` groups
+    several calls into one.
     """
 
     def __init__(self, dbfile: str) -> None:
@@ -107,7 +72,10 @@ class UserDbConn:
         self.duels = DuelRepo(lambda: self.database)
         self.gitgud = GitgudRepo(lambda: self.database)
         self.handles = HandleRepo(lambda: self.database)
+        self.rank_updates = RankUpdateRepo(lambda: self.database)
+        self.rated_vcs = RatedVcRepo(lambda: self.database)
         self.referrals = ReferralRepo(lambda: self.database)
+        self.reminders = ReminderRepo(lambda: self.database)
         self.starboard = StarboardRepo(lambda: self.database)
 
     @property
@@ -140,448 +108,6 @@ class UserDbConn:
             row_factory=namedtuple_factory,
         )
 
-    async def get_reminder_settings(self, guild_id: int) -> Any:
-        query = """
-            SELECT channel_id, role_id, before
-            FROM reminder
-            WHERE guild_id = ?
-        """
-        return await self.database.fetchone(query, (guild_id,))
-
-    async def set_reminder_settings(
-        self, guild_id: int, channel_id: int, role_id: int, before: str
-    ) -> None:
-        query = """
-            INSERT INTO reminder (guild_id, channel_id, role_id, before)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (guild_id) DO UPDATE SET
-                channel_id = excluded.channel_id,
-                role_id = excluded.role_id,
-                before = excluded.before
-        """
-        await self.database.execute(query, (guild_id, channel_id, role_id, before))
-
-    async def clear_reminder_settings(self, guild_id: int) -> None:
-        query = """
-            DELETE FROM reminder WHERE guild_id = ?
-        """
-        await self.database.execute(query, (guild_id,))
-
-    async def get_rankup_channel(self, guild_id: int) -> int | None:
-        query = 'SELECT channel_id FROM rankup WHERE guild_id = ?'
-        channel_id = await self.database.fetchone(query, (guild_id,))
-        return channel_id[0] if channel_id else None
-
-    async def set_rankup_channel(self, guild_id: int, channel_id: int) -> None:
-        query = """
-            INSERT INTO rankup (guild_id, channel_id) VALUES (?, ?)
-            ON CONFLICT (guild_id) DO UPDATE SET channel_id = excluded.channel_id
-        """
-        await self.database.execute(query, (guild_id, channel_id))
-
-    async def clear_rankup_channel(self, guild_id: int) -> int:
-        query = 'DELETE FROM rankup WHERE guild_id = ?'
-        result = await self.database.execute(query, (guild_id,))
-        return result.rowcount
-
-    async def claim_rank_update(self, guild_id: int, contest_id: int) -> bool:
-        """Claim the server's rank update after contest ``contest_id``: true
-        if this claim is the first, and the caller is to handle it.
-        """
-        query = """
-            INSERT INTO rank_update (guild_id, contest_id, claimed_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT (contest_id, guild_id) DO NOTHING
-        """
-        result = await self.database.execute(query, (guild_id, contest_id, time.time()))
-        return result.rowcount == 1
-
-    async def rank_update_claims(self, contest_id: int) -> set[int]:
-        """The servers whose rank update after contest ``contest_id`` is
-        claimed.
-        """
-        query = 'SELECT guild_id FROM rank_update WHERE contest_id = ?'
-        rows = await self.database.fetchall(query, (contest_id,))
-        return {row.guild_id for row in rows}
-
-    async def rank_update_start(self) -> float:
-        """When rank updates were first recorded: a catch-up handles no
-        contest rated before.
-        """
-        row = await self.database.fetchone(
-            'SELECT started_at FROM rank_update_start WHERE id = 1'
-        )
-        assert row is not None, 'migration 7 records the start'
-        return float(row.started_at)
-
-    async def enable_auto_role_update(self, guild_id: int) -> int:
-        # The update keeps the row as it is, and counts it, as REPLACE did.
-        query = """
-            INSERT INTO auto_role_update (guild_id) VALUES (?)
-            ON CONFLICT (guild_id) DO UPDATE SET guild_id = excluded.guild_id
-        """
-        result = await self.database.execute(query, (guild_id,))
-        return result.rowcount
-
-    async def disable_auto_role_update(self, guild_id: int) -> int:
-        query = 'DELETE FROM auto_role_update WHERE guild_id = ?'
-        result = await self.database.execute(query, (guild_id,))
-        return result.rowcount
-
-    async def has_auto_role_update_enabled(self, guild_id: int) -> bool:
-        query = 'SELECT 1 AS x FROM auto_role_update WHERE guild_id = ?'
-        return await self.database.fetchone(query, (guild_id,)) is not None
-
-    # Rated VC stuff
-
-    async def create_rated_vc(
-        self,
-        contest_id: int,
-        start_time: float,
-        finish_time: float,
-        guild_id: int,
-        user_ids: Collection[int],
-    ) -> int:
-        """Store an ongoing rated vc of the members ``user_ids``; its id.
-
-        Members already in an ongoing one raise ``RatedVcBusyError``, and
-        nothing is stored. ``user_ids`` must name each member once.
-
-        They are looked for before anything is written, so that a refusal
-        leaves nothing behind even inside a caller's transaction: the
-        database's own refusal (see migration 3) would undo only the member
-        it refused.
-        """
-        ids = list(user_ids)
-        if not ids:
-            raise ValueError('A rated vc needs members')
-        if len(set(ids)) != len(ids):
-            raise ValueError(f'A member is named twice: {ids}')
-        busy_query = f"""
-            SELECT DISTINCT u.user_id
-            FROM rated_vc_users AS u JOIN rated_vcs AS v ON v.id = u.vc_id
-            WHERE v.status = ? AND u.user_id IN ({', '.join('?' * len(ids))})
-        """
-        query = """
-            INSERT INTO rated_vcs (
-                contest_id, start_time, finish_time, status, guild_id
-            ) VALUES (?, ?, ?, ?, ?)
-        """
-        async with self.transaction() as db:
-            busy = {
-                row.user_id
-                for row in await db.fetchall(busy_query, (RatedVC.ONGOING, *ids))
-            }
-            if busy:
-                raise RatedVcBusyError([user_id for user_id in ids if user_id in busy])
-            result = await db.execute(
-                query, (contest_id, start_time, finish_time, RatedVC.ONGOING, guild_id)
-            )
-            vc_id = result.lastrowid
-            assert vc_id is not None
-            await db.executemany(
-                'INSERT INTO rated_vc_users (vc_id, user_id) VALUES (?, ?)',
-                [(vc_id, user_id) for user_id in ids],
-            )
-            return vc_id
-
-    async def get_rated_vc(self, vc_id: int) -> Any:
-        query = 'SELECT * FROM rated_vcs WHERE id = ? '
-        return await self.database.fetchone(query, (vc_id,))
-
-    async def get_ongoing_rated_vc_ids(self) -> list[int]:
-        query = 'SELECT id FROM rated_vcs WHERE status = ? '
-        vcs = await self.database.fetchall(query, (RatedVC.ONGOING,))
-        return [vc.id for vc in vcs]
-
-    async def get_rated_vc_members(self, vc_id: int) -> list[Any]:
-        """Each member of rated vc ``vc_id``: their id, and when they left it
-        after its first standings, or None.
-        """
-        query = 'SELECT user_id, left_at FROM rated_vc_users WHERE vc_id = ? '
-        return await self.database.fetchall(query, (vc_id,))
-
-    async def get_rated_vc_user_ids(self, vc_id: int) -> list[int]:
-        query = 'SELECT user_id FROM rated_vc_users WHERE vc_id = ? '
-        users = await self.database.fetchall(query, (vc_id,))
-        return [user.user_id for user in users]
-
-    async def finish_rated_vc(
-        self, vc_id: int, *, results_post: ResultsPost = ResultsPost.DONE
-    ) -> None:
-        """Mark rated vc ``vc_id`` finished, with its results posted unless
-        ``results_post`` says otherwise.
-        """
-        query = 'UPDATE rated_vcs SET status = ?, results_post = ? WHERE id = ? '
-        await self.database.execute(query, (RatedVC.FINISHED, results_post, vc_id))
-
-    async def get_unposted_rated_vc_ids(self) -> list[int]:
-        """The finished rated vcs whose results aren't posted yet."""
-        # Said as the index of migration 5 says it, or SQLite won't use it;
-        # sorted here, as ORDER BY id would read the whole table.
-        query = 'SELECT id FROM rated_vcs WHERE results_post < 2'
-        return sorted(row.id for row in await self.database.fetchall(query))
-
-    async def start_rated_vc_results_post(
-        self, vc_id: int, channel_id: int, parts: str
-    ) -> None:
-        """Mark the post of rated vc ``vc_id``'s results started, in the channel
-        ``channel_id``, with its ``parts`` as JSON, for a retry to send again.
-        """
-        query = """
-            UPDATE rated_vcs
-            SET results_post = ?, results_channel_id = ?, results_parts = ?
-            WHERE id = ?
-        """
-        await self.database.execute(
-            query, (ResultsPost.STARTED, channel_id, parts, vc_id)
-        )
-
-    async def set_rated_vc_results_post(self, vc_id: int, state: ResultsPost) -> None:
-        query = 'UPDATE rated_vcs SET results_post = ? WHERE id = ?'
-        await self.database.execute(query, (state, vc_id))
-
-    async def set_rated_vc_standings_message(self, vc_id: int, message_id: int) -> None:
-        query = 'UPDATE rated_vcs SET standings_message_id = ? WHERE id = ?'
-        await self.database.execute(query, (message_id, vc_id))
-
-    async def get_rated_vc_results(self, vc_id: int) -> list[Any]:
-        """Each rated member of rated vc ``vc_id``, by id: their handle in its
-        server (None if they have none there), the rating it gave them, and
-        their rating before it (None before their first).
-
-        The rating before is that of their latest rated vc before this one,
-        so that a later one, finished since, doesn't change it.
-        """
-        query = """
-            SELECT
-                u.user_id,
-                h.handle,
-                u.rating AS new_rating,
-                (SELECT r.rating FROM rated_vc_users AS r
-                 WHERE r.user_id = u.user_id AND r.rating IS NOT NULL
-                     AND r.vc_id < u.vc_id
-                 ORDER BY r.vc_id DESC LIMIT 1) AS old_rating
-            FROM rated_vc_users AS u
-            JOIN rated_vcs AS v ON v.id = u.vc_id
-            LEFT JOIN user_handle AS h
-                ON h.user_id = u.user_id AND h.guild_id = v.guild_id
-            WHERE u.vc_id = ? AND u.rating IS NOT NULL
-            ORDER BY u.user_id
-        """
-        return await self.database.fetchall(query, (vc_id,))
-
-    async def update_vc_rating(self, vc_id: int, user_id: int, rating: int) -> None:
-        query = """
-            INSERT INTO rated_vc_users (vc_id, user_id, rating)
-            VALUES (?, ?, ?)
-            ON CONFLICT (vc_id, user_id) DO UPDATE SET rating = excluded.rating
-        """
-        await self.database.execute(query, (vc_id, user_id, rating))
-
-    async def record_rated_vc_results(
-        self,
-        vc_id: int,
-        deltas: Mapping[int, int | None],
-        *,
-        post: bool = True,
-        finished_at: float | None = None,
-    ) -> dict[int, tuple[int, int]]:
-        """Finish rated vc ``vc_id``, in one transaction: each member in
-        ``deltas`` gets their new rating, those whose delta is None, who didn't
-        take part, are removed from it, and it is marked finished, with its
-        results to post if ``post``. One that ends before its time, as all its
-        members left, gets ``finished_at`` as its end: a retry of its results
-        post looks for them from there.
-
-        The members are those it has now: one taken out since ``deltas`` was
-        reckoned stays out, and one already rated for it, by a finish tried
-        before, keeps their rating. A vc that isn't ongoing is left as it is.
-        Returns the (old, new) rating of each member rated now.
-        """
-        members_query = f"""
-            SELECT u.user_id, u.rating, {_LATEST_VC_RATING} AS latest
-            FROM rated_vc_users AS u
-            WHERE u.vc_id = ?
-        """
-        rate_query = """
-            UPDATE rated_vc_users SET rating = ?
-            WHERE vc_id = ? AND user_id = ? AND rating IS NULL
-        """
-        changes: dict[int, tuple[int, int]] = {}
-        removed: list[tuple[int, int]] = []
-        async with self.transaction() as db:
-            vc = await db.fetchone(
-                'SELECT status FROM rated_vcs WHERE id = ?', (vc_id,)
-            )
-            if vc is None or vc.status != RatedVC.ONGOING:
-                return changes
-            members = {
-                row.user_id: row for row in await db.fetchall(members_query, (vc_id,))
-            }
-            for user_id, delta in deltas.items():
-                member = members.get(user_id)
-                if member is None:
-                    continue  # taken out since
-                if member.rating is not None:
-                    continue  # rated by a finish tried before
-                if delta is None:
-                    removed.append((vc_id, user_id))
-                    continue
-                # This vc's own rating is still NULL, so isn't the latest.
-                old = DEFAULT_VC_RATING if member.latest is None else member.latest
-                changes[user_id] = (old, old + delta)
-            await db.executemany(
-                'DELETE FROM rated_vc_users WHERE vc_id = ? AND user_id = ?', removed
-            )
-            rated = await db.executemany(
-                rate_query,
-                [(new, vc_id, user_id) for user_id, (_, new) in changes.items()],
-            )
-            # (Some Pythons give -1 for an executemany of nothing.)
-            if changes and rated != len(changes):
-                raise RuntimeError(f'Expected to rate {len(changes)}, rated {rated}')
-            if finished_at is not None:
-                await db.execute(
-                    'UPDATE rated_vcs SET finish_time = ? WHERE id = ?',
-                    (finished_at, vc_id),
-                )
-            await self.finish_rated_vc(
-                vc_id,
-                results_post=ResultsPost.NOT_STARTED if post else ResultsPost.DONE,
-            )
-        return changes
-
-    async def get_vc_ratings_for_guild(
-        self, guild_id: int
-    ) -> list[tuple[int, str, int]]:
-        """(member id, handle, rated vc rating) of each member of the server
-        with a linked handle and a rating, in one query.
-        """
-        query = f"""
-            SELECT u.user_id, u.handle, {_LATEST_VC_RATING} AS rating
-            FROM user_handle AS u
-            WHERE u.guild_id = ? AND u.active = 1
-        """
-        rows = await self.database.fetchall(query, (guild_id,))
-        return [
-            (row.user_id, row.handle, row.rating)
-            for row in rows
-            if row.rating is not None
-        ]
-
-    @overload
-    async def get_vc_rating(
-        self, user_id: int | None, default_if_not_exist: Literal[True] = True
-    ) -> int: ...
-
-    @overload
-    async def get_vc_rating(
-        self, user_id: int | None, default_if_not_exist: bool
-    ) -> int | None: ...
-
-    async def get_vc_rating(
-        self, user_id: int | None, default_if_not_exist: bool = True
-    ) -> int | None:
-        """The member's latest rated VC rating. With none, or no member (None),
-        the starting rating, or None if ``default_if_not_exist`` is False.
-        """
-        query = """
-            SELECT
-                MAX(vc_id) AS latest_vc_id,
-                rating
-            FROM rated_vc_users
-            WHERE user_id = ? AND rating IS NOT NULL
-        """
-        row = await self.database.fetchone(query, (user_id,))
-        rating = row.rating
-        if rating is None:
-            if default_if_not_exist:
-                return DEFAULT_VC_RATING
-            return None
-        return int(rating)
-
-    async def get_vc_rating_history(self, user_id: int) -> list[Any]:
-        """Return [vc_id, rating]."""
-        query = """
-            SELECT
-                vc_id,
-                rating
-            FROM rated_vc_users
-            WHERE user_id = ? AND rating IS NOT NULL
-        """
-        return await self.database.fetchall(query, (user_id,))
-
-    async def set_rated_vc_channel(self, guild_id: int, channel_id: int) -> None:
-        query = """
-            INSERT INTO rated_vc_settings (guild_id, channel_id) VALUES (?, ?)
-            ON CONFLICT (guild_id) DO UPDATE SET channel_id = excluded.channel_id
-        """
-        await self.database.execute(query, (guild_id, channel_id))
-
-    async def get_rated_vc_channel(self, guild_id: int) -> int | None:
-        query = 'SELECT channel_id FROM rated_vc_settings WHERE guild_id = ?'
-        channel_id = await self.database.fetchone(query, (guild_id,))
-        return channel_id[0] if channel_id else None
-
-    async def leave_ongoing_rated_vc(self, user_id: int, guild_id: int) -> int:
-        """Remove the member from the ongoing rated vc they are in, if it is
-        one of the server ``guild_id``; 0 if they are in none of its.
-        """
-        query = """
-            DELETE FROM rated_vc_users
-            WHERE user_id = ? AND vc_id IN (
-                SELECT id FROM rated_vcs WHERE status = ? AND guild_id = ?
-            )
-        """
-        result = await self.database.execute(
-            query, (user_id, RatedVC.ONGOING, guild_id)
-        )
-        return result.rowcount
-
-    async def get_ongoing_rated_vc_of(self, user_id: int) -> Any:
-        """The ongoing rated vc the member is in, in any server, or None. A
-        member is in one at most (see migration 3).
-        """
-        query = """
-            SELECT v.* FROM rated_vc_users AS u JOIN rated_vcs AS v ON v.id = u.vc_id
-            WHERE u.user_id = ? AND v.status = ?
-        """
-        return await self.database.fetchone(query, (user_id, RatedVC.ONGOING))
-
-    async def leave_rated_vc(
-        self, vc_id: int, user_id: int, *, now: float
-    ) -> RatedVcLeave:
-        """The member leaves the ongoing rated vc ``vc_id`` at ``now``: before
-        its first standings, taken out, so that it doesn't rate them; after,
-        kept, with when they left, so that it rates them on what they had sent
-        by then. In one transaction, which every other task waits for, so that
-        a standings post or a second leave meanwhile can't change what it
-        finds.
-        """
-        member_query = """
-            SELECT u.left_at, v.standings_message_id
-            FROM rated_vc_users AS u JOIN rated_vcs AS v ON v.id = u.vc_id
-            WHERE u.vc_id = ? AND u.user_id = ? AND v.status = ?
-        """
-        async with self.transaction() as db:
-            member = await db.fetchone(member_query, (vc_id, user_id, RatedVC.ONGOING))
-            if member is None:
-                return RatedVcLeave.NOT_IN
-            if member.left_at is not None:
-                return RatedVcLeave.ALREADY_LEFT
-            if member.standings_message_id is None:
-                await db.execute(
-                    'DELETE FROM rated_vc_users WHERE vc_id = ? AND user_id = ?',
-                    (vc_id, user_id),
-                )
-                return RatedVcLeave.FREE
-            await db.execute(
-                'UPDATE rated_vc_users SET left_at = ? WHERE vc_id = ? AND user_id = ?',
-                (now, vc_id, user_id),
-            )
-            return RatedVcLeave.LATE
-
     # Members' handles: their repository's methods that the KCPC bridge
     # (tle/kcpc/bot/codeforces_links.py) reads, here too, as it reaches the
     # bot's user_db without importing tle.util.db (see its fake in KCPC's
@@ -596,9 +122,10 @@ class UserDbConn:
     async def get_handles_for_guild(self, guild_id: int) -> list[tuple[int, str]]:
         return await self.handles.get_handles_for_guild(guild_id)
 
-    # The roles the bot gives, and the access settings: their repositories'
-    # methods, here too for tle/access and tle/util/bot_roles, which take any
-    # object that has them (see their fakes) and don't depend on TLE's bot.
+    # The roles the bot gives, the access settings and the rated vc channel:
+    # their repositories' methods, here too for tle/access and
+    # tle/util/bot_roles, which take any object that has them (see their
+    # fakes) and don't depend on TLE's bot.
 
     async def get_bot_roles(self, guild_id: int) -> dict[str, int]:
         return await self.bot_roles.get_bot_roles(guild_id)
@@ -617,6 +144,9 @@ class UserDbConn:
 
     async def set_access_settings(self, guild_id: int, settings: str) -> None:
         await self.access_settings.set_access_settings(guild_id, settings)
+
+    async def get_rated_vc_channel(self, guild_id: int) -> int | None:
+        return await self.rated_vcs.get_rated_vc_channel(guild_id)
 
     async def close(self) -> None:
         if self._db is not None:

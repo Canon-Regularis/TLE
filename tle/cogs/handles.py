@@ -617,7 +617,9 @@ class Handles(commands.Cog):
         if not discord_common.bot_works_in(self.bot, member.guild.id):
             return
         # A server that turned automatic updates off manages rank roles itself.
-        if not await self.bot.user_db.has_auto_role_update_enabled(member.guild.id):
+        if not await self.bot.user_db.rank_updates.has_auto_role_update_enabled(
+            member.guild.id
+        ):
             return
         handle = await self.bot.user_db.handles.get_handle(member.id, member.guild.id)
         if handle is None:  # unlinked since
@@ -760,7 +762,9 @@ class Handles(commands.Cog):
                 and rated_at is not None
                 and joined.timestamp() > rated_at
             )
-            if not await self.bot.user_db.claim_rank_update(guild.id, contest.id):
+            if not await self.bot.user_db.rank_updates.claim_rank_update(
+                guild.id, contest.id
+            ):
                 return False  # done already
             if late:
                 return False  # the bot wasn't there then
@@ -814,7 +818,7 @@ class Handles(commands.Cog):
         if cf_cache is None:
             return
         try:
-            start = await self.bot.user_db.rank_update_start()
+            start = await self.bot.user_db.rank_updates.rank_update_start()
         except db.DatabaseDisabledError:
             return  # --nodb: no rank update is recorded
         since = max(start, now - _CATCH_UP_WINDOW)
@@ -827,7 +831,9 @@ class Handles(commands.Cog):
             try:
                 # Done in every server it is done in: its changes needn't be
                 # read again.
-                claimed = await self.bot.user_db.rank_update_claims(contest.id)
+                claimed = await self.bot.user_db.rank_updates.rank_update_claims(
+                    contest.id
+                )
                 if all(guild.id in claimed for guild in self._served_guilds()):
                     continue
                 changes = (
@@ -862,7 +868,9 @@ class Handles(commands.Cog):
         where = f'server {guild.name} ({guild.id})'
         auto = False
         try:
-            auto = await self.bot.user_db.has_auto_role_update_enabled(guild.id)
+            auto = await self.bot.user_db.rank_updates.has_auto_role_update_enabled(
+                guild.id
+            )
             if auto:
                 # It saves renamed handles too, before the post matches them.
                 report = await self._update_ranks_all(guild)
@@ -906,7 +914,8 @@ class Handles(commands.Cog):
         try:
             if (
                 only_if_posted
-                and await self.bot.user_db.get_rankup_channel(guild.id) is None
+                and await self.bot.user_db.rank_updates.get_rankup_channel(guild.id)
+                is None
             ):
                 return
             await self._refresh_renames(guild, {h.lower() for h in change_by_handle})
@@ -951,7 +960,7 @@ class Handles(commands.Cog):
         """Post the rank changes of ``guild``'s members in ``contest`` in its
         channel for them, if it has one and somebody there was rated.
         """
-        channel_id = await self.bot.user_db.get_rankup_channel(guild.id)
+        channel_id = await self.bot.user_db.rank_updates.get_rankup_channel(guild.id)
         if channel_id is None:
             return
         where = f'server {guild.name} ({guild.id})'
@@ -1821,7 +1830,9 @@ class Handles(commands.Cog):
             ;roleupdate auto off
         """
         if arg == 'on':
-            rc = await self.bot.user_db.enable_auto_role_update(ctx.guild.id)
+            rc = await self.bot.user_db.rank_updates.enable_auto_role_update(
+                ctx.guild.id
+            )
             if not rc:
                 raise HandleCogError('Automatic rank role updates are already on.')
             await ctx.send(
@@ -1830,7 +1841,9 @@ class Handles(commands.Cog):
                 )
             )
         elif arg == 'off':
-            rc = await self.bot.user_db.disable_auto_role_update(ctx.guild.id)
+            rc = await self.bot.user_db.rank_updates.disable_auto_role_update(
+                ctx.guild.id
+            )
             if not rc:
                 raise HandleCogError('Automatic rank role updates are already off.')
             await ctx.send(
@@ -1862,7 +1875,9 @@ class Handles(commands.Cog):
         if arg == 'here':
             if isinstance(ctx.channel, discord.Thread):
                 raise HandleCogError(discord_common.NOT_IN_A_THREAD_MESSAGE)
-            await self.bot.user_db.set_rankup_channel(ctx.guild.id, ctx.channel.id)
+            await self.bot.user_db.rank_updates.set_rankup_channel(
+                ctx.guild.id, ctx.channel.id
+            )
             await ctx.send(
                 embed=discord_common.embed_success(
                     'Rank changes will be posted in this channel after each rated '
@@ -1870,7 +1885,7 @@ class Handles(commands.Cog):
                 )
             )
         elif arg == 'off':
-            rc = await self.bot.user_db.clear_rankup_channel(ctx.guild.id)
+            rc = await self.bot.user_db.rank_updates.clear_rankup_channel(ctx.guild.id)
             if not rc:
                 raise HandleCogError(
                     "Rank changes aren't posted after contests, so there is nothing "
