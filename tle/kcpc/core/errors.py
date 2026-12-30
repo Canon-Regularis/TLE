@@ -3,7 +3,25 @@
 Services raise these instead of discord.py exceptions. The Discord layer
 (``tle.kcpc.bot``) turns them into replies: ``KcpcUserError`` messages are shown
 to the user as-is, anything else gets a generic reply and a logged traceback.
+
+``describe_error`` gives the text of an error that a status keeps, for KCPC's
+jobs and TLE's tasks alike.
 """
+
+# The longest error text a status keeps: a job's last error in job_state, and a
+# TLE task's.
+MAX_ERROR_LENGTH = 500
+
+
+def describe_error(error: BaseException, *, limit: int | None = None) -> str:
+    """``'Type: message'``, or ``'Type'`` when the message is empty; cut to
+    ``limit`` characters, the last an ellipsis, if it is longer.
+    """
+    message = str(error)
+    text = f'{type(error).__name__}: {message}' if message else type(error).__name__
+    if limit is None or len(text) <= limit:
+        return text
+    return text[: limit - 1] + '\N{HORIZONTAL ELLIPSIS}'
 
 
 class KcpcError(Exception):

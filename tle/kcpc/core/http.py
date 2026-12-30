@@ -43,7 +43,7 @@ import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
 
 from tle.kcpc.core.clock import UTC, Clock
-from tle.kcpc.core.errors import ExternalServiceError
+from tle.kcpc.core.errors import ExternalServiceError, describe_error
 
 logger = logging.getLogger(__name__)
 
@@ -603,7 +603,7 @@ class HttpClient:
                     hop.policy.max_body_bytes,
                 )
             except _TRANSIENT_ERRORS as exc:
-                return _Failure(str(hop.url), _describe_error(exc))
+                return _Failure(str(hop.url), describe_error(exc))
             except _BlockedAddress as exc:
                 exc.url = str(hop.url)
                 exc.redirected = redirects > 0
@@ -880,9 +880,3 @@ def _backoff_seconds(policy: HostPolicy, failed_attempts: int) -> float:
     # long before it matters.
     delay = policy.backoff_base * 2.0 ** min(failed_attempts - 1, 32)
     return min(policy.backoff_cap, delay * (1 + random.uniform(0, _BACKOFF_JITTER)))
-
-
-def _describe_error(exc: BaseException) -> str:
-    """'TypeName: message' for the logs; timeouts often have no message."""
-    detail = str(exc)
-    return f'{type(exc).__name__}: {detail}' if detail else type(exc).__name__

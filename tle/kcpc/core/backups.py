@@ -38,10 +38,10 @@ from tle.kcpc.core.db import (
     leave_wal,
     make_private,
 )
-from tle.kcpc.core.errors import BackupError
+from tle.kcpc.core.errors import BackupError, describe_error
 from tle.kcpc.core.migrations import schema_version
 from tle.kcpc.core.schedule import Every
-from tle.kcpc.core.scheduler import ScheduledJob, Scheduler
+from tle.kcpc.core.scheduler import JobStatus, ScheduledJob, Scheduler
 from tle.kcpc.core.timeutil import describe_duration
 
 logger = logging.getLogger(__name__)
@@ -182,6 +182,12 @@ class Backups:
         async with self._lock:
             return [await self._back_up(target) for target in self._targets]
 
+    def jobs(self) -> list[JobStatus]:
+        """The status of the backups' own jobs (copy and watch), for
+        ``;meta tasks``.
+        """
+        return self._scheduler.status()
+
     def status(self) -> list[BackupStatus]:
         """Each database's newest copy, and whether it is late."""
         now = self._clock.now()
@@ -262,7 +268,7 @@ class Backups:
             copy = await self._copy(target)
         except Exception as error:
             self._log_failure(target, error)
-            return CopyResult(target.name, None, _describe_error(error))
+            return CopyResult(target.name, None, describe_error(error))
         if target.failures:
             logger.info(
                 'Backed up %s again, after %d failed attempts',
@@ -305,7 +311,7 @@ class Backups:
                 'Could not back up %s again (%d failures in a row): %s',
                 target.name,
                 target.failures,
-                _describe_error(error),
+                describe_error(error),
             )
             return
         target.warned = True
@@ -323,7 +329,7 @@ class Backups:
         logger.warning(
             'Could not back up %s: %s. The bot tries again every hour; %s',
             target.name,
-            _describe_error(error),
+            describe_error(error),
             age,
             exc_info=error,
         )
@@ -534,8 +540,3 @@ def _remove_with_side_files(path: Path) -> None:
             path.with_name(path.name + suffix).unlink(missing_ok=True)
         except OSError:
             logger.warning('Could not remove %s%s', path, suffix, exc_info=True)
-
-
-def _describe_error(error: Exception) -> str:
-    message = str(error)
-    return f'{type(error).__name__}: {message}' if message else type(error).__name__

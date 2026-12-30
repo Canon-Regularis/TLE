@@ -455,6 +455,44 @@ async def test_a_copy_left_unfinished_is_removed(
     assert names(folder) == [f'kcpc.db.{FIRST}.bak', 'user.db.20260930T120000Z.partial']
 
 
+async def test_jobs_lists_the_copy_and_watch_jobs_for_meta_tasks(
+    backups: Backups, clock: FakeClock
+) -> None:
+    assert [(job.name, job.running, job.last_slot) for job in backups.jobs()] == [
+        ('backups.copy', False, None),
+        ('backups.watch', False, None),
+    ]
+
+    await start(backups, clock)
+
+    copy, watch = backups.jobs()
+    # The first copy ran at once; both now wait for their next slot.
+    assert (copy.name, copy.last_slot is not None, copy.failures) == (
+        'backups.copy',
+        True,
+        0,
+    )
+    assert watch.name == 'backups.watch'
+    assert copy.next_run is not None and watch.next_run is not None
+
+
+async def test_a_failed_copy_is_not_a_failure_of_the_copy_job(
+    backups: Backups,
+    user_db: Database,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # It counts for its database: a warning, and late on /kcpc status. The
+    # job itself ran as it should, so ;meta tasks shows no failure.
+    monkeypatch.setattr(user_db, 'backup_to', no_space)
+    await start(backups, clock)
+    await clock.advance(HOUR)
+
+    copy, _ = backups.jobs()
+    assert copy.last_slot is not None
+    assert (copy.failures, copy.last_error) == (0, None)
+
+
 async def test_status_shows_the_newest_copy_and_whether_it_is_late(
     kcpc_db: Database, clock: FakeClock
 ) -> None:

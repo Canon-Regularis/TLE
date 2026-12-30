@@ -5,9 +5,10 @@ top-level commands: the group asks Discord to show it only to members with
 Manage Server. Each command also has a check of its own, which discord.py runs
 on every invocation: ``kcpc_admin_only``, or ``kcpc_status_only`` for
 ``/kcpc status``, which TLE's developers may use too. Only the bot owner sees
-KCPC's extensions and jobs in the status, since they concern every server the
-bot is in, and only on ``/kcpc status``, whose answer is private: ``;kcpc
-status`` answers the whole staff channel.
+KCPC's extensions in the status, and only on ``/kcpc status``, whose answer is
+private: ``;kcpc status`` answers the whole staff channel. KCPC's jobs, with
+their last errors, are on ``;meta tasks`` with every other background job
+(#103); the status points there.
 """
 
 import logging
@@ -29,7 +30,6 @@ from tle.kcpc.core.errors import KcpcDisabledError, KcpcUserError
 from tle.kcpc.core.ledger import DeliveryRecord, DeliveryStatus
 from tle.kcpc.core.messages import EmbedField, OutgoingMessage
 from tle.kcpc.core.migrations import schema_version
-from tle.kcpc.core.scheduler import JobStatus
 from tle.kcpc.core.settings import FeatureSettings, FeatureSpec
 from tle.kcpc.core.timeutil import discord_timestamp
 from tle.util import markdown
@@ -62,10 +62,11 @@ _MENTION_FIX = (
 
 # What /kcpc status says in place of what only the bot owner sees: to others,
 # and to the owner on ;kcpc status, which the staff channel sees.
-OWNER_ONLY_NOTE = (
-    'Extensions, jobs and their last errors are shown only to the bot owner.'
-)
-OWNER_PREFIX_NOTE = "Use /kcpc status to see KCPC's extensions and jobs privately."
+OWNER_ONLY_NOTE = 'Extensions are shown only to the bot owner.'
+OWNER_PREFIX_NOTE = "Use /kcpc status to see KCPC's extensions privately."
+# Where KCPC's jobs went: every background job is on ;meta tasks (#103). This
+# pointer stays for a release.
+JOBS_MOVED_TEXT = "KCPC's jobs, with their last errors, are on ;meta tasks."
 
 
 class KcpcAdmin(KcpcCog):
@@ -133,9 +134,9 @@ class KcpcAdmin(KcpcCog):
 
         You see this server's post counts and latest skipped posts, the
         database's schema version, the time zone, and when each database was
-        last backed up. The bot owner also sees
-        KCPC's extensions and jobs, with their last errors, on /kcpc status,
-        whose answer only they see.
+        last backed up. The bot owner also sees KCPC's extensions on
+        /kcpc status, whose answer only they see, and KCPC's jobs, with their
+        last errors, on ;meta tasks.
 
         Examples:
             /kcpc status
@@ -169,7 +170,7 @@ class KcpcAdmin(KcpcCog):
         await _reply(ctx, to_embed(message))
 
     def _internals(self) -> tuple[EmbedField, ...]:
-        """KCPC's extensions and jobs, with their last errors, for the bot owner."""
+        """KCPC's extensions, and where its jobs are, for the bot owner."""
         extensions = sorted(
             name for name in self.bot.extensions if name.startswith(_KCPC_MODULE_PREFIX)
         )
@@ -179,10 +180,7 @@ class KcpcAdmin(KcpcCog):
                 ', '.join(f'`{name}`' for name in extensions) or 'none',
                 inline=True,
             ),
-            *(
-                EmbedField(f'Job `{job.name}`', _describe_job(job))
-                for job in self.services.scheduler.status()
-            ),
+            EmbedField('Jobs', JOBS_MOVED_TEXT),
         )
 
     @kcpc.command(brief='Set the channel a feature posts in')  # type: ignore[arg-type]  # discord.py's decorators can't be typed for mypy
@@ -469,27 +467,6 @@ def _describe_backups(bot: commands.Bot) -> str:
         late = ' · **late**' if status.late else ''
         lines.append(f'{markdown.code(status.name)}: {when}{late}')
     return '\n'.join(lines) or 'none'
-
-
-def _describe_job(job: JobStatus) -> str:
-    if job.running:
-        next_run = 'running now'
-    elif job.next_run is None:
-        next_run = 'not scheduled'
-    else:
-        next_run = discord_timestamp(job.next_run, 'R')
-    last_slot = (
-        'never' if job.last_slot is None else discord_timestamp(job.last_slot, 'R')
-    )
-    lines = [
-        job.description,
-        f'Next run: {next_run}',
-        f'Last slot: {last_slot}',
-        f'Failures: {job.failures}',
-    ]
-    if job.last_error is not None:
-        lines.append(f'Last error: {markdown.code(job.last_error)}')
-    return '\n'.join(lines)
 
 
 def _describe_counts(counts: Mapping[DeliveryStatus, int]) -> str:

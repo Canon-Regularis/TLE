@@ -34,7 +34,7 @@ from tle.kcpc.bot.checks import (
 from tle.kcpc.bot.embeds import KCPC_COLOR, SUCCESS_COLOR
 from tle.kcpc.bot.publisher import DiscordPublisher
 from tle.kcpc.core.backups import Backups
-from tle.kcpc.core.clock import UTC, FakeClock
+from tle.kcpc.core.clock import FakeClock
 from tle.kcpc.core.db import Database
 from tle.kcpc.core.errors import KcpcDisabledError, KcpcUserError
 from tle.kcpc.core.http import HttpClient
@@ -43,10 +43,11 @@ from tle.kcpc.core.messages import OutgoingMessage
 from tle.kcpc.core.migrations import ALL_MIGRATIONS, open_database
 from tle.kcpc.core.reminders import ReminderEngine
 from tle.kcpc.core.schedule import Every
-from tle.kcpc.core.scheduler import JobStatus, ScheduledJob, Scheduler
+from tle.kcpc.core.scheduler import ScheduledJob, Scheduler
 from tle.kcpc.core.settings import FeatureRegistry, FeatureSpec, GuildSettingsRepo
 from tle.kcpc.core.timeutil import discord_timestamp, to_epoch
 from tle.kcpc.features.admin.cog import (
+    JOBS_MOVED_TEXT,
     OWNER_ONLY_NOTE,
     OWNER_PREFIX_NOTE,
     KcpcAdmin,
@@ -83,30 +84,6 @@ UNNOTIFIED_ROLE_WARNING = (
 COMMANDS = ['show', 'status', 'channel', 'role', 'enable', 'disable']
 FEATURE_OPTION = 'The KCPC feature, such as workshops: pick one as you type'
 SCHEMA = f'Schema version {ALL_MIGRATIONS[-1].version}'
-LAST_SLOT = datetime(2026, 9, 25, 11, 0, tzinfo=UTC)
-# A job of each kind that /kcpc status describes.
-JOBS = [
-    JobStatus(
-        name='a.running',
-        description='every 2m',
-        persistent=False,
-        running=True,
-        next_run=None,
-        last_slot=None,
-        failures=0,
-        last_error=None,
-    ),
-    JobStatus(
-        name='b.failing',
-        description='every Friday at 12:00 (Europe/London)',
-        persistent=True,
-        running=False,
-        next_run=None,
-        last_slot=LAST_SLOT,
-        failures=2,
-        last_error='RuntimeError: `boom`',
-    ),
-]
 # Real seconds a healthy teardown needs, many times over. One that hangs then
 # fails its test instead of stalling the whole run.
 TEARDOWN_TIMEOUT = 10
@@ -356,15 +333,6 @@ def lines(*parts: str) -> str:
     return '\n'.join(parts)
 
 
-async def eventually(condition: Callable[[], bool], what: str) -> None:
-    """Wait (up to 5 s of real time) until ``condition()`` holds."""
-    for _ in range(1000):
-        if condition():
-            return
-        await asyncio.sleep(0.005)
-    raise AssertionError(f'Timed out waiting until {what}')
-
-
 async def test_setup_adds_one_kcpc_group_hidden_from_non_admins(
     live_bot: KcpcBot,
 ) -> None:
@@ -379,7 +347,7 @@ async def test_setup_adds_one_kcpc_group_hidden_from_non_admins(
     # What Discord shows for each command.
     assert {command.name: command.description for command in group.commands} == {
         'show': "Show this server's settings for every KCPC feature",
-        # Only the bot owner sees the jobs, so the brief leaves them out.
+        # Only the bot owner sees the extensions, so the brief leaves them out.
         'status': 'Show KCPC health: post counts and skipped posts',
         'channel': 'Set the channel a feature posts in',
         'role': "Set or clear the role a feature's posts mention",
@@ -532,9 +500,7 @@ async def test_status_shows_the_schema_zone_and_this_servers_posts(
         'Recently skipped posts': 'none',
     }
     assert embed.description == OWNER_ONLY_NOTE
-    assert OWNER_ONLY_NOTE == (
-        'Extensions, jobs and their last errors are shown only to the bot owner.'
-    )
+    assert OWNER_ONLY_NOTE == 'Extensions are shown only to the bot owner.'
     assert ':memory:' not in str(embed.to_dict())
 
 
@@ -589,11 +555,13 @@ async def test_status_shows_the_bot_owner_the_kcpc_extensions_too(
         'Time zone',
         'Backups',
         'Extensions',
+        'Jobs',
         'Posts in this server',
         'Recently skipped posts',
     ]
     assert fields['Database'] == SCHEMA
     assert fields['Extensions'] == '`tle.kcpc.features.admin.cog`'
+    assert fields['Jobs'] == JOBS_MOVED_TEXT
     assert embed.description is None
     assert ':memory:' not in str(embed.to_dict())
 
@@ -603,12 +571,9 @@ async def test_the_owners_prefix_status_keeps_the_internals_out_of_the_channel(
     cog: KcpcAdmin,
     ctx: MagicMock,
     services: KcpcServices,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The whole staff channel sees the answer to ;kcpc status, and the jobs'
-    # errors concern every server the bot is in.
-    monkeypatch.setattr(services.scheduler, 'status', lambda: JOBS)
-
+    # The whole staff channel sees the answer to ;kcpc status, so it shows no
+    # internals, even to the owner.
     await run(cog, 'status', ctx)
 
     embed = reply(ctx)
@@ -619,21 +584,13 @@ async def test_the_owners_prefix_status_keeps_the_internals_out_of_the_channel(
         'Posts in this server',
         'Recently skipped posts',
     ]
-    assert 'boom' not in str(embed.to_dict())
     assert embed.description == OWNER_PREFIX_NOTE
-    assert OWNER_PREFIX_NOTE == (
-        "Use /kcpc status to see KCPC's extensions and jobs privately."
-    )
+    assert OWNER_PREFIX_NOTE == "Use /kcpc status to see KCPC's extensions privately."
 
 
-async def test_status_hides_the_jobs_and_their_errors_from_others(
-    monkeypatch: pytest.MonkeyPatch,
-    cog: KcpcAdmin,
-    ctx: MagicMock,
-    services: KcpcServices,
+async def test_status_hides_the_internals_from_others(
+    cog: KcpcAdmin, ctx: MagicMock
 ) -> None:
-    monkeypatch.setattr(services.scheduler, 'status', lambda: JOBS)
-
     await run(cog, 'status', ctx)
 
     embed = reply(ctx)
@@ -644,22 +601,17 @@ async def test_status_hides_the_jobs_and_their_errors_from_others(
         'Posts in this server',
         'Recently skipped posts',
     ]
-    shown = str(embed.to_dict())
-    for hidden in ('a.running', 'b.failing', 'boom', 'every 2m', 'admin.cog'):
-        assert hidden not in shown
+    assert 'admin.cog' not in str(embed.to_dict())
 
 
 async def test_status_hides_the_internals_if_discord_cannot_say_who_owns_the_bot(
     bot: MagicMock,
     cog: KcpcAdmin,
     ctx: MagicMock,
-    services: KcpcServices,
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # discord.py asks Discord when it doesn't know the owners yet. The status
     # still answers, as for anyone but the owner.
-    monkeypatch.setattr(services.scheduler, 'status', lambda: JOBS)
     bot.is_owner.side_effect = discord.HTTPException(
         MagicMock(status=503, reason='Service Unavailable'), 'down'
     )
@@ -670,7 +622,7 @@ async def test_status_hides_the_internals_if_discord_cannot_say_who_owns_the_bot
     embed = reply(ctx)
     assert embed.description == OWNER_ONLY_NOTE
     assert 'Extensions' not in fields_of(embed)
-    assert 'boom' not in str(embed.to_dict())
+    assert 'Jobs' not in fields_of(embed)
     (record,) = [r for r in caplog.records if r.name == ADMIN_COG_LOGGER]
     assert record.levelno == logging.WARNING
     assert record.getMessage() == (
@@ -680,57 +632,31 @@ async def test_status_hides_the_internals_if_discord_cannot_say_who_owns_the_bot
 
 
 @pytest.mark.usefixtures('owner')
-async def test_status_shows_the_scheduled_jobs(
-    cog: KcpcAdmin, ctx: MagicMock, services: KcpcServices, clock: FakeClock
-) -> None:
-    async def noop(slot: datetime) -> None:
-        pass
-
-    scheduler = services.scheduler
-    scheduler.add(
-        ScheduledJob(
-            'kcpc.reconcile', Every(timedelta(minutes=2)), noop, persistent=False
-        )
-    )
-    scheduler.start()
-    next_run = clock.now() + timedelta(minutes=2)
-    await eventually(
-        lambda: scheduler.status()[0].next_run == next_run, 'the job waits'
-    )
-
-    await run(cog, 'status', as_slash(ctx))
-
-    assert fields_of(reply(ctx))['Job `kcpc.reconcile`'] == lines(
-        'every 2m',
-        f'Next run: <t:{to_epoch(next_run)}:R>',
-        'Last slot: never',
-        'Failures: 0',
-    )
-
-
-@pytest.mark.usefixtures('owner')
-async def test_status_describes_running_and_failing_jobs(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_status_points_the_owner_to_meta_tasks_for_the_jobs(
     cog: KcpcAdmin,
     ctx: MagicMock,
     services: KcpcServices,
 ) -> None:
-    monkeypatch.setattr(services.scheduler, 'status', lambda: JOBS)
+    # Every background job is on ;meta tasks now (#103): the status lists
+    # none, though KCPC has jobs.
+    services.scheduler.add(
+        ScheduledJob(
+            'kcpc.reconcile', Every(timedelta(minutes=2)), noop_job, persistent=False
+        )
+    )
 
     await run(cog, 'status', as_slash(ctx))
 
-    fields = fields_of(reply(ctx))
-    assert fields['Job `a.running`'] == lines(
-        'every 2m', 'Next run: running now', 'Last slot: never', 'Failures: 0'
-    )
-    assert fields['Job `b.failing`'] == lines(
-        'every Friday at 12:00 (Europe/London)',
-        'Next run: not scheduled',
-        f'Last slot: <t:{to_epoch(LAST_SLOT)}:R>',
-        'Failures: 2',
-        # Its backticks shown as they are.
-        'Last error: ``RuntimeError: `boom` ``',
-    )
+    embed = reply(ctx)
+    fields = fields_of(embed)
+    assert fields['Jobs'] == JOBS_MOVED_TEXT
+    assert JOBS_MOVED_TEXT == "KCPC's jobs, with their last errors, are on ;meta tasks."
+    assert [name for name in fields if name.startswith('Job')] == ['Jobs']
+    assert 'kcpc.reconcile' not in str(embed.to_dict())
+
+
+async def noop_job(slot: datetime) -> None:
+    pass
 
 
 @pytest.mark.parametrize('owns_the_bot', [False, True], ids=['member', 'owner'])

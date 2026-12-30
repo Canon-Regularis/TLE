@@ -294,7 +294,7 @@ which each of the three link paths reports.
 | State | in memory | in memory; `weekly.post` and `algo.post` record their last slot |
 | After downtime | some tasks catch up from the databases | a persistent job runs its latest missed slot, if not too late |
 | After an error | a failed run waits for its next run; a failed wait is tried again after 1 minute, doubling to 30 | a handler retries within its grace; an unexpected error pauses the job a minute |
-| Status | `;meta tasks`: next run, last run, failures, last error | `/kcpc status`, the same |
+| Status | `;meta tasks` lists both, and the backups' jobs: next run, last run (for a job, its last slot done or given up, which a failed run leaves as it was), failures, last error. A backup copy that fails counts for its database, not its job | the same |
 
 ## 2. Reasons
 
@@ -367,10 +367,56 @@ No source states these reasons.
 - **KCPC is a separate package and database:** fewer conflicts with upstream TLE,
   migrations and durability settings of its own.
 - **Raw SQL:** small queries, with bound parameters.
-- **TLE's own tasks and events:** they can wait for an event, as well as a delay.
-- **KCPC's own scheduler:** TLE's tasks don't record slots or catch up on them.
 - **Tokens to link accounts:** they need no OAuth, and AtCoder has no profile API.
 - **Global slash sync:** one command list for all servers.
+
+### Decision: two schedulers, one status view (#103)
+
+**Context.** Background work runs on two frameworks of about the same size.
+TLE's `tle/util/tasks.py` runs 11 tasks: the Codeforces caches, the handle
+status and rank update catch-up, the rated vc watcher and the presence. KCPC's
+`core/scheduler.py` runs 12 jobs (16 with clist credentials), and the backups
+run their 2 on a scheduler of their own. They differ as the table in §1 says.
+Each had its own status command and its own copy of the error text a status
+keeps.
+
+**Options.**
+
+- A. KCPC's scheduler runs everything. Its core would need a job that a caller
+  can wake (core may not import TLE's events), a delay counted from the end of
+  each run (`Every` is a fixed grid, so the 6-hour problem cache started at
+  05:59 would reload again at 06:00, and the contest cache picks its delay
+  after each run), a ready gate for each job (the caches run before Discord is
+  ready, KCPC's jobs after), and a scheduler TLE owns, since KCPC's doesn't
+  exist under `--nodb`, with KCPC disabled or when it fails to start. All 11
+  tasks and their tests would be rewritten.
+- B. TLE's tasks run everything. KCPC's core may not import `tasks.py`, which
+  imports discord.py and `codeforces_common`, and TLE's tasks would have to
+  gain slots, recorded state, catch-up and retries within a grace: most of
+  `scheduler.py` again.
+- C. Keep both, and share what they have in common.
+
+**Decision: C.** TLE's tasks wait for events and for delays counted from the
+end of each run, and must run with KCPC off. KCPC's jobs run at slots in the
+club's time zone, and two of them record their last slot and catch up. New
+TLE work that waits for an event or a delay uses `tasks.py`; work at slots, or
+that must catch up after downtime, uses the scheduler.
+
+**Consequences.**
+
+- One `describe_error`, in `tle/kcpc/core/errors.py`, which both may import.
+  The scheduler and TLE's tasks cut it to 500 characters; the backups and the
+  HTTP client keep it whole.
+- `;meta tasks` is the one status view: TLE's tasks, the backups' jobs, and
+  KCPC's jobs while KCPC runs, with their last errors. It works with KCPC off.
+  The backups keep counting a failed copy for its database (a warning, and
+  late on `/kcpc status`), not as a failure of their copy job.
+  KCPC's job errors used to be shown only on the owner's `/kcpc status`, which
+  answers privately; they now show where TLE's already did: only the owner can
+  ask, and the answer goes to the staff channel, which every member who reads
+  it sees. `/kcpc status` points to it for a release.
+- Shutdown keeps three stop steps: TLE's tasks, the backups, KCPC.
+- Revisit if KCPC's core gains a wake and a delay counted from each run's end.
 
 ### Accepted limits
 
@@ -561,6 +607,7 @@ open.
 | Give `;` commands slash forms | `tle/cogs/graphs.py`, `tle/cogs/duel.py` | Most plots take free-form arguments |
 | Split logic from Discord in TLE's cogs | `tle/cogs` | KCPC's features are the model. #72 did it for the duel rules (`tle/util/duel_rules.py`), the data behind six plots (`tle/util/plot_data.py`), rated virtual contests (the `RatedVc` cog, sharing `tle/util/standings.py` with `;ranklist`) and contest reminders (the `Reminders` cog, sharing `tle/util/contest_format.py` with `/clist`); the other commands still mix them |
 | Remove the globals of `codeforces_common` | `tle/util` | The import cycle is the obstacle |
+| Remove `/kcpc status`'s pointer to `;meta tasks` | `features/admin/cog.py` | `JOBS_MOVED_TEXT`, kept a release after #103 moved KCPC's jobs there |
 | Type the user database's rows | `tle/util/db/user` | #92: 29 methods return rows as `Any`, so a cog's `row.field` is unchecked |
 | Add a health check | `Dockerfile` | Needs a sign of life first; the only HTTP server is optional |
 | Keep rated virtual contests working when a member leaves or a contest disappears | `tle/cogs/rated_vc.py` | Left from #22: the results post leaves out members who left, and a contest gone from the cache stalls its watcher (its results post doesn't need it) |

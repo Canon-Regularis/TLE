@@ -33,6 +33,7 @@ from datetime import datetime, timedelta
 
 from tle.kcpc.core.clock import Clock
 from tle.kcpc.core.db import Database
+from tle.kcpc.core.errors import MAX_ERROR_LENGTH, describe_error
 from tle.kcpc.core.schedule import Schedule
 from tle.kcpc.core.timeutil import describe_duration, from_epoch, to_epoch
 
@@ -49,8 +50,6 @@ _LOUD_ERROR_INTERVAL = timedelta(hours=1)
 # sleeping until a slot wakes a little after it, and a busy event loop can delay
 # it further.
 _ON_TIME_TOLERANCE = timedelta(minutes=1)
-# The longest error text kept in job_state.last_error.
-_MAX_ERROR_LENGTH = 500
 
 _DEFAULT_RETRY_DELAYS = (
     timedelta(minutes=5),
@@ -104,7 +103,7 @@ class ScheduledJob:
 
 @dataclass(frozen=True)
 class JobStatus:
-    """A snapshot of one job, e.g. for ``/kcpc status``."""
+    """A snapshot of one job, e.g. for ``;meta tasks``."""
 
     name: str
     description: str  # schedule.describe()
@@ -142,7 +141,9 @@ class _JobState:
 
     def failed(self, error: Exception) -> '_JobState':
         return replace(
-            self, failures=self.failures + 1, last_error=_describe_error(error)
+            self,
+            failures=self.failures + 1,
+            last_error=describe_error(error, limit=MAX_ERROR_LENGTH),
         )
 
 
@@ -616,12 +617,3 @@ async def _cancel_and_wait(tasks: Iterable[asyncio.Task[None]]) -> None:
 def _as_slot(moment: datetime) -> datetime:
     """``moment`` as a slot: in UTC, whole seconds (as job_state stores it)."""
     return from_epoch(to_epoch(moment))
-
-
-def _describe_error(error: Exception) -> str:
-    """``'Type: message'`` for job_state.last_error, cut to fit."""
-    message = str(error)
-    text = f'{type(error).__name__}: {message}' if message else type(error).__name__
-    if len(text) <= _MAX_ERROR_LENGTH:
-        return text
-    return text[: _MAX_ERROR_LENGTH - 1] + '…'

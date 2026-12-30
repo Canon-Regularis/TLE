@@ -246,8 +246,12 @@ everything.
 - **The bot owner's commands.** `;meta guilds` sends the list of the bot's
   servers by direct message, never to a channel; `;meta kill` stops the bot,
   even if part of it fails to close; `;meta backup` copies the databases now
-  (see §6); `;meta tasks` shows the bot's background tasks, such as the cache
-  updates: when each next runs, when it last ran, and its failures; `;cache …`
+  (see §6); `;meta tasks` shows every background job: TLE's tasks, such as
+  the cache updates, the backups' jobs, and KCPC's jobs while KCPC runs: when
+  each next runs, when a task last ran or a job's last slot was done (a failed
+  run leaves the slot as it was), and its failures (a backup copy that fails
+  counts for its database, not its job: it warns in the log channel, and
+  `/kcpc status` shows the copy as late after 26 hours); `;cache …`
   reloads the Codeforces caches that every server shares. `;meta backup` and
   `;meta tasks` can show file paths and errors, so they answer only in the
   staff channel.
@@ -297,15 +301,16 @@ you use it.
 /kcpc channel workshops #workshops    where a feature posts (checks the bot, and you, can)
 /kcpc role workshops role:@Workshops  a pings-only role its posts mention (optional)
 /kcpc enable workshops                turn it on (/kcpc disable turns it off)
-/kcpc status                          post counts and recent skips (the bot owner also sees jobs)
+/kcpc status                          post counts and recent skips (the bot owner also sees extensions)
 ```
 
 `/kcpc status` is for developers (`TLE_DEVELOPER`) as well as admins, and
 works in the staff channel alone: developers without Manage Server use
 `;kcpc status` there, or `/kcpc status` once an admin shows `/kcpc` to the
 developer role (Server Settings → Integrations, see §3). Only the bot owner
-sees KCPC's extensions, jobs and their last errors, on `/kcpc status`, which
-answers privately. A site that is down doesn't count as a failure of the
+sees KCPC's extensions, on `/kcpc status`, which answers privately. KCPC's
+jobs and their last errors are on `;meta tasks`, with every other background
+job: only the owner can ask, and it answers in the staff channel. A site that is down doesn't count as a failure of the
 jobs that read it, such as `problems.refresh` and the syncs
 (`contests.sync.*`, `workshops.sync`): they keep what they have, try again,
 and warn in the log channel if it lasts (see §5).
