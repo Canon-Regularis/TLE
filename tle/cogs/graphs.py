@@ -1068,9 +1068,9 @@ class Graphs(commands.Cog):
         async with ctx.typing():
             res = await self.bot.user_db.handles.get_cf_users_for_guild(ctx.guild.id)
             ratings = [
-                cf_user.rating
-                for user_id, cf_user in res
-                if cf_user.rating is not None and not in_purgatory(user_id)
+                account.rating
+                for account in res
+                if account.rating is not None and not in_purgatory(account.user_id)
             ]
             if not ratings:
                 raise GraphCogError(NO_RATED_MEMBERS_MESSAGE)
@@ -1278,10 +1278,7 @@ class Graphs(commands.Cog):
 
         # shift the [-300, 300] gitgud range to center the text
         hist_bins = list(range(-300 - 50, 300 + 50 + 1, 100))
-        deltas = [
-            [x[0] for x in await self.bot.user_db.gitgud.howgud(member.id)]
-            for member in members
-        ]
+        deltas = [await self.bot.user_db.gitgud.howgud(member.id) for member in members]
         if not any(deltas):
             raise GraphCogError(NO_GITGUD_MESSAGE)
         labels = [
@@ -1322,7 +1319,9 @@ class Graphs(commands.Cog):
             raise GraphCogError(f'At most {max_countries} countries may be specified.')
 
         users = await self.bot.user_db.handles.get_cf_users_for_guild(ctx.guild.id)
-        counter = collections.Counter(user.country for _, user in users if user.country)
+        counter = collections.Counter(
+            account.country for account in users if account.country
+        )
 
         country_list: Sequence[str] = countries
         if not country_list:
@@ -1364,9 +1363,11 @@ class Graphs(commands.Cog):
         else:
             country_list = [c.title() for c in country_list]
             data = [
-                [user.country, user.rating]
-                for _, user in users
-                if user.rating and user.country and user.country in country_list
+                (account.country, account.rating)
+                for account in users
+                if account.rating
+                and account.country
+                and account.country in country_list
             ]
             if not data:
                 raise GraphCogError(

@@ -32,7 +32,11 @@ from tle.util.db.user_db_conn import (
     DatabaseDisabledError,
     Duel,
     DuelType,
+    DuelWin,
     DuelistBusyError,
+    FinishedDuel,
+    OngoingDuel,
+    OngoingDuelLine,
     Winner,
 )
 from tle.util.duel_rules import elo_delta
@@ -178,13 +182,11 @@ class _Duelist:
 
 
 def _duel_problem(
-    bot: 'TLEBot', name: str, contest_id: int | None, index: Any
+    bot: 'TLEBot', name: str, contest_id: int | None, index: str | None
 ) -> cf.Problem:
     """The problem of a duel: from the cache, or, if the cache no longer has
     it, from what the duel stored, without a rating.
     """
-    # The index is stored in a column of numbers, but is text, such as 'A'.
-    index = None if index is None else str(index)
     problem: cf.Problem | None = bot.cf_cache.problem_cache.find(
         name, contest_id, index
     )
@@ -397,10 +399,11 @@ class Dueling(commands.Cog):
             return  # --nodb: there are no duels
         now = time.time()
         for duel in pending:
-            if duel.expires_at is None or duel.expires_at <= now:
+            if duel.expires_at <= now:
                 # It ended when its time ran out, while the bot was down.
-                ended = now if duel.expires_at is None else duel.expires_at
-                await self.bot.user_db.duels.cancel_duel(duel.id, Duel.EXPIRED, ended)
+                await self.bot.user_db.duels.cancel_duel(
+                    duel.id, Duel.EXPIRED, duel.expires_at
+                )
             else:
                 self._time_expiry(duel.id, duel.expires_at, None)
 
@@ -724,7 +727,8 @@ class Dueling(commands.Cog):
         # Only now, so that a refused challenge asks Codeforces nothing.
         submissions = [await cf.user.status(handle=handle) for handle in handles]
         users = [
-            await self.bot.user_db.handles.fetch_cf_user(handle) for handle in handles
+            await cf_common.linked_account(self.bot.user_db, handle)
+            for handle in handles
         ]
         suggested = duel_rules.suggested_rating(
             (user.rating for user in users),
@@ -741,7 +745,7 @@ class Dueling(commands.Cog):
         seen = {
             name
             for userid in userids
-            for (name,) in await self.bot.user_db.duels.get_duel_problem_names(userid)
+            for name in await self.bot.user_db.duels.get_duel_problem_names(userid)
         }
 
         def is_candidate(prob: cf.Problem) -> bool:
@@ -886,7 +890,7 @@ class Dueling(commands.Cog):
             active.challenger,
             ctx.author.id,
             problem,
-            active.expires_at if active.expires_at is not None else time.time(),
+            active.expires_at,
             ctx.send,
         )
 
@@ -1085,7 +1089,7 @@ class Dueling(commands.Cog):
         num_rdeclined = await self.bot.user_db.duels.get_num_duel_rdeclined(member.id)
         embed.add_field(name='Got declined', value=num_rdeclined, inline=True)
 
-        async def duel_to_string(duel: Any) -> str:
+        async def duel_to_string(duel: DuelWin) -> str:
             duel_time = cf_common.pretty_time_format(
                 duel.finish_time - duel.start_time, shorten=True, always_seconds=True
             )
@@ -1117,9 +1121,13 @@ class Dueling(commands.Cog):
         await ctx.send(embed=embed)
 
     async def _paginate_duels(
-        self, data: list[Any], message: str, guild: discord.Guild, show_id: bool
+        self,
+        data: list[FinishedDuel],
+        message: str,
+        guild: discord.Guild,
+        show_id: bool,
     ) -> list[tuple[str, discord.Embed]]:
-        def make_line(entry: Any) -> str:
+        def make_line(entry: FinishedDuel) -> str:
             duel_time = cf_common.pretty_time_format(
                 entry.finish_time - entry.start_time, shorten=True, always_seconds=True
             )
@@ -1144,7 +1152,7 @@ class Dueling(commands.Cog):
                 f' {challengee.link} {when} after {duel_time}'
             )
 
-        def make_page(chunk: Sequence[Any]) -> tuple[str, discord.Embed]:
+        def make_page(chunk: Sequence[FinishedDuel]) -> tuple[str, discord.Embed]:
             log_str = '\n'.join(make_line(entry) for entry in chunk)
             embed = discord_common.cf_color_embed(description=log_str)
             return message, embed
@@ -1240,7 +1248,7 @@ class Dueling(commands.Cog):
             ctx=ctx,
         )
 
-    async def _recent_duels(self, guild: discord.Guild) -> list[Any]:
+    async def _recent_duels(self, guild: discord.Guild) -> list[FinishedDuel]:
         """The latest finished duels between members of ``guild``, at most
         _RECENT_DUELS of them, the newest first, as the duels table orders
         them: by start time.
@@ -1248,7 +1256,7 @@ class Dueling(commands.Cog):
         Each member's duels are read, rather than the latest duels of every
         server, so that other servers' duels can't crowd this server's out.
         """
-        found: dict[int, Any] = {}
+        found: dict[int, FinishedDuel] = {}
         for user_id, _rating in await self.bot.user_db.duels.get_duelists():
             if guild.get_member(user_id) is None:
                 continue
@@ -1296,7 +1304,7 @@ class Dueling(commands.Cog):
             /duel ongoing member:@alice
         """
 
-        def make_line(entry: Any) -> str:
+        def make_line(entry: OngoingDuelLine) -> str:
             problem = _duel_problem(
                 self.bot, entry.problem_name, entry.contest_id, entry.p_index
             )
@@ -1310,14 +1318,14 @@ class Dueling(commands.Cog):
                 f' {_problem_link(problem)} {when}'
             )
 
-        def make_page(chunk: Sequence[Any]) -> tuple[str, discord.Embed]:
+        def make_page(chunk: Sequence[OngoingDuelLine]) -> tuple[str, discord.Embed]:
             message = 'Ongoing duels in this server'
             lines = [make_line(entry) for entry in chunk]
             log_str = '\n'.join(lines)
             embed = discord_common.cf_color_embed(description=log_str)
             return message, embed
 
-        def shown(entry: Any) -> bool:
+        def shown(entry: OngoingDuelLine) -> bool:
             if not _are_members(ctx.guild, entry.challenger, entry.challengee):
                 return False
             return member is None or member.id in (entry.challenger, entry.challengee)
@@ -1400,7 +1408,7 @@ class Dueling(commands.Cog):
         )
 
     async def _invalidate_duel(
-        self, ctx: GuildContext, duel: Any, *, linked_here: bool
+        self, ctx: GuildContext, duel: OngoingDuel, *, linked_here: bool
     ) -> None:
         """Invalidate an ongoing duel. With ``linked_here``, as a moderator does
         outside the server the duel was given in, only one whose duelists both

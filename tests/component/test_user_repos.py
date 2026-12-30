@@ -17,7 +17,14 @@ from discord.ext import commands
 
 from tle.util import db
 from tle.util.db import user_db_conn
-from tle.util.db.user import duels, gitgud, handles, rated_vcs, referrals
+from tle.util.db.user import (
+    duels,
+    gitgud,
+    handles,
+    rated_vcs,
+    referrals,
+    reminders,
+)
 from tle.util.db.user._base import Repository
 from tle.util.db.user.access_settings import AccessSettingsRepo
 from tle.util.db.user.bot_roles import BotRoleRepo
@@ -179,21 +186,41 @@ def test_only_those_they_are_for_call_the_flat_methods() -> None:
         ('StatusChange', handles),
         ('MASS_INACTIVE_MIN', handles),
         ('too_many_inactive', handles),
+        ('MemberAccount', handles),
         ('Referral', referrals),
         ('ReferralClaim', referrals),
         ('REFERRAL_WINDOW', referrals),
         ('Gitgud', gitgud),
         ('ActiveChallenge', gitgud),
+        ('Gudgitter', gitgud),
+        ('GitlogEntry', gitgud),
         ('Duel', duels),
         ('Winner', duels),
         ('DuelType', duels),
         ('DuelistBusyError', duels),
         ('DUEL_EXPIRY_TIME', duels),
+        ('PendingChallenge', duels),
+        ('ChallengeReceived', duels),
+        ('ChallengeSent', duels),
+        ('DrawableDuel', duels),
+        ('OngoingDuel', duels),
+        ('PendingExpiry', duels),
+        ('DuelWin', duels),
+        ('FinishedDuel', duels),
+        ('RecentDuel', duels),
+        ('OngoingDuelLine', duels),
+        ('Duelist', duels),
+        ('OfficialDuelResult', duels),
         ('DEFAULT_VC_RATING', rated_vcs),
         ('RatedVC', rated_vcs),
         ('RatedVcLeave', rated_vcs),
         ('ResultsPost', rated_vcs),
         ('RatedVcBusyError', rated_vcs),
+        ('RatedVcRow', rated_vcs),
+        ('RatedVcMember', rated_vcs),
+        ('RatedVcResult', rated_vcs),
+        ('VcRatingPoint', rated_vcs),
+        ('ReminderSettings', reminders),
     ],
 )
 def test_their_types_are_where_they_were(name: str, home: Any) -> None:

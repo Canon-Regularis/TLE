@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, TypeVar
 
 import discord
 from discord.ext import commands
@@ -16,7 +16,10 @@ Page = tuple[str | None, discord.Embed | None]
 NOT_YOUR_PAGES = 'Only the person who asked can turn these pages.'
 
 
-def chunkify(sequence: Sequence[Any], chunk_size: int) -> list[Sequence[Any]]:
+_T = TypeVar('_T')
+
+
+def chunkify(sequence: Sequence[_T], chunk_size: int) -> list[Sequence[_T]]:
     """Utility method to split a sequence into fixed size chunks."""
     return [sequence[i : i + chunk_size] for i in range(0, len(sequence), chunk_size)]
 

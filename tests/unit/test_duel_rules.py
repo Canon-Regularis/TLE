@@ -49,13 +49,13 @@ def test_the_first_duelist_of_a_change_scores(winner: Winner, score: float) -> N
         (Winner.CHALLENGER, 1),
         (Winner.CHALLENGEE, 0),
         (Winner.DRAW, 0.5),
-        # As stored: an int, and a duel with no winner counts as a draw.
+        # As stored: an int.
         (1, 1),
         (2, 0),
-        (None, 0.5),
+        (0, 0.5),
     ],
 )
-def test_the_challenger_scores(winner: object, score: float) -> None:
+def test_the_challenger_scores(winner: int, score: float) -> None:
     assert rules.challenger_score(winner) == score
 
 

@@ -299,16 +299,16 @@ class TestCfUsersForGuild:
         await user_db.handles.set_handle(1, 1001, 'tourist')
         await user_db.handles.cache_cf_user(cached('Tourist', 3800))
 
-        [(user_id, user)] = await user_db.handles.get_cf_users_for_guild(1001)
+        [user] = await user_db.handles.get_cf_users_for_guild(1001)
 
-        assert (user_id, user.handle, user.rating) == (1, 'Tourist', 3800)
+        assert (user.user_id, user.handle, user.rating) == (1, 'Tourist', 3800)
 
     async def test_a_member_without_a_cached_account_keeps_their_handle(self, user_db):
         await user_db.handles.set_handle(1, 1001, 'tourist')
 
-        [(user_id, user)] = await user_db.handles.get_cf_users_for_guild(1001)
+        [user] = await user_db.handles.get_cf_users_for_guild(1001)
 
-        assert (user_id, user.handle, user.rating, user.country) == (
+        assert (user.user_id, user.handle, user.rating, user.country) == (
             1,
             'tourist',
             None,
@@ -324,9 +324,9 @@ class TestCfUsersForGuild:
         for account in accounts if order == 'exact first' else accounts[::-1]:
             await user_db.handles.cache_cf_user(account)
 
-        [(user_id, user)] = await user_db.handles.get_cf_users_for_guild(1001)
+        [user] = await user_db.handles.get_cf_users_for_guild(1001)
 
-        assert (user_id, user.handle, user.rating) == (1, 'Tourist', 3800)
+        assert (user.user_id, user.handle, user.rating) == (1, 'Tourist', 3800)
 
     async def test_only_the_server_s_active_members(self, user_db):
         await user_db.handles.set_handle(1, 1001, 'alice')
@@ -336,7 +336,7 @@ class TestCfUsersForGuild:
 
         users = await user_db.handles.get_cf_users_for_guild(1001)
 
-        assert [(user_id, user.handle) for user_id, user in users] == [(1, 'alice')]
+        assert [(user.user_id, user.handle) for user in users] == [(1, 'alice')]
 
 
 class TestCfUserCache:
@@ -536,8 +536,7 @@ class TestChallenge:
         await user_db.gitgud.new_challenge(
             3001, 3000.0, make_problem(name='Open'), 70, guild_id=None, handle=None
         )
-        rows = await user_db.gitgud.howgud(3001)
-        assert [row.rating_delta for row in rows] == [100]
+        assert await user_db.gitgud.howgud(3001) == [100]
 
     async def test_gitlog_lists_the_newest_first(self, user_db, make_problem):
         await self._finish(user_db, make_problem, 'Old', 1000.0, 100)
@@ -553,12 +552,10 @@ class TestChallenge:
 class TestDuel:
     async def test_register_and_is_duelist(self, user_db):
         await user_db.duels.register_duelist(1)
-        result = await user_db.duels.is_duelist(1)
-        assert result is not None
+        assert await user_db.duels.is_duelist(1) is True
 
     async def test_is_not_duelist(self, user_db):
-        result = await user_db.duels.is_duelist(999)
-        assert result is None
+        assert await user_db.duels.is_duelist(999) is False
 
     async def test_a_challenge_expires_after_its_time(self, user_db, make_problem):
         prob = make_problem(name='Duel Problem', contestId=1, index='A')
@@ -1112,8 +1109,8 @@ class TestDuelLookups:
         await self._declined(user_db, make_problem, 1, 2, name='Declined')
         await self._declined(user_db, make_problem, 2, 1, name='DeclinedByMe')
         await self._duel(user_db, make_problem, 1, 2, name='Pending')
-        rows = await user_db.duels.get_duel_problem_names(1)
-        assert sorted(row.problem_name for row in rows) == ['Done', 'Invalid']
+        names = await user_db.duels.get_duel_problem_names(1)
+        assert sorted(names) == ['Done', 'Invalid']
 
     async def test_a_members_counts(self, user_db, make_problem):
         # Member 1 won once as challenger and once as challengee, lost twice

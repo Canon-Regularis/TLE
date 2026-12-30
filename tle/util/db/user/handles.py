@@ -5,7 +5,7 @@ the Codeforces accounts cached for them.
 import dataclasses
 import sqlite3
 from collections.abc import Collection, Iterable
-from typing import Any
+from typing import Any, NamedTuple
 
 from tle.util import codeforces_api as cf
 from tle.util.db.user._base import Repository, UserDbError
@@ -53,6 +53,20 @@ class StatusChange:
     active: int
 
 
+class MemberAccount(NamedTuple):
+    """A server member's linked handle, and what the cache holds of its account.
+
+    A member whose account isn't cached has their handle alone: no country and
+    no rating.
+    """
+
+    user_id: int
+    handle: str
+    country: str | None
+    rating: int | None
+    maxRating: int | None
+
+
 _CF_USER_UPSERT = """
     INSERT INTO cf_user_cache
     (
@@ -77,15 +91,15 @@ _CF_USER_UPSERT = """
 
 
 class HandleRepo(Repository):
-    async def cache_cf_user(self, user: Any) -> int:
+    async def cache_cf_user(self, user: cf.User) -> int:
         result = await self.database.execute(_CF_USER_UPSERT, user)
         return result.rowcount
 
-    async def cache_cf_users(self, users: Iterable[Any]) -> int:
+    async def cache_cf_users(self, users: Iterable[cf.User]) -> int:
         """Cache each of ``users``, in one statement; the rows changed."""
         return await self.database.executemany(_CF_USER_UPSERT, users)
 
-    async def fetch_cf_user(self, handle: str) -> Any:
+    async def fetch_cf_user(self, handle: str) -> cf.User | None:
         query = """
             SELECT
                 handle, first_name, last_name, country, city, organization,
@@ -94,8 +108,8 @@ class HandleRepo(Repository):
             FROM cf_user_cache
             WHERE UPPER(handle) = UPPER(?)
         """
-        user = await self.database.fetchone(query, (handle,))
-        return cf.fix_urls(cf.User._make(user)) if user else None
+        row = await self.database.fetchone(query, (handle,))
+        return None if row is None else cf.fix_urls(_cached_user(row))
 
     async def set_handle(self, user_id: int, guild_id: int, handle: str) -> int:
         """Link ``handle`` to the member, in place of any handle they had.
@@ -200,9 +214,9 @@ class HandleRepo(Repository):
         query = 'SELECT handle FROM user_handle WHERE user_id = ?'
         return [row.handle for row in await self.database.fetchall(query, (user_id,))]
 
-    async def get_cf_users_for_guild(self, guild_id: int) -> list[Any]:
-        """(member id, Codeforces account) of each active member of the server
-        with a handle, from the cache.
+    async def get_cf_users_for_guild(self, guild_id: int) -> list[MemberAccount]:
+        """Each active member of the server with a handle, and their account
+        from the cache.
 
         The account is found whatever the handle's case, the exact case first.
         A member whose account isn't cached comes with their handle alone, and
@@ -219,16 +233,19 @@ class HandleRepo(Repository):
             ON UPPER(c.handle) = UPPER(u.handle)
             WHERE u.guild_id = ? AND u.active = 1
         """
-        found: dict[int, cf.User] = {}
+        found: dict[int, MemberAccount] = {}
         for row in await self.database.fetchall(query, (guild_id,)):
             user_id = row.user_id
             if user_id in found and row.handle != row.stored:
                 continue  # a row of another case; the exact one wins
-            user = cf.User._make(row[2:])
-            if user.handle is None:  # not cached
-                user = user._replace(handle=row.stored)
-            found[user_id] = user
-        return list(found.items())
+            found[user_id] = MemberAccount(
+                user_id=user_id,
+                handle=row.stored if row.handle is None else row.handle,
+                country=row.country,
+                rating=row.rating,
+                maxRating=row.maxRating,
+            )
+        return list(found.values())
 
     async def update_status(self, guild_id: int, active_ids: list[int]) -> int:
         placeholders = ', '.join(['?'] * len(active_ids))
@@ -282,3 +299,22 @@ class HandleRepo(Repository):
             deactivated=len(to_deactivate),
             active=len(active) - len(to_deactivate) + len(to_activate),
         )
+
+
+def _cached_user(row: Any) -> cf.User:
+    """A Codeforces account from the columns of cf_user_cache, by name."""
+    return cf.User(
+        handle=row.handle,
+        firstName=row.first_name,
+        lastName=row.last_name,
+        country=row.country,
+        city=row.city,
+        organization=row.organization,
+        contribution=row.contribution,
+        rating=row.rating,
+        maxRating=row.maxRating,
+        lastOnlineTimeSeconds=row.last_online_time,
+        registrationTimeSeconds=row.registration_time,
+        friendOfCount=row.friend_of_count,
+        titlePhoto=row.title_photo,
+    )

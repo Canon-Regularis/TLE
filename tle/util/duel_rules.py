@@ -129,8 +129,8 @@ def pick_index(count: int, randrange: Callable[[int], int]) -> int:
 def first_solve_time(
     submissions: Iterable[cf.Submission],
     *,
-    contest_id: object,
-    index: object,
+    contest_id: int | None,
+    index: str | None,
     start_time: float,
 ) -> SolveTime:
     """When the duel's problem was solved, from one duelist's submissions:
@@ -197,7 +197,7 @@ def score_for(winner: Winner) -> float:
     return 0.5 if winner is Winner.DRAW else 1
 
 
-def challenger_score(winner: object) -> float:
+def challenger_score(winner: int) -> float:
     """The challenger's score in a duel that ``winner`` won, as stored: an
     int, which is a draw unless it names a duelist.
     """
