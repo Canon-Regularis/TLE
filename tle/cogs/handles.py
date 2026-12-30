@@ -1243,7 +1243,10 @@ class Handles(commands.Cog):
         handle = await self.bot.user_db.handles.get_handle(member.id, ctx.guild.id)
         if not handle:
             raise HandleCogError(f"{member.mention} hasn't linked a Codeforces handle.")
-        user = await self.bot.user_db.handles.fetch_cf_user(handle)
+        # Codeforces may take longer than the 3 seconds a slash command has
+        # to answer, if the account isn't stored: typing defers the answer.
+        async with ctx.typing():
+            user = await cf_common.linked_account(self.bot.user_db, handle)
         embed = _make_profile_embed(member, user, mode='get')
         await ctx.send(embed=embed)
 
@@ -1268,7 +1271,10 @@ class Handles(commands.Cog):
                 f'{markdown.code(handle)} was linked by someone who has left this '
                 'server.'
             )
-        user = await self.bot.user_db.handles.fetch_cf_user(handle)
+        # Codeforces may take longer than the 3 seconds a slash command has
+        # to answer, if the account isn't stored: typing defers the answer.
+        async with ctx.typing():
+            user = await cf_common.linked_account(self.bot.user_db, handle)
         embed = _make_profile_embed(member, user, mode='get')
         await ctx.send(embed=embed)
 
@@ -1522,10 +1528,10 @@ class Handles(commands.Cog):
         country_list = [country.title() for country in countries if country]
         res = await self.bot.user_db.handles.get_cf_users_for_guild(ctx.guild.id)
         users = [
-            (member, cf_user.handle, cf_user.rating)
-            for user_id, cf_user in res
-            if not country_list or cf_user.country in country_list
-            if (member := ctx.guild.get_member(user_id)) is not None
+            (member, account.handle, account.rating)
+            for account in res
+            if not country_list or account.country in country_list
+            if (member := ctx.guild.get_member(account.user_id)) is not None
         ]
         if not users:
             if country_list:

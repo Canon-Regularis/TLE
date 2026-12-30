@@ -208,8 +208,8 @@ class TestGimme:
         # Mock cf.user.status — return no solved submissions
         mock_cf.user.status = AsyncMock(return_value=[])
 
-        # Need to rebind fetch_cf_user since we need the handle
-        bot.user_db.handles.fetch_cf_user = AsyncMock(
+        # The account of the linked handle, as cf_common gives it.
+        mock_cf_common.linked_account = AsyncMock(
             return_value=_make_user(handle='tourist', rating=3000)
         )
 
@@ -233,7 +233,7 @@ class TestGimme:
 
         mock_cf.user.status = AsyncMock(return_value=[])
 
-        bot.user_db.handles.fetch_cf_user = AsyncMock(
+        mock_cf_common.linked_account = AsyncMock(
             return_value=_make_user(handle='tourist', rating=9999)
         )
 

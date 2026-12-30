@@ -1,10 +1,9 @@
 """Gitgud: the challenges each member was given, and their scores."""
 
-from collections import namedtuple
 from enum import IntEnum
-from typing import Any
+from typing import Any, NamedTuple
 
-from tle.util.db.user._base import Repository, _expect_one
+from tle.util.db.user._base import Repository, _expect_one, row_as
 
 
 class Gitgud(IntEnum):
@@ -14,14 +13,44 @@ class Gitgud(IntEnum):
     FORCED_NOGUD = 3
 
 
-# A member's open gitgud challenge. ``guild_id`` is the server it was given
-# in and ``handle`` the one it is judged with; both None for one given before
-# migration 8. ``p_index`` is the problem's index, as text: its column is one
-# of numbers, so an index such as 1 would come back as a number.
-ActiveChallenge = namedtuple(
-    'ActiveChallenge',
-    'id issue_time problem_name contest_id p_index rating_delta guild_id handle',
-)
+class ActiveChallenge(NamedTuple):
+    """A member's open gitgud challenge. ``guild_id`` is the server it was
+    given in and ``handle`` the one it is judged with; both None for one given
+    before migration 8. ``p_index`` is the problem's index, as text: its
+    column is one of numbers, so an index such as 1 would come back as a
+    number.
+    """
+
+    id: int
+    issue_time: float
+    problem_name: str
+    contest_id: int
+    p_index: str
+    rating_delta: int
+    guild_id: int | None
+    handle: str | None
+
+
+class Gudgitter(NamedTuple):
+    """A member who was ever given a challenge, and their score."""
+
+    user_id: int
+    score: int
+
+
+class GitlogEntry(NamedTuple):
+    """A challenge, as the member's gitlog lists it. ``finish_time`` is None
+    while it is open or after it was skipped; ``status`` is a ``Gitgud``.
+    ``p_index`` is as in ``ActiveChallenge``.
+    """
+
+    issue_time: float
+    finish_time: float | None
+    problem_name: str
+    contest_id: int
+    p_index: str
+    rating_delta: int
+    status: int
 
 
 class GitgudRepo(Repository):
@@ -84,11 +113,11 @@ class GitgudRepo(Repository):
             )
             return 1
 
-    async def check_challenge(self, user_id: int) -> Any:
+    async def check_challenge(self, user_id: int) -> ActiveChallenge | None:
         async with self.transaction():  # both reads see the same data
             return await self._check_challenge(user_id)
 
-    async def _check_challenge(self, user_id: int) -> Any:
+    async def _check_challenge(self, user_id: int) -> ActiveChallenge | None:
         """The member's open challenge, or None: (id, issue_time, problem_name,
         contest_id, p_index, rating_delta, guild_id, handle), by name too. The
         server and handle are None for one given before migration 8.
@@ -100,10 +129,9 @@ class GitgudRepo(Repository):
             FROM user_challenge
             WHERE user_id = ?
         """
-        res = await self.database.fetchone(query1, (user_id,))
-        if res is None:
+        active = await self.database.fetchone(query1, (user_id,))
+        if active is None:
             return None
-        c_id, issue_time = res
         query2 = """
             SELECT
                 problem_name,
@@ -115,36 +143,34 @@ class GitgudRepo(Repository):
             FROM challenge
             WHERE id = ?
         """
-        res = await self.database.fetchone(query2, (c_id,))
-        if res is None:
+        row = await self.database.fetchone(query2, (active.active_challenge_id,))
+        if row is None:
             return None
-        name, contest_id, index, delta, guild_id, handle = res
-        return ActiveChallenge(
-            c_id,
-            issue_time,
-            name,
-            contest_id,
-            None if index is None else str(index),
-            delta,
-            guild_id,
-            handle,
+        return row_as(
+            ActiveChallenge,
+            row,
+            id=active.active_challenge_id,
+            issue_time=active.issue_time,
+            p_index=str(row.p_index),
         )
 
-    async def get_gudgitters(self) -> list[Any]:
+    async def get_gudgitters(self) -> list[Gudgitter]:
         query = """
             SELECT
                 user_id,
                 score
             FROM user_challenge
         """
-        return await self.database.fetchall(query)
+        return [row_as(Gudgitter, row) for row in await self.database.fetchall(query)]
 
-    async def howgud(self, user_id: int) -> list[Any]:
+    async def howgud(self, user_id: int) -> list[int]:
+        """The rating delta of each challenge the member completed."""
         query = """
             SELECT rating_delta FROM challenge
             WHERE user_id = ? AND finish_time IS NOT NULL
         """
-        return await self.database.fetchall(query, (user_id,))
+        rows = await self.database.fetchall(query, (user_id,))
+        return [row.rating_delta for row in rows]
 
     async def get_noguds(self, user_id: int) -> set[str]:
         query = """
@@ -156,7 +182,7 @@ class GitgudRepo(Repository):
             for (name,) in await self.database.fetchall(query, (user_id, Gitgud.NOGUD))
         }
 
-    async def gitlog(self, user_id: int) -> list[Any]:
+    async def gitlog(self, user_id: int) -> list[GitlogEntry]:
         query = """
             SELECT
                 issue_time,
@@ -170,7 +196,8 @@ class GitgudRepo(Repository):
             WHERE user_id = ? AND status != ?
             ORDER BY issue_time DESC
         """
-        return await self.database.fetchall(query, (user_id, Gitgud.FORCED_NOGUD))
+        rows = await self.database.fetchall(query, (user_id, Gitgud.FORCED_NOGUD))
+        return [row_as(GitlogEntry, row, p_index=str(row.p_index)) for row in rows]
 
     async def complete_challenge(
         self, user_id: int, challenge_id: int, finish_time: float, delta: int

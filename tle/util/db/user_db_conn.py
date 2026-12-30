@@ -15,20 +15,35 @@ from tle.util.db.user.access_settings import AccessSettingsRepo
 from tle.util.db.user.bot_roles import BotRoleRepo
 from tle.util.db.user.duels import (
     DUEL_EXPIRY_TIME as DUEL_EXPIRY_TIME,
+    ChallengeReceived as ChallengeReceived,
+    ChallengeSent as ChallengeSent,
+    DrawableDuel as DrawableDuel,
     Duel as Duel,
     DuelRepo,
     DuelType as DuelType,
+    DuelWin as DuelWin,
+    Duelist as Duelist,
     DuelistBusyError as DuelistBusyError,
+    FinishedDuel as FinishedDuel,
+    OfficialDuelResult as OfficialDuelResult,
+    OngoingDuel as OngoingDuel,
+    OngoingDuelLine as OngoingDuelLine,
+    PendingChallenge as PendingChallenge,
+    PendingExpiry as PendingExpiry,
+    RecentDuel as RecentDuel,
     Winner as Winner,
 )
 from tle.util.db.user.gitgud import (
     ActiveChallenge as ActiveChallenge,
     Gitgud as Gitgud,
     GitgudRepo,
+    GitlogEntry as GitlogEntry,
+    Gudgitter as Gudgitter,
 )
 from tle.util.db.user.handles import (
     MASS_INACTIVE_MIN as MASS_INACTIVE_MIN,
     HandleRepo,
+    MemberAccount as MemberAccount,
     StatusChange as StatusChange,
     TooManyInactiveError as TooManyInactiveError,
     UniqueConstraintFailed as UniqueConstraintFailed,
@@ -40,8 +55,12 @@ from tle.util.db.user.rated_vcs import (
     RatedVC as RatedVC,
     RatedVcBusyError as RatedVcBusyError,
     RatedVcLeave as RatedVcLeave,
+    RatedVcMember as RatedVcMember,
     RatedVcRepo,
+    RatedVcResult as RatedVcResult,
+    RatedVcRow as RatedVcRow,
     ResultsPost as ResultsPost,
+    VcRatingPoint as VcRatingPoint,
 )
 from tle.util.db.user.referrals import (
     REFERRAL_WINDOW as REFERRAL_WINDOW,
@@ -49,7 +68,10 @@ from tle.util.db.user.referrals import (
     ReferralClaim as ReferralClaim,
     ReferralRepo,
 )
-from tle.util.db.user.reminders import ReminderRepo
+from tle.util.db.user.reminders import (
+    ReminderRepo,
+    ReminderSettings as ReminderSettings,
+)
 from tle.util.db.user.starboard import StarboardRepo
 
 

@@ -4,10 +4,10 @@ duelist's rating."""
 import sqlite3
 import time
 from enum import IntEnum
-from typing import Any
+from typing import Any, NamedTuple
 
 from tle.util.db import user_migrations
-from tle.util.db.user._base import Repository, UserDbError
+from tle.util.db.user._base import Repository, UserDbError, index_text, row_as
 
 # How long a challenge to a duel waits to be accepted, in seconds.
 DUEL_EXPIRY_TIME = 5 * 60
@@ -42,19 +42,159 @@ class DuelistBusyError(UserDbError):
         self.user_id = user_id
 
 
+# The rows of the duel table that DuelRepo reads, by what each query
+# selects. A duel the bot stores always has its problem's name, and an
+# ongoing or complete one its type and start time, a complete one also its
+# finish time and winner: the fields below take those as given, though the
+# columns allow NULL. ``p_index`` is the problem's index, as text (see
+# ``index_text``).
+
+
+class PendingChallenge(NamedTuple):
+    """A challenge waiting to be accepted. ``guild_id`` is None for one from
+    before migration 8; migration 4 gave every pending challenge an expiry.
+    """
+
+    id: int
+    challenger: int
+    problem_name: str
+    contest_id: int | None
+    p_index: str | None
+    expires_at: float
+    guild_id: int | None
+
+
+class ChallengeReceived(NamedTuple):
+    """A pending challenge, as the member challenged sees it."""
+
+    id: int
+    challenger: int
+
+
+class ChallengeSent(NamedTuple):
+    """A pending challenge, as the challenger sees it."""
+
+    id: int
+    challengee: int
+
+
+class DrawableDuel(NamedTuple):
+    """An ongoing duel, as a draw is offered or accepted in it."""
+
+    id: int
+    challenger: int
+    challengee: int
+    start_time: float
+    type: DuelType
+    draw_offered_by: int | None
+    guild_id: int | None
+
+
+class OngoingDuel(NamedTuple):
+    """An ongoing duel, as it is completed or invalidated. Its handles are
+    None for a duel from before migration 8.
+    """
+
+    id: int
+    challenger: int
+    challengee: int
+    start_time: float
+    problem_name: str
+    contest_id: int | None
+    p_index: str | None
+    type: DuelType
+    guild_id: int | None
+    challenger_handle: str | None
+    challengee_handle: str | None
+
+
+class PendingExpiry(NamedTuple):
+    """When a pending challenge expires."""
+
+    id: int
+    expires_at: float
+
+
+class DuelWin(NamedTuple):
+    """A complete duel that a member won."""
+
+    start_time: float
+    finish_time: float
+    problem_name: str
+    challenger: int
+    challengee: int
+    contest_id: int | None
+    p_index: str | None
+
+
+class FinishedDuel(NamedTuple):
+    """A complete duel. ``winner`` is a ``Winner``."""
+
+    id: int
+    start_time: float
+    finish_time: float
+    problem_name: str
+    challenger: int
+    challengee: int
+    winner: int
+    contest_id: int | None
+    p_index: str | None
+
+
+class RecentDuel(NamedTuple):
+    """A complete duel, without its problem's contest and index."""
+
+    id: int
+    start_time: float
+    finish_time: float
+    problem_name: str
+    challenger: int
+    challengee: int
+    winner: int
+
+
+class OngoingDuelLine(NamedTuple):
+    """An ongoing duel, as ``;duel ongoing`` lists it."""
+
+    start_time: float
+    problem_name: str
+    challenger: int
+    challengee: int
+    contest_id: int | None
+    p_index: str | None
+
+
+class Duelist(NamedTuple):
+    user_id: int
+    rating: int
+
+
+class OfficialDuelResult(NamedTuple):
+    """A complete official duel. ``winner`` is a ``Winner``."""
+
+    challenger: int
+    challengee: int
+    winner: int
+    finish_time: float
+
+
 class DuelRepo(Repository):
-    async def check_duel_challenge(self, userid: int) -> Any:
+    async def check_duel_challenge(self, userid: int) -> int | None:
+        """The id of the pending or ongoing duel ``userid`` is in; None if
+        they are in none.
+        """
         query = """
             SELECT id FROM duel
             WHERE
                 (challengee = ? OR challenger = ?)
                 AND (status == ? OR status == ?)
         """
-        return await self.database.fetchone(
+        row = await self.database.fetchone(
             query, (userid, userid, Duel.ONGOING, Duel.PENDING)
         )
+        return None if row is None else int(row.id)
 
-    async def check_duel_accept(self, challengee: int) -> Any:
+    async def check_duel_accept(self, challengee: int) -> PendingChallenge | None:
         query = """
             SELECT
                 id, challenger, problem_name, contest_id, p_index, expires_at,
@@ -62,23 +202,28 @@ class DuelRepo(Repository):
             FROM duel
             WHERE challengee = ? AND status == ?
         """
-        return await self.database.fetchone(query, (challengee, Duel.PENDING))
+        row = await self.database.fetchone(query, (challengee, Duel.PENDING))
+        if row is None:
+            return None
+        return row_as(PendingChallenge, row, p_index=index_text(row.p_index))
 
-    async def check_duel_decline(self, challengee: int) -> Any:
+    async def check_duel_decline(self, challengee: int) -> ChallengeReceived | None:
         query = """
             SELECT id, challenger FROM duel
             WHERE challengee = ? AND status == ?
         """
-        return await self.database.fetchone(query, (challengee, Duel.PENDING))
+        row = await self.database.fetchone(query, (challengee, Duel.PENDING))
+        return None if row is None else row_as(ChallengeReceived, row)
 
-    async def check_duel_withdraw(self, challenger: int) -> Any:
+    async def check_duel_withdraw(self, challenger: int) -> ChallengeSent | None:
         query = """
             SELECT id, challengee FROM duel
             WHERE challenger = ? AND status == ?
         """
-        return await self.database.fetchone(query, (challenger, Duel.PENDING))
+        row = await self.database.fetchone(query, (challenger, Duel.PENDING))
+        return None if row is None else row_as(ChallengeSent, row)
 
-    async def check_duel_draw(self, userid: int) -> Any:
+    async def check_duel_draw(self, userid: int) -> DrawableDuel | None:
         query = """
             SELECT
                 id, challenger, challengee, start_time, type, draw_offered_by,
@@ -86,9 +231,12 @@ class DuelRepo(Repository):
             FROM duel
             WHERE (challenger = ? OR challengee = ?) AND status == ?
         """
-        return await self.database.fetchone(query, (userid, userid, Duel.ONGOING))
+        row = await self.database.fetchone(query, (userid, userid, Duel.ONGOING))
+        if row is None:
+            return None
+        return row_as(DrawableDuel, row, type=DuelType(row.type))
 
-    async def check_duel_complete(self, userid: int) -> Any:
+    async def check_duel_complete(self, userid: int) -> OngoingDuel | None:
         query = """
             SELECT
                 id, challenger, challengee, start_time, problem_name,
@@ -97,7 +245,15 @@ class DuelRepo(Repository):
             FROM duel
             WHERE (challenger = ? OR challengee = ?) AND status == ?
         """
-        return await self.database.fetchone(query, (userid, userid, Duel.ONGOING))
+        row = await self.database.fetchone(query, (userid, userid, Duel.ONGOING))
+        if row is None:
+            return None
+        return row_as(
+            OngoingDuel,
+            row,
+            p_index=index_text(row.p_index),
+            type=DuelType(row.type),
+        )
 
     async def create_duel(
         self,
@@ -148,18 +304,20 @@ class DuelRepo(Repository):
                 if user_migrations.DUEL_BUSY not in str(error):
                     raise
                 for user_id in (challenger, challengee):
-                    if await self.check_duel_challenge(user_id):
+                    if await self.check_duel_challenge(user_id) is not None:
                         raise DuelistBusyError(user_id) from error
                 raise
             assert result.lastrowid is not None
             return result.lastrowid
 
-    async def get_pending_duels(self) -> list[Any]:
+    async def get_pending_duels(self) -> list[PendingExpiry]:
         """Every pending challenge: (id, expires_at)."""
         # status = 0, as the index of pending duels (migration 4) says: SQLite
         # then reads that small index rather than the whole table.
         query = 'SELECT id, expires_at FROM duel WHERE status = 0'
-        return await self.database.fetchall(query)
+        return [
+            row_as(PendingExpiry, row) for row in await self.database.fetchall(query)
+        ]
 
     async def offer_draw(self, duelid: int, user_id: int) -> int:
         """Record that ``user_id`` offers a draw in ongoing duel ``duelid``;
@@ -266,7 +424,7 @@ class DuelRepo(Repository):
         result = await self.database.execute(query, (delta, userid))
         return result.rowcount
 
-    async def get_duel_wins(self, userid: int) -> list[Any]:
+    async def get_duel_wins(self, userid: int) -> list[DuelWin]:
         query = """
             SELECT
                 start_time, finish_time, problem_name, challenger, challengee,
@@ -277,11 +435,12 @@ class DuelRepo(Repository):
                 OR (challengee = ? AND winner == ?)
             ) AND status = ?
         """
-        return await self.database.fetchall(
+        rows = await self.database.fetchall(
             query, (userid, Winner.CHALLENGER, userid, Winner.CHALLENGEE, Duel.COMPLETE)
         )
+        return [row_as(DuelWin, row, p_index=index_text(row.p_index)) for row in rows]
 
-    async def get_duels(self, userid: int) -> list[Any]:
+    async def get_duels(self, userid: int) -> list[FinishedDuel]:
         query = """
             SELECT
                 id, start_time, finish_time, problem_name, challenger,
@@ -290,9 +449,10 @@ class DuelRepo(Repository):
             WHERE (challengee = ? OR challenger = ?) AND status == ?
             ORDER BY start_time DESC
         """
-        return await self.database.fetchall(query, (userid, userid, Duel.COMPLETE))
+        rows = await self.database.fetchall(query, (userid, userid, Duel.COMPLETE))
+        return [_finished(row) for row in rows]
 
-    async def get_duel_problem_names(self, userid: int) -> list[Any]:
+    async def get_duel_problem_names(self, userid: int) -> list[str]:
         query = """
             SELECT problem_name
             FROM duel
@@ -300,11 +460,12 @@ class DuelRepo(Repository):
                 (challengee = ? OR challenger = ?)
                 AND (status == ? OR status == ?)
         """
-        return await self.database.fetchall(
+        rows = await self.database.fetchall(
             query, (userid, userid, Duel.COMPLETE, Duel.INVALID)
         )
+        return [row.problem_name for row in rows]
 
-    async def get_pair_duels(self, userid1: int, userid2: int) -> list[Any]:
+    async def get_pair_duels(self, userid1: int, userid2: int) -> list[FinishedDuel]:
         query = """
             SELECT
                 id, start_time, finish_time, problem_name, challenger,
@@ -316,11 +477,12 @@ class DuelRepo(Repository):
             ) AND status == ?
             ORDER BY start_time DESC
         """
-        return await self.database.fetchall(
+        rows = await self.database.fetchall(
             query, (userid1, userid2, userid2, userid1, Duel.COMPLETE)
         )
+        return [_finished(row) for row in rows]
 
-    async def get_recent_duels(self) -> list[Any]:
+    async def get_recent_duels(self) -> list[RecentDuel]:
         query = """
             SELECT
                 id, start_time, finish_time, problem_name, challenger,
@@ -330,9 +492,10 @@ class DuelRepo(Repository):
             ORDER BY start_time DESC
             LIMIT 7
         """
-        return await self.database.fetchall(query, (Duel.COMPLETE,))
+        rows = await self.database.fetchall(query, (Duel.COMPLETE,))
+        return [row_as(RecentDuel, row) for row in rows]
 
-    async def get_ongoing_duels(self) -> list[Any]:
+    async def get_ongoing_duels(self) -> list[OngoingDuelLine]:
         query = """
             SELECT
                 start_time, problem_name, challenger, challengee, contest_id,
@@ -340,7 +503,11 @@ class DuelRepo(Repository):
             FROM duel
             WHERE status == ? ORDER BY start_time DESC
         """
-        return await self.database.fetchall(query, (Duel.ONGOING,))
+        rows = await self.database.fetchall(query, (Duel.ONGOING,))
+        return [
+            row_as(OngoingDuelLine, row, p_index=index_text(row.p_index))
+            for row in rows
+        ]
 
     async def get_num_duel_completed(self, userid: int) -> int:
         query = """
@@ -401,13 +568,13 @@ class DuelRepo(Repository):
         """
         return int((await self.database.fetchone(query, (userid,)))[0])
 
-    async def is_duelist(self, userid: int) -> Any:
+    async def is_duelist(self, userid: int) -> bool:
         query = """
             SELECT 1 AS x
             FROM duelist
             WHERE user_id = ?
         """
-        return await self.database.fetchone(query, (userid,))
+        return await self.database.fetchone(query, (userid,)) is not None
 
     async def register_duelist(self, userid: int) -> int:
         query = """
@@ -417,13 +584,13 @@ class DuelRepo(Repository):
         result = await self.database.execute(query, (userid,))
         return result.rowcount
 
-    async def get_duelists(self) -> list[Any]:
+    async def get_duelists(self) -> list[Duelist]:
         query = """
             SELECT user_id, rating
             FROM duelist
             ORDER BY rating DESC
         """
-        return await self.database.fetchall(query)
+        return [row_as(Duelist, row) for row in await self.database.fetchall(query)]
 
     async def get_ranked_duelists(
         self, guild_id: int
@@ -445,7 +612,7 @@ class DuelRepo(Repository):
         rows = await self.database.fetchall(query, (guild_id, Duel.COMPLETE))
         return [(row.user_id, row.rating, row.handle) for row in rows]
 
-    async def get_complete_official_duels(self) -> list[Any]:
+    async def get_complete_official_duels(self) -> list[OfficialDuelResult]:
         query = """
             SELECT challenger, challengee, winner, finish_time
             FROM duel
@@ -453,4 +620,9 @@ class DuelRepo(Repository):
                 status=? AND type=?
             ORDER BY finish_time ASC
         """
-        return await self.database.fetchall(query, (Duel.COMPLETE, DuelType.OFFICIAL))
+        rows = await self.database.fetchall(query, (Duel.COMPLETE, DuelType.OFFICIAL))
+        return [row_as(OfficialDuelResult, row) for row in rows]
+
+
+def _finished(row: Any) -> FinishedDuel:
+    return row_as(FinishedDuel, row, p_index=index_text(row.p_index))

@@ -3,9 +3,9 @@ members' ratings, and each server's channel for them."""
 
 from collections.abc import Collection, Mapping
 from enum import IntEnum
-from typing import Any, Literal, overload
+from typing import Literal, NamedTuple, overload
 
-from tle.util.db.user._base import Repository, UserDbError
+from tle.util.db.user._base import Repository, UserDbError, row_as
 
 DEFAULT_VC_RATING = 1500
 
@@ -50,6 +50,52 @@ _LATEST_VC_RATING = """
      WHERE r.user_id = u.user_id AND r.rating IS NOT NULL
      ORDER BY r.vc_id DESC LIMIT 1)
 """
+
+
+class RatedVcRow(NamedTuple):
+    """A rated vc, every column of rated_vcs. The bot always stores its start
+    and finish time. ``status`` is a ``RatedVC`` and ``results_post`` a
+    ``ResultsPost``, None while it runs. The bot always stores its server.
+    """
+
+    id: int
+    contest_id: int
+    start_time: float
+    finish_time: float
+    status: int
+    guild_id: int
+    results_post: int | None
+    standings_message_id: int | None
+    results_channel_id: int | None
+    results_parts: str | None
+
+
+class RatedVcMember(NamedTuple):
+    """A member of a rated vc, and when they left it after its first
+    standings, or None.
+    """
+
+    user_id: int
+    left_at: float | None
+
+
+class RatedVcResult(NamedTuple):
+    """A rated member's result: their handle in the vc's server (None if they
+    have none there), the rating it gave them, and their rating before it
+    (None before their first).
+    """
+
+    user_id: int
+    handle: str | None
+    new_rating: int
+    old_rating: int | None
+
+
+class VcRatingPoint(NamedTuple):
+    """The rating a rated vc gave a member."""
+
+    vc_id: int
+    rating: int
 
 
 class RatedVcRepo(Repository):
@@ -104,21 +150,23 @@ class RatedVcRepo(Repository):
             )
             return vc_id
 
-    async def get_rated_vc(self, vc_id: int) -> Any:
+    async def get_rated_vc(self, vc_id: int) -> RatedVcRow | None:
         query = 'SELECT * FROM rated_vcs WHERE id = ? '
-        return await self.database.fetchone(query, (vc_id,))
+        row = await self.database.fetchone(query, (vc_id,))
+        return None if row is None else row_as(RatedVcRow, row)
 
     async def get_ongoing_rated_vc_ids(self) -> list[int]:
         query = 'SELECT id FROM rated_vcs WHERE status = ? '
         vcs = await self.database.fetchall(query, (RatedVC.ONGOING,))
         return [vc.id for vc in vcs]
 
-    async def get_rated_vc_members(self, vc_id: int) -> list[Any]:
+    async def get_rated_vc_members(self, vc_id: int) -> list[RatedVcMember]:
         """Each member of rated vc ``vc_id``: their id, and when they left it
         after its first standings, or None.
         """
         query = 'SELECT user_id, left_at FROM rated_vc_users WHERE vc_id = ? '
-        return await self.database.fetchall(query, (vc_id,))
+        rows = await self.database.fetchall(query, (vc_id,))
+        return [row_as(RatedVcMember, row) for row in rows]
 
     async def get_rated_vc_user_ids(self, vc_id: int) -> list[int]:
         query = 'SELECT user_id FROM rated_vc_users WHERE vc_id = ? '
@@ -164,7 +212,7 @@ class RatedVcRepo(Repository):
         query = 'UPDATE rated_vcs SET standings_message_id = ? WHERE id = ?'
         await self.database.execute(query, (message_id, vc_id))
 
-    async def get_rated_vc_results(self, vc_id: int) -> list[Any]:
+    async def get_rated_vc_results(self, vc_id: int) -> list[RatedVcResult]:
         """Each rated member of rated vc ``vc_id``, by id: their handle in its
         server (None if they have none there), the rating it gave them, and
         their rating before it (None before their first).
@@ -188,7 +236,8 @@ class RatedVcRepo(Repository):
             WHERE u.vc_id = ? AND u.rating IS NOT NULL
             ORDER BY u.user_id
         """
-        return await self.database.fetchall(query, (vc_id,))
+        rows = await self.database.fetchall(query, (vc_id,))
+        return [row_as(RatedVcResult, row) for row in rows]
 
     async def update_vc_rating(self, vc_id: int, user_id: int, rating: int) -> None:
         query = """
@@ -320,8 +369,8 @@ class RatedVcRepo(Repository):
             return None
         return int(rating)
 
-    async def get_vc_rating_history(self, user_id: int) -> list[Any]:
-        """Return [vc_id, rating]."""
+    async def get_vc_rating_history(self, user_id: int) -> list[VcRatingPoint]:
+        """The rating each rated vc gave the member."""
         query = """
             SELECT
                 vc_id,
@@ -329,7 +378,8 @@ class RatedVcRepo(Repository):
             FROM rated_vc_users
             WHERE user_id = ? AND rating IS NOT NULL
         """
-        return await self.database.fetchall(query, (user_id,))
+        rows = await self.database.fetchall(query, (user_id,))
+        return [row_as(VcRatingPoint, row) for row in rows]
 
     async def set_rated_vc_channel(self, guild_id: int, channel_id: int) -> None:
         query = """
@@ -358,7 +408,7 @@ class RatedVcRepo(Repository):
         )
         return result.rowcount
 
-    async def get_ongoing_rated_vc_of(self, user_id: int) -> Any:
+    async def get_ongoing_rated_vc_of(self, user_id: int) -> RatedVcRow | None:
         """The ongoing rated vc the member is in, in any server, or None. A
         member is in one at most (see migration 3).
         """
@@ -366,7 +416,8 @@ class RatedVcRepo(Repository):
             SELECT v.* FROM rated_vc_users AS u JOIN rated_vcs AS v ON v.id = u.vc_id
             WHERE u.user_id = ? AND v.status = ?
         """
-        return await self.database.fetchone(query, (user_id, RatedVC.ONGOING))
+        row = await self.database.fetchone(query, (user_id, RatedVC.ONGOING))
+        return None if row is None else row_as(RatedVcRow, row)
 
     async def leave_rated_vc(
         self, vc_id: int, user_id: int, *, now: float

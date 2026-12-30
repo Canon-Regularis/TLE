@@ -6,7 +6,7 @@ on.
 from collections import namedtuple
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from discord.ext import commands
 
@@ -37,6 +37,27 @@ def namedtuple_factory(cursor: Any, row: tuple[Any, ...]) -> Any:
             raise ValueError(f'Column name {f!r} is not a valid identifier')
     Row = namedtuple('Row', fields)  # type: ignore[misc]  # its fields are known only at runtime
     return Row(*row)
+
+
+_T = TypeVar('_T')
+
+
+def row_as(kind: type[_T], row: Any, **converted: object) -> _T:
+    """``row``, a row of ``namedtuple_factory``, as a ``kind``, built field by
+    field by name, with the fields in ``converted`` replaced.
+
+    By name, so that a column renamed in a query, or one too many or too
+    few, fails as the row is built, rather than shifting the fields as
+    ``kind(*row)`` would.
+    """
+    return kind(**{**row._asdict(), **converted})
+
+
+def index_text(value: object) -> str | None:
+    """A problem's index as stored: ``p_index`` has INTEGER affinity, so an
+    index of digits alone comes back as an int.
+    """
+    return None if value is None else str(value)
 
 
 class _NamedRowDatabase(Database):

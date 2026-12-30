@@ -154,6 +154,29 @@ def _unpingable_text(role: discord.Role, channel: Any) -> str:
 _SENDABLE, _UNSENDABLE, _STOPPED = range(3)
 
 
+def _channel_and_role(
+    guild: discord.Guild, settings: db.ReminderSettings
+) -> tuple[Any, discord.Role | None]:
+    """The channel and role of ``guild``'s reminder ``settings``, each None if
+    it is gone, or if a row kept from before migration 11 has none.
+    """
+    channel = (
+        None if settings.channel_id is None else guild.get_channel(settings.channel_id)
+    )
+    role = None if settings.role_id is None else guild.get_role(settings.role_id)
+    return channel, role
+
+
+def _before_minutes(settings: db.ReminderSettings) -> list[int]:
+    """How many minutes before a contest each reminder comes; none if a row
+    kept from before migration 11 has no times.
+    """
+    if settings.before is None:
+        return []
+    minutes: list[int] = json.loads(settings.before)
+    return minutes
+
+
 def _reminder_problems(
     guild: discord.Guild, channel: Any, role: discord.Role | None
 ) -> tuple[list[str], int]:
@@ -308,8 +331,8 @@ class Reminders(commands.Cog):
                 )
         wanted: dict[_ReminderKey, list[Any]] = {}
         if settings is not None and self.start_time_map:
-            channel_id, role_id = settings[0], settings[1]
-            before = json.loads(settings[2])
+            channel_id, role_id = settings.channel_id, settings.role_id
+            before = _before_minutes(settings)
             guild = self.bot.get_guild(guild_id)
             if guild is None or guild.unavailable:
                 # Such as a server unavailable as the bot reconnects: the
@@ -318,11 +341,11 @@ class Reminders(commands.Cog):
                     f"Reminders of guild {guild_id} kept: the server can't be seen now."
                 )
                 return
-            channel = guild.get_channel(channel_id)
-            role = guild.get_role(role_id)
+            channel, role = _channel_and_role(guild, settings)
             problems, level = _reminder_problems(guild, channel, role)
             self._report_reminder_problems(guild, problems)
-            if level != _STOPPED:
+            # Not stopped: both were found, so neither id is None.
+            if level != _STOPPED and channel_id is not None and role_id is not None:
                 for start_time, contests in self.start_time_map.items():
                     ids = tuple(contest.id for contest in contests)
                     for before_mins in before:
@@ -597,9 +620,8 @@ class Reminders(commands.Cog):
         if settings is None:
             await ctx.send(embed=discord_common.embed_neutral(NO_REMINDERS_TEXT))
             return
-        channel_id, role_id, before = settings
-        before = json.loads(before)
-        channel, role = ctx.guild.get_channel(channel_id), ctx.guild.get_role(role_id)
+        before = _before_minutes(settings)
+        channel, role = _channel_and_role(ctx.guild, settings)
         if channel is None:
             raise ContestCogError(REMINDER_CHANNEL_GONE_TEXT)
         if role is None:
@@ -625,8 +647,7 @@ class Reminders(commands.Cog):
         settings = await self.bot.user_db.reminders.get_reminder_settings(guild.id)
         if settings is None:
             raise ContestCogError(NO_REMINDERS_TEXT)
-        _, role_id, _ = settings
-        role = guild.get_role(role_id)
+        _, role = _channel_and_role(guild, settings)
         if role is None:
             raise ContestCogError(REMINDER_ROLE_GONE_TEXT)
         return role

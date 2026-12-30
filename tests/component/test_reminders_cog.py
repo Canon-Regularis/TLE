@@ -54,6 +54,8 @@ from tle.access.service import AccessService
 from tle.cogs import reminders
 from tle.cogs.reminders import (
     NO_REMINDERS_TEXT,
+    REMINDER_CHANNEL_GONE_TEXT,
+    REMINDER_ROLE_GONE_TEXT,
     UNASSIGNABLE_REMINDER_ROLE_TEXT,
     UNSUITABLE_REMINDER_ROLE_TEXT,
     Reminders,
@@ -318,6 +320,25 @@ async def test_remind_here_refuses_a_role_the_bot_must_not_hand_out(
     assert str(refused.value) == UNSUITABLE_REMINDER_ROLE_TEXT.format(problem=problem)
     assert await user_db.reminders.get_reminder_settings(GUILD_ID) is None
     ctx.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ('command', 'answer'),
+    [('settings', REMINDER_CHANNEL_GONE_TEXT), ('on', REMINDER_ROLE_GONE_TEXT)],
+)
+async def test_settings_kept_from_before_migration_11_without_values_read_as_gone(
+    cog: Reminders, user_db: UserDbConn, guild: MagicMock, command: str, answer: str
+) -> None:
+    # Migration 11 keeps such a row; its channel, role and times are NULL.
+    await user_db.database.execute(
+        'INSERT INTO reminder (guild_id) VALUES (?)', (GUILD_ID,)
+    )
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    with pytest.raises(ContestCogError) as refused:
+        await getattr(type(cog), command).callback(cog, ctx)
+
+    assert str(refused.value) == answer
 
 
 async def test_remind_on_gives_you_the_reminder_role(

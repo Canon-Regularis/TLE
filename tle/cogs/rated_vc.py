@@ -309,7 +309,7 @@ class RatedVc(commands.Cog):
 
     def _make_vc_standings_embeds(
         self,
-        vc: Any,
+        vc: db.RatedVcRow,
         ranklist: Any,
         handles: list[str],
         *,
@@ -372,7 +372,7 @@ class RatedVc(commands.Cog):
         return embeds
 
     async def _show_vc_standings(
-        self, vc: Any, channel: Any, embeds: list[discord.Embed]
+        self, vc: db.RatedVcRow, channel: Any, embeds: list[discord.Embed]
     ) -> None:
         """Show ``embeds`` in the standings message of the rated virtual contest
         ``vc``: the one posted before, edited, or else a new one.
@@ -658,13 +658,21 @@ class RatedVc(commands.Cog):
             await self._remove_vc_standings(vc_id)
         return RATED_VC_LEFT_TEXT
 
+    async def _stored_vc(self, vc_id: int) -> db.RatedVcRow:
+        """Rated virtual contest ``vc_id``, an id read from the database: the
+        bot never deletes a rated virtual contest.
+        """
+        vc = await self.bot.user_db.rated_vcs.get_rated_vc(vc_id)
+        assert vc is not None, f'Rated virtual contest {vc_id} is gone'
+        return vc
+
     async def _remove_vc_standings(self, vc_id: int) -> None:
         """Delete the standings message of the rated virtual contest ``vc_id``,
         which ended with nobody in it, so that no stale standings stay. Its
         members all left before its first standings, but a watch may have
         posted them meanwhile.
         """
-        vc = await self.bot.user_db.rated_vcs.get_rated_vc(vc_id)
+        vc = await self._stored_vc(vc_id)
         if vc.standings_message_id is None:
             return
         channel_id = await self.bot.user_db.rated_vcs.get_rated_vc_channel(vc.guild_id)
@@ -778,7 +786,7 @@ class RatedVc(commands.Cog):
         )
 
     async def _make_vc_results_parts(
-        self, vc: Any, guild: discord.Guild, rows: Sequence[Any]
+        self, vc: db.RatedVcRow, guild: discord.Guild, rows: Sequence[db.RatedVcResult]
     ) -> list[list[discord.Embed]]:
         """The results of the rated virtual contest ``vc``, from ``rows`` of
         get_rated_vc_results: its members' rank changes and rating changes, in
@@ -858,7 +866,7 @@ class RatedVc(commands.Cog):
         return parts
 
     async def _posted_result_parts(
-        self, vc: Any, channel: Any, count: int
+        self, vc: db.RatedVcRow, channel: Any, count: int
     ) -> set[int] | None:
         """The parts, of ``count``, of the results of the rated virtual contest
         ``vc`` that the bot has posted in ``channel`` since about the contest's
@@ -898,7 +906,7 @@ class RatedVc(commands.Cog):
         too many messages came since to tell, it gives up. So no part is ever
         posted twice.
         """
-        vc = await self.bot.user_db.rated_vcs.get_rated_vc(vc_id)
+        vc = await self._stored_vc(vc_id)
         posted: set[int] = set()
         if vc.results_post == db.ResultsPost.NOT_STARTED:
             rows = await self.bot.user_db.rated_vcs.get_rated_vc_results(vc_id)
@@ -908,6 +916,8 @@ class RatedVc(commands.Cog):
                 vc_id, channel.id, saved
             )
         elif vc.results_post == db.ResultsPost.STARTED:
+            # Saved with it, by start_rated_vc_results_post.
+            assert vc.results_parts is not None
             parts = [
                 [discord.Embed.from_dict(embed) for embed in part]
                 for part in json.loads(vc.results_parts)
@@ -958,7 +968,7 @@ class RatedVc(commands.Cog):
         gone with its messages, in its server's rated virtual contest channel;
         without one, wait.
         """
-        vc = await self.bot.user_db.rated_vcs.get_rated_vc(vc_id)
+        vc = await self._stored_vc(vc_id)
         channel = None
         if vc.results_channel_id is not None:
             channel = self.bot.get_channel(vc.results_channel_id)
@@ -975,7 +985,7 @@ class RatedVc(commands.Cog):
 
     async def _find_vc_participations(
         self,
-        vc: Any,
+        vc: db.RatedVcRow,
         handles: Sequence[str | None],
         left_at: Sequence[float | None] | None = None,
     ) -> dict[str, virtual.VirtualParticipation]:
@@ -1041,7 +1051,7 @@ class RatedVc(commands.Cog):
         If its channel is gone, it waits for it until _RATED_VC_GRACE_TIME after
         the end, then finishes without a post.
         """
-        vc = await self.bot.user_db.rated_vcs.get_rated_vc(vc_id)
+        vc = await self._stored_vc(vc_id)
         # Read before the submissions are fetched, so that it never finishes on
         # submissions fetched before its end.
         now = time.time()
@@ -1203,7 +1213,7 @@ class RatedVc(commands.Cog):
         _RATED_VC_GRACE_TIME after its end, or once if its results aren't
         posted by then, naming the error that last stopped it, if one did.
         """
-        vc = await self.bot.user_db.rated_vcs.get_rated_vc(vc_id)
+        vc = await self._stored_vc(vc_id)
         if time.time() < vc.finish_time + _RATED_VC_GRACE_TIME:
             return
         if vc.status == db.RatedVC.ONGOING:
@@ -1398,7 +1408,7 @@ class RatedVc(commands.Cog):
                     f"{member.mention} hasn't finished a rated virtual contest yet."
                 )
             for vc_id, rating in rating_history:
-                vc = await self.bot.user_db.rated_vcs.get_rated_vc(vc_id)
+                vc = await self._stored_vc(vc_id)
                 date = dt.datetime.fromtimestamp(vc.finish_time)
                 plot_data[member.id].append((date, rating))
                 min_rating = min(min_rating, rating)

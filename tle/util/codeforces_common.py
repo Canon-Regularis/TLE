@@ -171,6 +171,19 @@ def is_nonstandard_problem(problem: cf.Problem) -> bool:
     ) or problem.matches_all_tags(['*special'])
 
 
+async def linked_account(user_db: db.UserDbConn, handle: str) -> cf.User:
+    """The Codeforces account of ``handle``, a handle a member linked: as
+    stored with the link in ``user_db``, or, for a link made before accounts
+    were stored with it, asked of Codeforces and stored.
+    """
+    user = await user_db.handles.fetch_cf_user(handle)
+    if user is None:
+        (user,) = await cf.user.info(handles=[handle])
+        user = cf.fix_urls(user)
+        await user_db.handles.cache_cf_user(user)
+    return user
+
+
 async def submissions_following_renames(
     handle: str,
 ) -> tuple[str, list[cf.Submission]]:

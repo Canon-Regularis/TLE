@@ -1885,8 +1885,8 @@ def gitgud_history(user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch) -> None
     """
     deltas = {MEMBER_ID: [100, -100, 300], OTHER_MEMBER_ID: []}
 
-    async def howgud(user_id: int) -> list[tuple[int]]:
-        return [(delta,) for delta in deltas.get(user_id, [])]
+    async def howgud(user_id: int) -> list[int]:
+        return deltas.get(user_id, [])
 
     monkeypatch.setattr(user_db.gitgud, 'howgud', howgud)
 

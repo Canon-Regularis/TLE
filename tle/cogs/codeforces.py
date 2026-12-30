@@ -18,7 +18,12 @@ from tle.util import (
 )
 from tle.util.cache import ContestNotFound
 from tle.util.context import GuildContext
-from tle.util.db.user_db_conn import ActiveChallenge, Gitgud
+from tle.util.db.user_db_conn import (
+    ActiveChallenge,
+    Gitgud,
+    GitlogEntry,
+    MemberAccount,
+)
 
 if TYPE_CHECKING:
     from tle.__main__ import TLEBot
@@ -148,13 +153,13 @@ class Codeforces(commands.Cog):
         """
         await self._validate_gitgud_status(ctx, delta=None)
         (handle,) = await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
-        user = await self.bot.user_db.handles.fetch_cf_user(handle)
-        rating = round(user.effective_rating, -2)
         # Codeforces may take longer than the 3 seconds a slash command has to
         # answer, so typing defers the answer first.
         async with ctx.typing():
+            user = await cf_common.linked_account(self.bot.user_db, handle)
             resp = await cf.user.rating(handle=handle)
             submissions = await cf.user.status(handle=handle)
+        rating = round(user.effective_rating, -2)
         contests = {change.contestId for change in resp}
         solved = {sub.problem.name for sub in submissions if sub.verdict == 'OK'}
         problems = [
@@ -162,6 +167,7 @@ class Codeforces(commands.Cog):
             for prob in self.bot.cf_cache.problem_cache.problems
             if prob.name not in solved
             and prob.contestId in contests
+            and prob.rating is not None  # as every cached problem is
             and abs(rating - prob.rating) <= 300
         ]
 
@@ -180,6 +186,7 @@ class Codeforces(commands.Cog):
 
         if choice is not None and 0 < choice <= len(problems):
             problem = problems[choice - 1]
+            assert problem.rating is not None  # kept above only if rated
             await self._gitgud(ctx, handle, problem, problem.rating - rating)
         else:
             msg = '\n'.join(
@@ -211,8 +218,8 @@ class Codeforces(commands.Cog):
             ;gimme +dp ~math 1600
         """
         (handle,) = await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
-        cf_user = await self.bot.user_db.handles.fetch_cf_user(handle)
-        rating = round(cf_user.effective_rating, -2)
+        cf_user = await cf_common.linked_account(self.bot.user_db, handle)
+        rating: int | None = round(cf_user.effective_rating, -2)
         tags = cf_common.parse_tags(args, prefix='+')
         bantags = cf_common.parse_tags(args, prefix='~')
         rating = cf_common.parse_rating(args, rating)
@@ -441,12 +448,12 @@ class Codeforces(commands.Cog):
         """
         await self._validate_gitgud_status(ctx, delta)
         (handle,) = await cf_common.resolve_handles(ctx, self.converter, (ctx.author,))
-        user = await self.bot.user_db.handles.fetch_cf_user(handle)
-        rating = round(user.effective_rating, -2)
         # Codeforces may take longer than the 3 seconds a slash command has to
         # answer, so typing defers the answer first.
         async with ctx.typing():
+            user = await cf_common.linked_account(self.bot.user_db, handle)
             submissions = await cf.user.status(handle=handle)
+        rating = round(user.effective_rating, -2)
         solved = {sub.problem.name for sub in submissions}
         noguds = await self.bot.user_db.gitgud.get_noguds(ctx.message.author.id)
 
@@ -503,15 +510,13 @@ class Codeforces(commands.Cog):
         assert isinstance(ctx.author, discord.Member)
         shown = member or ctx.author
 
-        def make_line(entry: tuple) -> str:
+        def make_line(entry: GitlogEntry) -> str:
             issue, finish, name, contest, index, delta, status = entry
-            # The index is stored in a column of numbers, but is text.
-            index = None if index is None else str(index)
             problem = self.bot.cf_cache.problem_cache.find(name, contest, index)
             if problem is None:
                 # Gone from the cache: what the challenge stored, unrated.
                 problem = cf.Problem(
-                    contest, None, str(index), name, 'PROGRAMMING', None, None, []
+                    contest, None, index, name, 'PROGRAMMING', None, None, []
                 )
             rating = '?' if problem.rating is None else problem.rating
             line = f'{markdown.link(name, problem.url)}\N{EN SPACE}[{rating}]'
@@ -521,7 +526,7 @@ class Codeforces(commands.Cog):
                 line += f'\N{EN SPACE}{time_str}\N{EN SPACE}[{points}]'
             return line
 
-        def make_page(chunk: Sequence[tuple]) -> tuple[str, discord.Embed]:
+        def make_page(chunk: Sequence[GitlogEntry]) -> tuple[str, discord.Embed]:
             message = f'gitgud log for {markdown.escape(shown.display_name)}'
             log_str = '\n'.join(make_line(entry) for entry in chunk)
             embed = discord_common.cf_color_embed(description=log_str)
@@ -906,13 +911,13 @@ class Codeforces(commands.Cog):
             args, ['+server', '+peak']
         )
 
-        def rating(user: cf.User) -> int | None:
+        def rating(user: cf.User | MemberAccount) -> int | None:
             return user.maxRating if peak else user.rating
 
         if is_entire_server:
             res = await self.bot.user_db.handles.get_cf_users_for_guild(ctx.guild.id)
             ratings = [
-                (rating(user), 1) for user_id, user in res if user.rating is not None
+                (rating(account), 1) for account in res if account.rating is not None
             ]
             user_str = '+server'
         else:
