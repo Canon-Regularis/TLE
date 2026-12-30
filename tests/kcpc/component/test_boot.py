@@ -1117,7 +1117,7 @@ async def test_events_sent_before_the_bot_is_ready_reach_both_cogs(
             (now - 2 * 60 * 60,),
         )
         await bot.user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'Bobby')
-        await bot.user_db.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
+        await bot.user_db.rank_updates.set_rankup_channel(GUILD_ID, RANKUP_CHANNEL_ID)
         bot.event_sys = event_sys
         bot.cf_cache = cache
         event_sys.dispatch(
@@ -1155,7 +1155,7 @@ async def test_events_sent_before_the_bot_is_ready_reach_both_cogs(
         )
         await until(lambda: left in caplog.messages)
         assert contests_cog.future_contests == [coming, later]
-        assert await bot.user_db.rank_update_claims(rated.id) == set()
+        assert await bot.user_db.rank_updates.rank_update_claims(rated.id) == set()
         channel.send.assert_not_awaited()
 
         bot._ready.set()
@@ -1167,7 +1167,7 @@ async def test_events_sent_before_the_bot_is_ready_reach_both_cogs(
         assert handles_cog._catch_up_task.running
         # Its next runs do nothing more.
         await handles_cog._catch_up(time.time())
-        assert await bot.user_db.rank_update_claims(rated.id) == {GUILD_ID}
+        assert await bot.user_db.rank_updates.rank_update_claims(rated.id) == {GUILD_ID}
 
     channel.send.assert_awaited_once()
     [embeds] = [sent.kwargs['embeds'] for sent in channel.send.await_args_list]

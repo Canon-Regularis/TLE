@@ -390,7 +390,7 @@ class RanklistCache:
         now = time.time()
 
         rating_by_handle = {
-            handle: await cf_common.get_user_db().get_vc_rating(
+            handle: await cf_common.get_user_db().rated_vcs.get_vc_rating(
                 handle_to_member_id.get(handle)
             )
             for handle in row_by_handle

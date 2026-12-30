@@ -66,7 +66,7 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'rank_update_claims',
-        lambda db: db.rank_update_claims(1950),
+        lambda db: db.rank_updates.rank_update_claims(1950),
         'sqlite_autoindex_rank_update_1',
         None,
     ),
@@ -216,25 +216,25 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'get_ongoing_rated_vc_ids',
-        lambda db: db.get_ongoing_rated_vc_ids(),
+        lambda db: db.rated_vcs.get_ongoing_rated_vc_ids(),
         'ix_rated_vcs_status',
         None,
     ),
     (
         'get_vc_rating',
-        lambda db: db.get_vc_rating(1),
+        lambda db: db.rated_vcs.get_vc_rating(1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
     (
         'get_vc_rating_history',
-        lambda db: db.get_vc_rating_history(1),
+        lambda db: db.rated_vcs.get_vc_rating_history(1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
     (
         'leave_ongoing_rated_vc',
-        lambda db: db.leave_ongoing_rated_vc(1, 1),
+        lambda db: db.rated_vcs.leave_ongoing_rated_vc(1, 1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
@@ -246,37 +246,37 @@ USER_LOOKUPS: list[tuple[str, Call, str, str | None]] = [
     ),
     (
         'get_unposted_rated_vc_ids',
-        lambda db: db.get_unposted_rated_vc_ids(),
+        lambda db: db.rated_vcs.get_unposted_rated_vc_ids(),
         'ix_rated_vcs_results_unposted',
         None,
     ),
     (
         'get_rated_vc_results',
-        lambda db: db.get_rated_vc_results(1),
+        lambda db: db.rated_vcs.get_rated_vc_results(1),
         'sqlite_autoindex_rated_vc_users_1',
         None,
     ),
     (
         'get_ongoing_rated_vc_of',
-        lambda db: db.get_ongoing_rated_vc_of(1),
+        lambda db: db.rated_vcs.get_ongoing_rated_vc_of(1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
     (
         'leave_rated_vc',
-        lambda db: db.leave_rated_vc(1, 1, now=0.0),
+        lambda db: db.rated_vcs.leave_rated_vc(1, 1, now=0.0),
         'sqlite_autoindex_rated_vc_users_1',
         None,
     ),
     (
         'get_rated_vc_members',
-        lambda db: db.get_rated_vc_members(1),
+        lambda db: db.rated_vcs.get_rated_vc_members(1),
         'sqlite_autoindex_rated_vc_users_1',
         None,
     ),
     (
         'get_vc_ratings_for_guild',
-        lambda db: db.get_vc_ratings_for_guild(1),
+        lambda db: db.rated_vcs.get_vc_ratings_for_guild(1),
         'ix_rated_vc_users_user_id_vc_id',
         None,
     ),
@@ -321,10 +321,10 @@ async def test_gitlog_reads_a_members_challenges_in_order(user_db: UserDbConn) -
 async def test_finishing_a_rated_vc_reads_each_members_rating_by_an_index(
     user_db: UserDbConn,
 ) -> None:
-    vc_id = await user_db.create_rated_vc(1, 0.0, 1.0, 7, [1, 2])
+    vc_id = await user_db.rated_vcs.create_rated_vc(1, 0.0, 1.0, 7, [1, 2])
     steps = await plans_of(
         user_db.database,
-        lambda: user_db.record_rated_vc_results(vc_id, {1: 5, 2: None}),
+        lambda: user_db.rated_vcs.record_rated_vc_results(vc_id, {1: 5, 2: None}),
     )
     check(steps, 'ix_rated_vc_users_user_id_vc_id')
 

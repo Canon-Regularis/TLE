@@ -1244,7 +1244,7 @@ async def test_show_warns_when_ratedvc_works_only_outside_the_bot_channels(
     bot: AccessBot, admin: MagicMock, user_db: Any
 ) -> None:
     await configure(bot)
-    await user_db.set_rated_vc_channel(GUILD_ID, RATED_VC_ID)
+    await user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, RATED_VC_ID)
 
     embed = await show(bot, admin)
 
@@ -1255,7 +1255,7 @@ async def test_show_does_not_warn_when_ratedvc_works_in_its_channel(
     bot: AccessBot, admin: MagicMock, user_db: Any
 ) -> None:
     await configure(bot)
-    await user_db.set_rated_vc_channel(GUILD_ID, SECOND_BOT_CHANNEL_ID)
+    await user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, SECOND_BOT_CHANNEL_ID)
 
     embed = await show(bot, admin)
 
@@ -1268,7 +1268,7 @@ async def test_show_warns_when_ratedvc_works_only_in_the_staff_channel(
     # It counts as a bot channel, so ;ratedvc works there, but only for staff:
     # members can't read it.
     await configure(bot)
-    await user_db.set_rated_vc_channel(GUILD_ID, STAFF_CHANNEL_ID)
+    await user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, STAFF_CHANNEL_ID)
 
     embed = await show(bot, admin)
 
@@ -1301,7 +1301,7 @@ async def test_show_counts_a_ratedvc_thread_as_the_channel_it_is_in(
     # earlier stays.)
     make_thread(guild, THREAD_ID, parent)
     await configure(bot)
-    await user_db.set_rated_vc_channel(GUILD_ID, THREAD_ID)
+    await user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, THREAD_ID)
 
     embed = await show(bot, admin)
 
@@ -1616,7 +1616,7 @@ async def test_removing_the_ratedvc_channel_warns(
     bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
 ) -> None:
     await configure(bot, bot_channels=(BOT_CHANNEL_ID, RATED_VC_ID))
-    await user_db.set_rated_vc_channel(GUILD_ID, RATED_VC_ID)
+    await user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, RATED_VC_ID)
 
     embed = await call(
         bot, admin, 'access bot-channels remove', channel(guild, RATED_VC_ID)
@@ -1632,7 +1632,7 @@ async def test_removing_the_channel_of_a_ratedvc_thread_warns(
 ) -> None:
     make_thread(guild, THREAD_ID, RATED_VC_ID)
     await configure(bot, bot_channels=(BOT_CHANNEL_ID, RATED_VC_ID))
-    await user_db.set_rated_vc_channel(GUILD_ID, THREAD_ID)
+    await user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, THREAD_ID)
 
     embed = await call(
         bot, admin, 'access bot-channels remove', channel(guild, RATED_VC_ID)
@@ -1647,7 +1647,7 @@ async def test_removing_another_channel_or_the_staff_channel_does_not_warn_of_ra
     bot: AccessBot, guild: MagicMock, admin: MagicMock, user_db: Any
 ) -> None:
     await configure(bot, bot_channels=(BOT_CHANNEL_ID, STAFF_CHANNEL_ID, RATED_VC_ID))
-    await user_db.set_rated_vc_channel(GUILD_ID, STAFF_CHANNEL_ID)
+    await user_db.rated_vcs.set_rated_vc_channel(GUILD_ID, STAFF_CHANNEL_ID)
 
     other = await call(
         bot, admin, 'access bot-channels remove', channel(guild, RATED_VC_ID)

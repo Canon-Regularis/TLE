@@ -408,7 +408,7 @@ def cases(sizes: Sizes) -> list[Case]:
 
     async def vcratings_before(c: Connections) -> None:
         for user_id, _ in await c.user.handles.get_handles_for_guild(int(SMALL_GUILD)):
-            await c.user.get_vc_rating(user_id, default_if_not_exist=False)
+            await c.user.rated_vcs.get_vc_rating(user_id, default_if_not_exist=False)
 
     async def ranklist_before(c: Connections) -> None:
         for user_id, _ in await c.user.duels.get_duelists():
@@ -468,10 +468,13 @@ def cases(sizes: Sizes) -> list[Case]:
             lambda c: c.user.starboard.remove_starboard_message(starboard_msg_id=1),
             'remove_starboard_message',
         ),
-        same(lambda c: c.user.get_ongoing_rated_vc_ids(), 'get_ongoing_rated_vc_ids'),
-        same(lambda c: c.user.get_vc_rating(vc_member), 'get_vc_rating'),
         same(
-            lambda c: c.user.leave_ongoing_rated_vc(0, int(BIG_GUILD)),
+            lambda c: c.user.rated_vcs.get_ongoing_rated_vc_ids(),
+            'get_ongoing_rated_vc_ids',
+        ),
+        same(lambda c: c.user.rated_vcs.get_vc_rating(vc_member), 'get_vc_rating'),
+        same(
+            lambda c: c.user.rated_vcs.leave_ongoing_rated_vc(0, int(BIG_GUILD)),
             'leave_ongoing_rated_vc',
         ),
         same(
@@ -488,7 +491,7 @@ def cases(sizes: Sizes) -> list[Case]:
         Case(
             f';vcratings ({sizes.small_guild} members)',
             vcratings_before,
-            lambda c: c.user.get_vc_ratings_for_guild(int(SMALL_GUILD)),
+            lambda c: c.user.rated_vcs.get_vc_ratings_for_guild(int(SMALL_GUILD)),
             loop=True,
         ),
         Case(

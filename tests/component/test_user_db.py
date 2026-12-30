@@ -230,24 +230,24 @@ class TestHandleStatus:
 
 class TestRankUpdates:
     async def test_the_first_claim_of_a_servers_rank_update_is_the_one(self, user_db):
-        assert await user_db.claim_rank_update(10, 1950)
-        assert not await user_db.claim_rank_update(10, 1950)
+        assert await user_db.rank_updates.claim_rank_update(10, 1950)
+        assert not await user_db.rank_updates.claim_rank_update(10, 1950)
         # Each server, and each contest, on its own.
-        assert await user_db.claim_rank_update(11, 1950)
-        assert await user_db.claim_rank_update(10, 1951)
+        assert await user_db.rank_updates.claim_rank_update(11, 1950)
+        assert await user_db.rank_updates.claim_rank_update(10, 1951)
 
     async def test_the_servers_that_claimed_a_contest(self, user_db):
-        await user_db.claim_rank_update(10, 1950)
-        await user_db.claim_rank_update(11, 1950)
-        await user_db.claim_rank_update(12, 1951)
+        await user_db.rank_updates.claim_rank_update(10, 1950)
+        await user_db.rank_updates.claim_rank_update(11, 1950)
+        await user_db.rank_updates.claim_rank_update(12, 1951)
 
-        assert await user_db.rank_update_claims(1950) == {10, 11}
-        assert await user_db.rank_update_claims(1952) == set()
+        assert await user_db.rank_updates.rank_update_claims(1950) == {10, 11}
+        assert await user_db.rank_updates.rank_update_claims(1952) == set()
 
     async def test_when_rank_updates_were_first_recorded(self, user_db):
         before = time.time()
         # Recorded as the file was made, just before.
-        assert before - 60 < await user_db.rank_update_start() <= before
+        assert before - 60 < await user_db.rank_updates.rank_update_start() <= before
 
 
 class TestHandleRename:
@@ -1212,115 +1212,299 @@ class TestDuelLookups:
 
 class TestReminder:
     async def test_set_and_get(self, user_db):
-        await user_db.set_reminder_settings(1001, 5002, 5001, '15')
-        result = await user_db.get_reminder_settings(1001)
+        await user_db.reminders.set_reminder_settings(1001, 5002, 5001, '15')
+        result = await user_db.reminders.get_reminder_settings(1001)
         assert result is not None
         assert result[0] == 5002
         assert result[1] == 5001
 
     async def test_not_found(self, user_db):
-        result = await user_db.get_reminder_settings('nonexistent')
+        result = await user_db.reminders.get_reminder_settings('nonexistent')
         assert result is None
 
     async def test_clear(self, user_db):
-        await user_db.set_reminder_settings(1001, 5002, 5001, '15')
-        await user_db.clear_reminder_settings(1001)
-        result = await user_db.get_reminder_settings(1001)
+        await user_db.reminders.set_reminder_settings(1001, 5002, 5001, '15')
+        await user_db.reminders.clear_reminder_settings(1001)
+        result = await user_db.reminders.get_reminder_settings(1001)
         assert result is None
 
 
 class TestRankup:
     async def test_set_and_get(self, user_db):
-        await user_db.set_rankup_channel(1001, 123456)
-        channel_id = await user_db.get_rankup_channel(1001)
+        await user_db.rank_updates.set_rankup_channel(1001, 123456)
+        channel_id = await user_db.rank_updates.get_rankup_channel(1001)
         assert channel_id == 123456
 
     async def test_not_found(self, user_db):
-        channel_id = await user_db.get_rankup_channel('nonexistent')
+        channel_id = await user_db.rank_updates.get_rankup_channel('nonexistent')
         assert channel_id is None
 
     async def test_clear(self, user_db):
-        await user_db.set_rankup_channel(1001, 123456)
-        rc = await user_db.clear_rankup_channel(1001)
+        await user_db.rank_updates.set_rankup_channel(1001, 123456)
+        rc = await user_db.rank_updates.clear_rankup_channel(1001)
         assert rc == 1
-        channel_id = await user_db.get_rankup_channel(1001)
+        channel_id = await user_db.rank_updates.get_rankup_channel(1001)
         assert channel_id is None
 
 
 class TestAutoRoleUpdate:
     async def test_enable_and_check(self, user_db):
-        await user_db.enable_auto_role_update(1001)
-        assert await user_db.has_auto_role_update_enabled(1001) is True
+        await user_db.rank_updates.enable_auto_role_update(1001)
+        assert await user_db.rank_updates.has_auto_role_update_enabled(1001) is True
 
     async def test_not_enabled(self, user_db):
-        assert await user_db.has_auto_role_update_enabled(1001) is False
+        assert await user_db.rank_updates.has_auto_role_update_enabled(1001) is False
 
     async def test_disable(self, user_db):
-        await user_db.enable_auto_role_update(1001)
-        await user_db.disable_auto_role_update(1001)
-        assert await user_db.has_auto_role_update_enabled(1001) is False
+        await user_db.rank_updates.enable_auto_role_update(1001)
+        await user_db.rank_updates.disable_auto_role_update(1001)
+        assert await user_db.rank_updates.has_auto_role_update_enabled(1001) is False
 
 
 class TestRatedVC:
     async def test_create_and_get(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
-        vc = await user_db.get_rated_vc(vc_id)
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001, 2002]
+        )
+        vc = await user_db.rated_vcs.get_rated_vc(vc_id)
         assert vc is not None
         assert vc.contest_id == 42
 
     async def test_ongoing_ids(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
-        ids = await user_db.get_ongoing_rated_vc_ids()
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001]
+        )
+        ids = await user_db.rated_vcs.get_ongoing_rated_vc_ids()
         assert vc_id in ids
 
     async def test_finish(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
-        await user_db.finish_rated_vc(vc_id)
-        ids = await user_db.get_ongoing_rated_vc_ids()
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001]
+        )
+        await user_db.rated_vcs.finish_rated_vc(vc_id)
+        ids = await user_db.rated_vcs.get_ongoing_rated_vc_ids()
         assert vc_id not in ids
 
     async def test_user_ids(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
-        user_ids = await user_db.get_rated_vc_user_ids(vc_id)
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001, 2002]
+        )
+        user_ids = await user_db.rated_vcs.get_rated_vc_user_ids(vc_id)
         assert set(user_ids) == {2001, 2002}
 
     async def test_vc_rating_update_and_get(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
-        await user_db.update_vc_rating(vc_id, 2001, 1600)
-        rating = await user_db.get_vc_rating(2001)
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001]
+        )
+        await user_db.rated_vcs.update_vc_rating(vc_id, 2001, 1600)
+        rating = await user_db.rated_vcs.get_vc_rating(2001)
         assert rating == 1600
 
     async def test_vc_rating_default(self, user_db):
-        rating = await user_db.get_vc_rating('nonexistent', default_if_not_exist=True)
+        rating = await user_db.rated_vcs.get_vc_rating(
+            'nonexistent', default_if_not_exist=True
+        )
         assert rating == 1500
 
     async def test_vc_rating_no_default(self, user_db):
-        rating = await user_db.get_vc_rating('nonexistent', default_if_not_exist=False)
+        rating = await user_db.rated_vcs.get_vc_rating(
+            'nonexistent', default_if_not_exist=False
+        )
         assert rating is None
 
     async def test_vc_rating_of_no_member_is_the_starting_one(self, user_db):
         # A handle in a rated ranklist that no member of the server links.
-        assert await user_db.get_vc_rating(None) == 1500
-        assert await user_db.get_vc_rating(None, default_if_not_exist=False) is None
+        assert await user_db.rated_vcs.get_vc_rating(None) == 1500
+        assert (
+            await user_db.rated_vcs.get_vc_rating(None, default_if_not_exist=False)
+            is None
+        )
 
     async def test_vc_rating_history(self, user_db):
-        vc_id1 = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
-        await user_db.update_vc_rating(vc_id1, 2001, 1600)
-        await user_db.finish_rated_vc(vc_id1)
-        vc_id2 = await user_db.create_rated_vc(43, 3000.0, 4000.0, 1001, [2001])
-        await user_db.update_vc_rating(vc_id2, 2001, 1700)
-        history = await user_db.get_vc_rating_history(2001)
+        vc_id1 = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001]
+        )
+        await user_db.rated_vcs.update_vc_rating(vc_id1, 2001, 1600)
+        await user_db.rated_vcs.finish_rated_vc(vc_id1)
+        vc_id2 = await user_db.rated_vcs.create_rated_vc(
+            43, 3000.0, 4000.0, 1001, [2001]
+        )
+        await user_db.rated_vcs.update_vc_rating(vc_id2, 2001, 1700)
+        history = await user_db.rated_vcs.get_vc_rating_history(2001)
         assert len(history) == 2
 
     async def test_channel_settings(self, user_db):
-        await user_db.set_rated_vc_channel(1001, 123456)
-        channel = await user_db.get_rated_vc_channel(1001)
+        await user_db.rated_vcs.set_rated_vc_channel(1001, 123456)
+        channel = await user_db.rated_vcs.get_rated_vc_channel(1001)
         assert channel == 123456
 
     async def test_leave_the_ongoing_one(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
-        assert await user_db.leave_ongoing_rated_vc(2001, 1001) == 1
-        assert await user_db.get_rated_vc_user_ids(vc_id) == []
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001]
+        )
+        assert await user_db.rated_vcs.leave_ongoing_rated_vc(2001, 1001) == 1
+        assert await user_db.rated_vcs.get_rated_vc_user_ids(vc_id) == []
+
+
+class TestSettingsAndRatedVcLookups:
+    """What the reminder, rank update and rated vc lookups give: each filter
+    and order, one at a time, with a second server or contest that it must
+    leave out.
+    """
+
+    async def _rated(self, user_db, contest_id, deltas, guild_id=1001):
+        """A rated vc of ``guild_id`` with the members in ``deltas``, finished
+        with those deltas.
+        """
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            contest_id, 0.0, 1.0, guild_id, list(deltas)
+        )
+        await user_db.rated_vcs.record_rated_vc_results(vc_id, deltas)
+        return vc_id
+
+    async def test_clearing_reminders_clears_only_that_server(self, user_db):
+        await user_db.reminders.set_reminder_settings(1001, 5002, 5001, '15')
+        await user_db.reminders.set_reminder_settings(1002, 6002, 6001, '30')
+        await user_db.reminders.clear_reminder_settings(1001)
+        assert await user_db.reminders.get_reminder_settings(1001) is None
+        assert tuple(await user_db.reminders.get_reminder_settings(1002)) == (
+            6002,
+            6001,
+            '30',
+        )
+
+    async def test_clearing_the_rankup_channel_clears_only_that_server(self, user_db):
+        await user_db.rank_updates.set_rankup_channel(1001, 11)
+        await user_db.rank_updates.set_rankup_channel(1002, 12)
+        assert await user_db.rank_updates.clear_rankup_channel(1001) == 1
+        assert await user_db.rank_updates.get_rankup_channel(1001) is None
+        assert await user_db.rank_updates.get_rankup_channel(1002) == 12
+
+    async def test_automatic_role_updates_are_each_servers_own(self, user_db):
+        updates = user_db.rank_updates
+        # Off already: nothing to turn off, which the cog answers.
+        assert await updates.disable_auto_role_update(1001) == 0
+        await updates.enable_auto_role_update(1001)
+        assert await updates.has_auto_role_update_enabled(1002) is False
+        await updates.enable_auto_role_update(1002)
+        assert await updates.disable_auto_role_update(1001) == 1
+        assert await updates.has_auto_role_update_enabled(1001) is False
+        assert await updates.has_auto_role_update_enabled(1002) is True
+
+    async def test_the_rated_vc_channel_is_each_servers_own(self, user_db):
+        await user_db.rated_vcs.set_rated_vc_channel(1001, 10)
+        assert await user_db.rated_vcs.get_rated_vc_channel(1002) is None
+        # As /access show asks it.
+        assert await user_db.get_rated_vc_channel(1002) is None
+        assert await user_db.get_rated_vc_channel(1001) == 10
+
+    async def test_the_standings_message_is_its_vcs_own(self, user_db):
+        first = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        second = await user_db.rated_vcs.create_rated_vc(43, 0.0, 1.0, 1002, [2002])
+        await user_db.rated_vcs.set_rated_vc_standings_message(first, 555)
+        vc = await user_db.rated_vcs.get_rated_vc(second)
+        assert vc.standings_message_id is None
+        # So a member of the other one who leaves now is taken out of it.
+        assert (
+            await user_db.rated_vcs.leave_rated_vc(second, 2002, now=5.0)
+            == RatedVcLeave.FREE
+        )
+
+    async def test_the_latest_rating_is_that_of_the_newest_rated_vc(self, user_db):
+        await user_db.handles.set_handle(2001, 1001, 'alice')
+        first = await self._rated(user_db, 41, {2001: 100})
+        second = await self._rated(user_db, 42, {2001: -50})
+        # Each finish starts from the latest rating: 1550, not 1600.
+        third = await self._rated(user_db, 43, {2001: 10})
+        # In an ongoing one, not rated yet.
+        await user_db.rated_vcs.create_rated_vc(44, 0.0, 1.0, 1001, [2001])
+
+        assert await user_db.rated_vcs.get_vc_rating(2001) == 1560
+        assert await user_db.rated_vcs.get_vc_ratings_for_guild(1001) == [
+            (2001, 'alice', 1560)
+        ]
+        assert sorted(
+            tuple(row) for row in await user_db.rated_vcs.get_vc_rating_history(2001)
+        ) == [(first, 1600), (second, 1550), (third, 1560)]
+        assert [
+            tuple(row) for row in await user_db.rated_vcs.get_rated_vc_results(third)
+        ] == [(2001, 'alice', 1560, 1550)]
+
+    async def test_results_are_of_rated_rows_only(self, user_db):
+        await self._rated(user_db, 41, {2001: 100})
+        # Unrated rows of finished vcs, as older data can hold; the bot no
+        # longer writes them. Finished with no ratings: its row stays unrated.
+        skipped = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        await user_db.rated_vcs.finish_rated_vc(skipped)
+        # 2002 is left out of the deltas, so is never rated for it.
+        last = await user_db.rated_vcs.create_rated_vc(43, 0.0, 1.0, 1001, [2001, 2002])
+        await user_db.rated_vcs.record_rated_vc_results(last, {2001: 20})
+
+        assert [
+            tuple(row) for row in await user_db.rated_vcs.get_rated_vc_results(last)
+        ] == [(2001, None, 1620, 1600)]
+
+    async def test_a_finish_reads_its_own_vcs_status(self, user_db):
+        # Another server's vc, ongoing, and first by id and by status.
+        await user_db.rated_vcs.create_rated_vc(41, 0.0, 1.0, 1002, [2002])
+        finished = await self._rated(user_db, 42, {2001: 10})
+        await user_db.rated_vcs.set_rated_vc_results_post(finished, ResultsPost.DONE)
+
+        # A finish tried again.
+        changes = await user_db.rated_vcs.record_rated_vc_results(
+            finished, {2001: 30}, finished_at=0.5
+        )
+
+        assert changes == {}
+        vc = await user_db.rated_vcs.get_rated_vc(finished)
+        assert (vc.results_post, vc.finish_time) == (ResultsPost.DONE, 1.0)
+        assert await user_db.rated_vcs.get_unposted_rated_vc_ids() == []
+
+    async def test_results_left_to_post_come_oldest_first(self, user_db):
+        older = await self._rated(user_db, 41, {2001: 10})
+        # Its post started and failed, so it sorts after in the index.
+        await user_db.rated_vcs.set_rated_vc_results_post(older, ResultsPost.STARTED)
+        newer = await self._rated(user_db, 42, {2002: 10})
+        assert await user_db.rated_vcs.get_unposted_rated_vc_ids() == [older, newer]
+
+    async def test_a_member_who_sat_out_keeps_their_earlier_vcs(self, user_db):
+        first = await self._rated(user_db, 41, {2001: 10})
+        await self._rated(user_db, 42, {2001: None, 2002: 5})
+        assert await rows(
+            user_db,
+            'SELECT vc_id, rating FROM rated_vc_users WHERE user_id = 2001',
+        ) == [(first, 1510)]
+        assert await user_db.rated_vcs.get_vc_rating(2001) == 1510
+
+    async def test_the_server_ratings_are_of_its_active_members(self, user_db):
+        await user_db.handles.set_handle(2001, 1001, 'alice')
+        await user_db.handles.set_handle(2002, 1001, 'bob')
+        await self._rated(user_db, 41, {2001: 10, 2002: 20})
+        await user_db.handles.set_inactive([(1001, 2002)])
+        assert await user_db.rated_vcs.get_vc_ratings_for_guild(1001) == [
+            (2001, 'alice', 1510)
+        ]
+
+    async def test_the_ongoing_vc_of_a_member_is_one_they_are_in(self, user_db):
+        await self._rated(user_db, 41, {2001: 10})
+        ongoing = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1002, [2002])
+        assert await user_db.rated_vcs.get_ongoing_rated_vc_of(2001) is None
+        assert (await user_db.rated_vcs.get_ongoing_rated_vc_of(2002)).id == ongoing
+
+    async def test_leaving_late_marks_only_that_vc(self, user_db):
+        first = await self._rated(user_db, 41, {2001: 10})
+        ongoing = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        await user_db.rated_vcs.set_rated_vc_standings_message(ongoing, 555)
+        assert (
+            await user_db.rated_vcs.leave_rated_vc(ongoing, 2001, now=7.0)
+            == RatedVcLeave.LATE
+        )
+        assert [
+            tuple(m) for m in await user_db.rated_vcs.get_rated_vc_members(first)
+        ] == [(2001, None)]
+        assert [
+            tuple(m) for m in await user_db.rated_vcs.get_rated_vc_members(ongoing)
+        ] == [(2001, 7.0)]
 
 
 class TestStarboard:
@@ -1641,7 +1825,9 @@ class TestFailureLeavesNoTrace:
 
     async def test_create_rated_vc(self, user_db):
         async def change():
-            await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
+            await user_db.rated_vcs.create_rated_vc(
+                42, 1000.0, 2000.0, 1001, [2001, 2002]
+            )
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 3
         assert await rows(user_db, 'SELECT user_id FROM rated_vc_users') == [
@@ -1650,16 +1836,20 @@ class TestFailureLeavesNoTrace:
         ]
 
     async def test_record_rated_vc_results(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001, 2002]
+        )
 
         async def change():
-            await user_db.record_rated_vc_results(vc_id, {2001: 50, 2002: None})
+            await user_db.rated_vcs.record_rated_vc_results(
+                vc_id, {2001: 50, 2002: None}
+            )
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 5
         assert await rows(user_db, 'SELECT user_id, rating FROM rated_vc_users') == [
             (2001, 1550)
         ]
-        assert await user_db.get_ongoing_rated_vc_ids() == []
+        assert await user_db.rated_vcs.get_ongoing_rated_vc_ids() == []
 
     async def test_mark_active_members(self, user_db):
         await user_db.handles.set_handle(1, 10, 'alice')
@@ -1720,7 +1910,9 @@ class TestWritersInterleaved:
             user_db.database, 'INSERT INTO rated_vcs', after=True
         ) as pause:
             creating = asyncio.create_task(
-                user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
+                user_db.rated_vcs.create_rated_vc(
+                    42, 1000.0, 2000.0, 1001, [2001, 2002]
+                )
             )
             await pause.reached.wait()
             cancelling = asyncio.create_task(
@@ -1729,7 +1921,7 @@ class TestWritersInterleaved:
             pause.release.set()
             vc_id = await creating
             assert await cancelling == 0
-        assert await user_db.get_rated_vc_user_ids(vc_id) == [2001, 2002]
+        assert await user_db.rated_vcs.get_rated_vc_user_ids(vc_id) == [2001, 2002]
 
     async def test_a_cancel_never_commits_half_of_a_failed_create(
         self, user_db, make_problem
@@ -1737,7 +1929,7 @@ class TestWritersInterleaved:
         duelid = await open_duel(user_db, make_problem, 1, 2)
         async with pause_at(user_db.database, 'INSERT INTO rated_vc_users') as pause:
             creating = asyncio.create_task(
-                user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
+                user_db.rated_vcs.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
             )
             await pause.reached.wait()
             cancelling = asyncio.create_task(
@@ -1776,11 +1968,15 @@ class TestWritersInterleaved:
         # The first is held right after its check, before it stores its vc.
         async with pause_at(user_db.database, 'JOIN rated_vcs', after=True) as pause:
             first = asyncio.create_task(
-                user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
+                user_db.rated_vcs.create_rated_vc(
+                    42, 1000.0, 2000.0, 1001, [2001, 2002]
+                )
             )
             await pause.reached.wait()
             second = asyncio.create_task(
-                user_db.create_rated_vc(43, 1000.0, 2000.0, 1001, [2002, 2003])
+                user_db.rated_vcs.create_rated_vc(
+                    43, 1000.0, 2000.0, 1001, [2002, 2003]
+                )
             )
             await asyncio.sleep(0.02)
             pause.release.set()
@@ -1788,17 +1984,19 @@ class TestWritersInterleaved:
             with pytest.raises(RatedVcBusyError) as busy:
                 await second
         assert busy.value.user_ids == [2002]
-        assert await user_db.get_ongoing_rated_vc_ids() == [vc_id]
+        assert await user_db.rated_vcs.get_ongoing_rated_vc_ids() == [vc_id]
 
     async def test_a_member_taken_out_while_a_vc_finishes_stays_out(self, user_db):
         # The finish reckons its results from the members it read before
         # asking Codeforces; one taken out meanwhile is neither rated nor put
         # back.
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001, 2002]
+        )
         deltas = {2001: 10, 2002: 20}
-        assert await user_db.leave_ongoing_rated_vc(2002, 1001) == 1
+        assert await user_db.rated_vcs.leave_ongoing_rated_vc(2002, 1001) == 1
 
-        changes = await user_db.record_rated_vc_results(vc_id, deltas)
+        changes = await user_db.rated_vcs.record_rated_vc_results(vc_id, deltas)
 
         assert changes == {2001: (1500, 1510)}
         assert await rows(user_db, 'SELECT user_id, rating FROM rated_vc_users') == [
@@ -1806,9 +2004,11 @@ class TestWritersInterleaved:
         ]
 
     async def test_a_finished_vc_is_left_as_it_is(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
-        await user_db.finish_rated_vc(vc_id)
-        assert await user_db.record_rated_vc_results(vc_id, {2001: 10}) == {}
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001]
+        )
+        await user_db.rated_vcs.finish_rated_vc(vc_id)
+        assert await user_db.rated_vcs.record_rated_vc_results(vc_id, {2001: 10}) == {}
         assert await rows(user_db, 'SELECT rating FROM rated_vc_users') == [(None,)]
 
 
@@ -1851,31 +2051,40 @@ class TestDuelInvariant:
 
 class TestRatedVcMembers:
     async def test_a_member_in_an_ongoing_one_is_named(self, user_db):
-        await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
+        await user_db.rated_vcs.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001, 2002])
         with pytest.raises(RatedVcBusyError) as busy:
-            await user_db.create_rated_vc(43, 1000.0, 2000.0, 1001, [2003, 2002, 2001])
+            await user_db.rated_vcs.create_rated_vc(
+                43, 1000.0, 2000.0, 1001, [2003, 2002, 2001]
+            )
         assert busy.value.user_ids == [2002, 2001]
-        assert len(await user_db.get_ongoing_rated_vc_ids()) == 1
+        assert len(await user_db.rated_vcs.get_ongoing_rated_vc_ids()) == 1
 
     async def test_a_member_whose_contest_finished_can_take_another(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2001])
-        await user_db.finish_rated_vc(vc_id)
-        assert await user_db.create_rated_vc(43, 1000.0, 2000.0, 1001, [1]) != vc_id
-        assert await user_db.create_rated_vc(44, 0.0, 1.0, 1001, [2001])
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2001]
+        )
+        await user_db.rated_vcs.finish_rated_vc(vc_id)
+        assert (
+            await user_db.rated_vcs.create_rated_vc(43, 1000.0, 2000.0, 1001, [1])
+            != vc_id
+        )
+        assert await user_db.rated_vcs.create_rated_vc(44, 0.0, 1.0, 1001, [2001])
 
     @pytest.mark.parametrize('user_ids', [[], [2001, 2001]], ids=['none', 'twice'])
     async def test_a_list_without_each_member_once_is_refused(self, user_db, user_ids):
         with pytest.raises(ValueError):
-            await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, user_ids)
+            await user_db.rated_vcs.create_rated_vc(42, 1000.0, 2000.0, 1001, user_ids)
         assert await rows(user_db, 'SELECT id FROM rated_vcs') == []
 
     async def test_results_rate_each_member_once(self, user_db):
-        vc_id = await user_db.create_rated_vc(
+        vc_id = await user_db.rated_vcs.create_rated_vc(
             42, 1000.0, 2000.0, 1001, [2001, 2002, 2003]
         )
-        await user_db.update_vc_rating(vc_id, 2003, 1700)  # by a finish tried before
+        await user_db.rated_vcs.update_vc_rating(
+            vc_id, 2003, 1700
+        )  # by a finish tried before
 
-        changes = await user_db.record_rated_vc_results(
+        changes = await user_db.rated_vcs.record_rated_vc_results(
             vc_id, {2001: 40, 2002: None, 2003: 99}
         )
 
@@ -1883,157 +2092,185 @@ class TestRatedVcMembers:
         assert await rows(
             user_db, 'SELECT user_id, rating FROM rated_vc_users ORDER BY user_id'
         ) == [(2001, 1540), (2003, 1700)]
-        assert (await user_db.get_rated_vc(vc_id)).status == RatedVC.FINISHED
+        assert (await user_db.rated_vcs.get_rated_vc(vc_id)).status == RatedVC.FINISHED
 
     async def test_leaving_removes_only_from_this_servers_ongoing_one(self, user_db):
-        await user_db.create_rated_vc(42, 0.0, 1.0, 1002, [2001])
+        await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1002, [2001])
         # Another server's contest is its own to manage.
-        assert await user_db.leave_ongoing_rated_vc(2001, 1001) == 0
-        assert await user_db.leave_ongoing_rated_vc(2001, 1002) == 1
+        assert await user_db.rated_vcs.leave_ongoing_rated_vc(2001, 1001) == 0
+        assert await user_db.rated_vcs.leave_ongoing_rated_vc(2001, 1002) == 1
 
     async def test_leaving_removes_only_from_the_ongoing_one(self, user_db):
-        old = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
-        await user_db.record_rated_vc_results(old, {2001: 10})
-        assert await user_db.leave_ongoing_rated_vc(2001, 1001) == 0
-        new = await user_db.create_rated_vc(43, 2.0, 3.0, 1001, [2001])
-        assert await user_db.leave_ongoing_rated_vc(2001, 1001) == 1
-        assert await user_db.get_rated_vc_user_ids(new) == []
-        assert await user_db.get_vc_rating(2001) == 1510
+        old = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        await user_db.rated_vcs.record_rated_vc_results(old, {2001: 10})
+        assert await user_db.rated_vcs.leave_ongoing_rated_vc(2001, 1001) == 0
+        new = await user_db.rated_vcs.create_rated_vc(43, 2.0, 3.0, 1001, [2001])
+        assert await user_db.rated_vcs.leave_ongoing_rated_vc(2001, 1001) == 1
+        assert await user_db.rated_vcs.get_rated_vc_user_ids(new) == []
+        assert await user_db.rated_vcs.get_vc_rating(2001) == 1510
 
     async def test_leaving_one_contest_leaves_only_it_while_it_is_ongoing(
         self, user_db
     ):
-        old = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [2001, 2002])
-        await user_db.record_rated_vc_results(old, {2001: 10, 2002: 20})
-        new = await user_db.create_rated_vc(43, 2.0, 3.0, 1001, [2001, 2002])
+        old = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001, 2002])
+        await user_db.rated_vcs.record_rated_vc_results(old, {2001: 10, 2002: 20})
+        new = await user_db.rated_vcs.create_rated_vc(43, 2.0, 3.0, 1001, [2001, 2002])
 
         # A finished contest keeps its members, and their ratings.
-        assert await user_db.leave_rated_vc(old, 2001, now=5.0) is RatedVcLeave.NOT_IN
-        assert await user_db.leave_rated_vc(new, 2003, now=5.0) is RatedVcLeave.NOT_IN
-        assert await user_db.leave_rated_vc(new, 2001, now=5.0) is RatedVcLeave.FREE
+        assert (
+            await user_db.rated_vcs.leave_rated_vc(old, 2001, now=5.0)
+            is RatedVcLeave.NOT_IN
+        )
+        assert (
+            await user_db.rated_vcs.leave_rated_vc(new, 2003, now=5.0)
+            is RatedVcLeave.NOT_IN
+        )
+        assert (
+            await user_db.rated_vcs.leave_rated_vc(new, 2001, now=5.0)
+            is RatedVcLeave.FREE
+        )
 
-        assert await user_db.get_rated_vc_user_ids(old) == [2001, 2002]
-        assert await user_db.get_rated_vc_user_ids(new) == [2002]
+        assert await user_db.rated_vcs.get_rated_vc_user_ids(old) == [2001, 2002]
+        assert await user_db.rated_vcs.get_rated_vc_user_ids(new) == [2002]
 
     async def test_leaving_before_the_first_standings_takes_the_member_out(
         self, user_db
     ):
-        vc_id = await user_db.create_rated_vc(42, 0.0, 9.0, 1001, [2001, 2002])
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 0.0, 9.0, 1001, [2001, 2002]
+        )
 
-        assert await user_db.leave_rated_vc(vc_id, 2001, now=1.0) is RatedVcLeave.FREE
+        assert (
+            await user_db.rated_vcs.leave_rated_vc(vc_id, 2001, now=1.0)
+            is RatedVcLeave.FREE
+        )
 
-        assert await user_db.get_rated_vc_user_ids(vc_id) == [2002]
-        assert await user_db.get_ongoing_rated_vc_of(2001) is None
-        assert await user_db.leave_rated_vc(vc_id, 2001, now=2.0) is RatedVcLeave.NOT_IN
+        assert await user_db.rated_vcs.get_rated_vc_user_ids(vc_id) == [2002]
+        assert await user_db.rated_vcs.get_ongoing_rated_vc_of(2001) is None
+        assert (
+            await user_db.rated_vcs.leave_rated_vc(vc_id, 2001, now=2.0)
+            is RatedVcLeave.NOT_IN
+        )
 
     async def test_leaving_after_the_first_standings_keeps_the_member(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 0.0, 9.0, 1001, [2001, 2002])
-        await user_db.set_rated_vc_standings_message(vc_id, 77)
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 0.0, 9.0, 1001, [2001, 2002]
+        )
+        await user_db.rated_vcs.set_rated_vc_standings_message(vc_id, 77)
 
-        assert await user_db.leave_rated_vc(vc_id, 2001, now=3.0) is RatedVcLeave.LATE
+        assert (
+            await user_db.rated_vcs.leave_rated_vc(vc_id, 2001, now=3.0)
+            is RatedVcLeave.LATE
+        )
         # Leaving again changes nothing: they left at 3.
         assert (
-            await user_db.leave_rated_vc(vc_id, 2001, now=4.0)
+            await user_db.rated_vcs.leave_rated_vc(vc_id, 2001, now=4.0)
             is RatedVcLeave.ALREADY_LEFT
         )
 
-        members = await user_db.get_rated_vc_members(vc_id)
+        members = await user_db.rated_vcs.get_rated_vc_members(vc_id)
         assert sorted((m.user_id, m.left_at) for m in members) == [
             (2001, 3.0),
             (2002, None),
         ]
         # Still in it, so in no other until it ends.
-        assert (await user_db.get_ongoing_rated_vc_of(2001)).id == vc_id
+        assert (await user_db.rated_vcs.get_ongoing_rated_vc_of(2001)).id == vc_id
         with pytest.raises(RatedVcBusyError):
-            await user_db.create_rated_vc(43, 5.0, 9.0, 1001, [2001])
+            await user_db.rated_vcs.create_rated_vc(43, 5.0, 9.0, 1001, [2001])
         # And it still rates them.
-        changes = await user_db.record_rated_vc_results(vc_id, {2001: -20, 2002: 20})
+        changes = await user_db.rated_vcs.record_rated_vc_results(
+            vc_id, {2001: -20, 2002: 20}
+        )
         assert changes == {2001: (1500, 1480), 2002: (1500, 1520)}
 
     async def test_the_ongoing_contest_of_a_member_is_found_in_any_server(
         self, user_db
     ):
-        old = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
-        await user_db.record_rated_vc_results(old, {2001: 10})
-        assert await user_db.get_ongoing_rated_vc_of(2001) is None
+        old = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        await user_db.rated_vcs.record_rated_vc_results(old, {2001: 10})
+        assert await user_db.rated_vcs.get_ongoing_rated_vc_of(2001) is None
 
-        new = await user_db.create_rated_vc(43, 2.0, 3.0, 1002, [2001])
+        new = await user_db.rated_vcs.create_rated_vc(43, 2.0, 3.0, 1002, [2001])
 
-        found = await user_db.get_ongoing_rated_vc_of(2001)
+        found = await user_db.rated_vcs.get_ongoing_rated_vc_of(2001)
         assert (found.id, found.guild_id) == (new, 1002)
-        assert await user_db.get_ongoing_rated_vc_of(2002) is None
+        assert await user_db.rated_vcs.get_ongoing_rated_vc_of(2002) is None
 
 
 class TestRatedVcPosts:
     async def results_post(self, user_db, vc_id):
-        return (await user_db.get_rated_vc(vc_id)).results_post
+        return (await user_db.rated_vcs.get_rated_vc(vc_id)).results_post
 
     async def test_a_contest_that_runs_has_no_post_state(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        vc_id = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
 
         assert await self.results_post(user_db, vc_id) is None
-        assert await user_db.get_unposted_rated_vc_ids() == []
+        assert await user_db.rated_vcs.get_unposted_rated_vc_ids() == []
 
     async def test_a_contest_finished_with_its_results_has_them_to_post(self, user_db):
-        posted = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
-        await user_db.record_rated_vc_results(posted, {2001: 10}, post=True)
-        unposted = await user_db.create_rated_vc(43, 2.0, 3.0, 1001, [2001])
-        await user_db.record_rated_vc_results(unposted, {2001: 10}, post=False)
+        posted = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        await user_db.rated_vcs.record_rated_vc_results(posted, {2001: 10}, post=True)
+        unposted = await user_db.rated_vcs.create_rated_vc(43, 2.0, 3.0, 1001, [2001])
+        await user_db.rated_vcs.record_rated_vc_results(
+            unposted, {2001: 10}, post=False
+        )
 
         assert await self.results_post(user_db, posted) == ResultsPost.NOT_STARTED
         assert await self.results_post(user_db, unposted) == ResultsPost.DONE
-        assert await user_db.get_unposted_rated_vc_ids() == [posted]
+        assert await user_db.rated_vcs.get_unposted_rated_vc_ids() == [posted]
 
-        await user_db.set_rated_vc_results_post(posted, ResultsPost.STARTED)
-        assert await user_db.get_unposted_rated_vc_ids() == [posted]
-        await user_db.set_rated_vc_results_post(posted, ResultsPost.DONE)
-        assert await user_db.get_unposted_rated_vc_ids() == []
+        await user_db.rated_vcs.set_rated_vc_results_post(posted, ResultsPost.STARTED)
+        assert await user_db.rated_vcs.get_unposted_rated_vc_ids() == [posted]
+        await user_db.rated_vcs.set_rated_vc_results_post(posted, ResultsPost.DONE)
+        assert await user_db.rated_vcs.get_unposted_rated_vc_ids() == []
 
     async def test_a_contest_finished_otherwise_has_nothing_to_post(self, user_db):
         # Such as one that the last member left.
-        vc_id = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        vc_id = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
 
-        await user_db.finish_rated_vc(vc_id)
+        await user_db.rated_vcs.finish_rated_vc(vc_id)
 
         assert await self.results_post(user_db, vc_id) == ResultsPost.DONE
-        assert await user_db.get_unposted_rated_vc_ids() == []
+        assert await user_db.rated_vcs.get_unposted_rated_vc_ids() == []
 
     async def test_a_post_that_starts_keeps_its_channel_and_parts(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
-        await user_db.record_rated_vc_results(vc_id, {2001: 10}, post=True)
+        vc_id = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        await user_db.rated_vcs.record_rated_vc_results(vc_id, {2001: 10}, post=True)
 
-        await user_db.start_rated_vc_results_post(
+        await user_db.rated_vcs.start_rated_vc_results_post(
             vc_id, 1_200_000_000_000_000_001, '[]'
         )
 
-        vc = await user_db.get_rated_vc(vc_id)
+        vc = await user_db.rated_vcs.get_rated_vc(vc_id)
         assert (vc.results_post, vc.results_channel_id, vc.results_parts) == (
             ResultsPost.STARTED,
             1200000000000000001,
             '[]',
         )
-        assert await user_db.get_unposted_rated_vc_ids() == [vc_id]
+        assert await user_db.rated_vcs.get_unposted_rated_vc_ids() == [vc_id]
 
     async def test_the_standings_message_is_kept(self, user_db):
-        vc_id = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
+        vc_id = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [2001])
 
-        await user_db.set_rated_vc_standings_message(vc_id, 1_500_000_000_000_000_001)
+        await user_db.rated_vcs.set_rated_vc_standings_message(
+            vc_id, 1_500_000_000_000_000_001
+        )
 
-        vc = await user_db.get_rated_vc(vc_id)
+        vc = await user_db.rated_vcs.get_rated_vc(vc_id)
         assert vc.standings_message_id == 1500000000000000001
 
     async def test_the_results_give_each_rating_before_and_after(self, user_db):
         await user_db.handles.set_handle(1, 1001, 'alice')
         await user_db.handles.set_handle(2, 1002, 'bob')  # in another server only
-        first = await user_db.create_rated_vc(42, 0.0, 1.0, 1001, [1])
-        await user_db.record_rated_vc_results(first, {1: 100})
-        vc_id = await user_db.create_rated_vc(43, 2.0, 3.0, 1001, [1, 2, 3])
-        await user_db.record_rated_vc_results(vc_id, {1: -40, 2: 20, 3: None})
+        first = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 1001, [1])
+        await user_db.rated_vcs.record_rated_vc_results(first, {1: 100})
+        vc_id = await user_db.rated_vcs.create_rated_vc(43, 2.0, 3.0, 1001, [1, 2, 3])
+        await user_db.rated_vcs.record_rated_vc_results(vc_id, {1: -40, 2: 20, 3: None})
         # A later contest, finished since, changes nothing.
-        later = await user_db.create_rated_vc(44, 4.0, 5.0, 1001, [1, 2])
-        await user_db.record_rated_vc_results(later, {1: 7, 2: 7})
+        later = await user_db.rated_vcs.create_rated_vc(44, 4.0, 5.0, 1001, [1, 2])
+        await user_db.rated_vcs.record_rated_vc_results(later, {1: 7, 2: 7})
 
-        rows = await user_db.get_rated_vc_results(vc_id)
+        rows = await user_db.rated_vcs.get_rated_vc_results(vc_id)
 
         # Member 3 took no part, and has no rating from it.
         assert [tuple(row) for row in rows] == [
@@ -2202,17 +2439,17 @@ class TestUpsertsKeepOneRow:
         ('write', 'query', 'expected'),
         [
             (
-                lambda db, n: db.set_reminder_settings(1, n, n + 1, f'[{n}]'),
+                lambda db, n: db.reminders.set_reminder_settings(1, n, n + 1, f'[{n}]'),
                 'SELECT * FROM reminder',
                 (1, 2, 3, '[2]'),
             ),
             (
-                lambda db, n: db.set_rankup_channel(1, n),
+                lambda db, n: db.rank_updates.set_rankup_channel(1, n),
                 'SELECT * FROM rankup',
                 (1, 2),
             ),
             (
-                lambda db, n: db.set_rated_vc_channel(1, n),
+                lambda db, n: db.rated_vcs.set_rated_vc_channel(1, n),
                 'SELECT * FROM rated_vc_settings',
                 (1, 2),
             ),
@@ -2232,7 +2469,7 @@ class TestUpsertsKeepOneRow:
                 (1, 'star', 2),
             ),
             (
-                lambda db, n: db.update_vc_rating(1, 2001, n),
+                lambda db, n: db.rated_vcs.update_vc_rating(1, 2001, n),
                 'SELECT vc_id, user_id, rating FROM rated_vc_users',
                 (1, 2001, 2),
             ),
@@ -2255,8 +2492,8 @@ class TestUpsertsKeepOneRow:
         assert await rows(user_db, query) == [expected]
 
     async def test_auto_role_update_counts_each_enabling(self, user_db):
-        assert await user_db.enable_auto_role_update(1) == 1
-        assert await user_db.enable_auto_role_update(1) == 1
+        assert await user_db.rank_updates.enable_auto_role_update(1) == 1
+        assert await user_db.rank_updates.enable_auto_role_update(1) == 1
         assert await rows(user_db, 'SELECT * FROM auto_role_update') == [(1,)]
 
 
@@ -2388,7 +2625,7 @@ class TestTheDatabaseAllowsOneOngoingRatedVc:
 
     async def test_a_members_rating_in_their_own_is_still_written(self, user_db):
         vc_id = await insert_vc(user_db, RatedVC.ONGOING, 2001)
-        await user_db.update_vc_rating(vc_id, 2001, 1600)  # an upsert
+        await user_db.rated_vcs.update_vc_rating(vc_id, 2001, 1600)  # an upsert
         assert await rows(user_db, 'SELECT rating FROM rated_vc_users') == [(1600,)]
 
     async def test_a_member_cant_be_moved_into_another_ongoing_one(self, user_db):
@@ -2420,22 +2657,26 @@ class TestTheDatabaseAllowsOneOngoingRatedVc:
         reopen = 'UPDATE rated_vcs SET status = ? WHERE id = ?'
         with pytest.raises(sqlite3.IntegrityError, match=user_migrations.RATED_VC_BUSY):
             await user_db.database.execute(reopen, (RatedVC.ONGOING, finished))
-        await user_db.finish_rated_vc(ongoing)
+        await user_db.rated_vcs.finish_rated_vc(ongoing)
         await user_db.database.execute(reopen, (RatedVC.ONGOING, finished))
 
     async def test_a_refused_one_names_the_busy_members_and_fails_cleanly(
         self, user_db
     ):
-        first = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, [2002])
+        first = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, [2002]
+        )
 
         async def change():
             with pytest.raises(RatedVcBusyError) as busy:
-                await user_db.create_rated_vc(43, 1000.0, 2000.0, 1001, [2001, 2002])
+                await user_db.rated_vcs.create_rated_vc(
+                    43, 1000.0, 2000.0, 1001, [2001, 2002]
+                )
             assert busy.value.user_ids == [2002]
 
         # The busy ones are found before anything is written.
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 1
-        assert await user_db.get_ongoing_rated_vc_ids() == [first]
+        assert await user_db.rated_vcs.get_ongoing_rated_vc_ids() == [first]
 
 
 class TestAFileThatBreaksTheRuleAlready:
@@ -2485,13 +2726,13 @@ class TestAFileThatBreaksTheRuleAlready:
             assert await open_duel(user_db, make_problem, 5, 1)
 
             # A rating written into one of them, as an upsert.
-            await user_db.update_vc_rating(2, 2001, 1600)
+            await user_db.rated_vcs.update_vc_rating(2, 2001, 1600)
             # From that rating: the latest vc's.
-            assert await user_db.record_rated_vc_results(1, {2001: 10}) == {
+            assert await user_db.rated_vcs.record_rated_vc_results(1, {2001: 10}) == {
                 2001: (1600, 1610)
             }
-            assert await user_db.leave_ongoing_rated_vc(2001, 1009) == 1
-            await user_db.finish_rated_vc(2)
+            assert await user_db.rated_vcs.leave_ongoing_rated_vc(2001, 1009) == 1
+            await user_db.rated_vcs.finish_rated_vc(2)
         finally:
             await user_db.close()
 
@@ -2510,13 +2751,15 @@ class TestBatches:
         self, user_db
     ):
         members = [2000 + n for n in range(10)]
-        old = await user_db.create_rated_vc(41, 0.0, 1.0, 1001, members[:4])
-        await user_db.record_rated_vc_results(old, {2000: 100, 2001: -50})
-        vc_id = await user_db.create_rated_vc(42, 1000.0, 2000.0, 1001, members)
+        old = await user_db.rated_vcs.create_rated_vc(41, 0.0, 1.0, 1001, members[:4])
+        await user_db.rated_vcs.record_rated_vc_results(old, {2000: 100, 2001: -50})
+        vc_id = await user_db.rated_vcs.create_rated_vc(
+            42, 1000.0, 2000.0, 1001, members
+        )
         deltas = {user_id: 10 for user_id in members} | {2009: None}
 
         async def change():
-            await user_db.record_rated_vc_results(vc_id, deltas)
+            await user_db.rated_vcs.record_rated_vc_results(vc_id, deltas)
 
         assert await fails_cleanly_at_every_statement(user_db.database, change) == 5
         ratings = dict(
@@ -2535,12 +2778,12 @@ class TestBatches:
         for user_id, handle in ((1, 'alice'), (2, 'bob'), (3, 'carol')):
             await user_db.handles.set_handle(user_id, 10, handle)
         await user_db.handles.set_handle(4, 20, 'dave')  # another server
-        first = await user_db.create_rated_vc(41, 0.0, 1.0, 10, [1, 2, 4])
-        await user_db.record_rated_vc_results(first, {1: 30, 2: None, 4: 5})
-        second = await user_db.create_rated_vc(42, 0.0, 1.0, 10, [1])
-        await user_db.record_rated_vc_results(second, {1: -10})
+        first = await user_db.rated_vcs.create_rated_vc(41, 0.0, 1.0, 10, [1, 2, 4])
+        await user_db.rated_vcs.record_rated_vc_results(first, {1: 30, 2: None, 4: 5})
+        second = await user_db.rated_vcs.create_rated_vc(42, 0.0, 1.0, 10, [1])
+        await user_db.rated_vcs.record_rated_vc_results(second, {1: -10})
 
-        ratings = await user_db.get_vc_ratings_for_guild(10)
+        ratings = await user_db.rated_vcs.get_vc_ratings_for_guild(10)
 
         assert ratings == [(1, 'alice', 1520)]
 

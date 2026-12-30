@@ -303,7 +303,9 @@ class Reminders(commands.Cog):
         works_there = discord_common.bot_works_in(self.bot, guild_id)
         if self.start_time_map and works_there:
             with contextlib.suppress(db.DatabaseDisabledError):
-                settings = await self.bot.user_db.get_reminder_settings(guild_id)
+                settings = await self.bot.user_db.reminders.get_reminder_settings(
+                    guild_id
+                )
         wanted: dict[_ReminderKey, list[Any]] = {}
         if settings is not None and self.start_time_map:
             channel_id, role_id = settings[0], settings[1]
@@ -560,7 +562,7 @@ class Reminders(commands.Cog):
                 f'minutes from 1 to {MAX_REMINDER_MINUTES} (30 days).'
             )
         before_sorted = sorted(before, reverse=True)
-        await self.bot.user_db.set_reminder_settings(
+        await self.bot.user_db.reminders.set_reminder_settings(
             ctx.guild.id, ctx.channel.id, role.id, json.dumps(before_sorted)
         )
         await ctx.send(
@@ -578,7 +580,7 @@ class Reminders(commands.Cog):
         Examples:
             ;remind clear
         """
-        await self.bot.user_db.clear_reminder_settings(ctx.guild.id)
+        await self.bot.user_db.reminders.clear_reminder_settings(ctx.guild.id)
         await ctx.send(embed=discord_common.embed_success('Reminder settings cleared'))
         await self._reschedule_tasks(ctx.guild.id)
 
@@ -591,7 +593,7 @@ class Reminders(commands.Cog):
             /remind settings
             ;remind settings
         """
-        settings = await self.bot.user_db.get_reminder_settings(ctx.guild.id)
+        settings = await self.bot.user_db.reminders.get_reminder_settings(ctx.guild.id)
         if settings is None:
             await ctx.send(embed=discord_common.embed_neutral(NO_REMINDERS_TEXT))
             return
@@ -620,7 +622,7 @@ class Reminders(commands.Cog):
         time: the role may have changed since an admin chose it, for example by
         gaining permissions.
         """
-        settings = await self.bot.user_db.get_reminder_settings(guild.id)
+        settings = await self.bot.user_db.reminders.get_reminder_settings(guild.id)
         if settings is None:
             raise ContestCogError(NO_REMINDERS_TEXT)
         _, role_id, _ = settings

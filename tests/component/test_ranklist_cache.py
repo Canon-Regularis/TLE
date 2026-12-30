@@ -1087,7 +1087,7 @@ class VcRatings:
 @pytest.fixture
 def vc_ratings(monkeypatch: pytest.MonkeyPatch) -> VcRatings:
     ratings = VcRatings({1: 1650})
-    monkeypatch.setattr(cf_common, 'user_db', ratings)
+    monkeypatch.setattr(cf_common, 'user_db', SimpleNamespace(rated_vcs=ratings))
     return ratings
 
 
