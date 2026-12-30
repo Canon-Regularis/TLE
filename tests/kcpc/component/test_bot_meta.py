@@ -191,6 +191,27 @@ async def test_the_bot_owner_backs_up_the_databases_without_any_role(
     )
 
 
+async def test_the_bot_owner_sees_the_backups_and_kcpc_s_jobs_on_meta_tasks(
+    bot: TLEBot, guild: MagicMock, posted: AsyncMock
+) -> None:
+    # ;meta tasks reads the bot's own backups and KCPC (#103), not stand-ins.
+    owner = make_member(guild, OWNER_ID)
+
+    await use_prefix(bot, owner, STAFF_CHANNEL_ID, ';meta tasks')
+
+    shown = [
+        field.name
+        for call in posted.await_args_list
+        for embed in call.kwargs['embeds']
+        for field in embed.fields
+        if field.name.startswith('Job ')
+    ]
+    assert bot.kcpc is not None
+    kcpc_jobs = [f'Job `{job.name}`' for job in bot.kcpc.scheduler.status()]
+    assert kcpc_jobs  # KCPC runs, with its jobs
+    assert shown == ['Job `backups.copy`', 'Job `backups.watch`', *kcpc_jobs]
+
+
 @pytest.mark.parametrize('channel_id', [BOT_CHANNEL_ID, GENERAL_ID])
 @pytest.mark.parametrize('content', [';meta backup', ';meta tasks'])
 async def test_the_bot_owner_s_backups_and_tasks_answer_only_in_the_staff_channel(
@@ -209,9 +230,10 @@ async def test_the_bot_owner_s_backups_and_tasks_answer_only_in_the_staff_channe
     decision = cached_decision(ctx)
     assert decision is not None and decision.outcome is Outcome.WRONG_CHANNEL
     assert not list((tmp_path / 'db' / 'backups').glob('*.bak'))
-    # Only the refusal, which names no file and no task.
+    # Only the refusal, which names no file and no job.
     for call in posted.await_args_list:
         assert 'kcpc.db' not in str(call)
+        assert 'backups.copy' not in str(call)
 
 
 async def test_the_bot_owner_reloads_a_cache_without_any_role(

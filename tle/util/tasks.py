@@ -10,6 +10,7 @@ from typing import Any
 from discord.ext import commands
 
 import tle.util.codeforces_common as cf_common
+from tle.kcpc.core.errors import MAX_ERROR_LENGTH, describe_error
 from tle.util import codeforces_api as cf
 from tle.util.events import Event, Subscription
 
@@ -17,8 +18,6 @@ from tle.util.events import Event, Subscription
 # an hour, until a wait succeeds.
 WAIT_RETRY_FIRST = 60.0
 WAIT_RETRY_MAX = 30 * 60.0
-# The longest last error kept, as KCPC's scheduler keeps its jobs'.
-_MAX_ERROR_LENGTH = 500
 
 # How a task pauses after a failed wait: tests replace it.
 _pause = asyncio.sleep
@@ -26,15 +25,6 @@ _pause = asyncio.sleep
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def describe_error(error: BaseException) -> str:
-    """``'Type: message'``, cut to fit a status."""
-    message = str(error)
-    text = f'{type(error).__name__}: {message}' if message else type(error).__name__
-    if len(text) <= _MAX_ERROR_LENGTH:
-        return text
-    return text[: _MAX_ERROR_LENGTH - 1] + '\N{HORIZONTAL ELLIPSIS}'
 
 
 class TaskError(commands.CommandError):
@@ -371,7 +361,7 @@ class Task:
 
     def _record_failure(self, error: BaseException) -> None:
         self._failures += 1
-        self._last_error = describe_error(error)
+        self._last_error = describe_error(error, limit=MAX_ERROR_LENGTH)
 
     async def _task(self) -> None:
         # Background work, even when a command started the task: it waits its

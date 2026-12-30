@@ -3003,7 +3003,7 @@ async def test_the_refresh_job_keeps_a_list_it_cannot_fetch_without_failing(
         await load_lists(services)  # which doesn't raise
 
     # At INFO, without a traceback: neither the cog nor the scheduler warns,
-    # and /kcpc status doesn't count it as a failure of the job. (The sites'
+    # and the job's status (on ;meta tasks) doesn't count it as a failure. (The sites'
     # clients are fakes here. While AtCoder Problems is down, KCPC's real HTTP
     # client warns on its own, at the first failure and then at most once an
     # hour; see test_http.py.)
@@ -3198,41 +3198,33 @@ async def test_the_refresh_job_fails_only_for_a_bug_and_names_only_its_platform(
 
 
 @pytest.mark.parametrize(
-    ('error', 'shown'),
+    ('error', 'counted'),
     [
-        (cf.CodeforcesApiError, ['Failures: 0']),
+        (cf.CodeforcesApiError, (0, None)),
         (
             RuntimeError,
-            [
-                'Failures: 3',
-                'Last error: `RuntimeError: Could not refresh the problem lists of: '
-                'Codeforces`',
-            ],
+            (3, 'RuntimeError: Could not refresh the problem lists of: Codeforces'),
         ),
     ],
     ids=['site down', 'bug'],
 )
-async def test_kcpc_status_counts_only_bugs_as_failures_of_the_refresh_job(
-    bot: KcpcBot,
-    guild: MagicMock,
+async def test_only_bugs_count_as_failures_of_the_refresh_job(
+    bot: KcpcBot,  # its cog adds the job
     services: KcpcServices,
     codeforces: FakeCodeforces,
     error: type[Exception],
-    shown: list[str],
+    counted: tuple[int, str | None],
 ) -> None:
     codeforces.errors['problemset'] = error()
     for _ in range(3):
         with contextlib.suppress(RuntimeError):  # how a bug fails the job
             await load_lists(services)
-    bot.owner_id = ADMIN  # only the bot owner sees the jobs
-    ctx = make_context(bot, guild, make_member(manage_guild=True), slash=True)
 
-    await run(bot, 'kcpc status', ctx)
-
-    job = dict(fields(reply(ctx, ephemeral=True)))['Job `problems.refresh`']
-    assert job is not None
-    counted = ('Failures', 'Last error')
-    assert [line for line in job.splitlines() if line.startswith(counted)] == shown
+    # What ;meta tasks shows of the job.
+    [job] = [
+        job for job in services.scheduler.status() if job.name == 'problems.refresh'
+    ]
+    assert (job.failures, job.last_error) == counted
 
 
 async def test_the_weekly_job_retries_a_post_it_couldnt_deliver_with_the_same_problem(

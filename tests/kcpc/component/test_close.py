@@ -24,6 +24,7 @@ from tle.cogs import meta
 from tle.kcpc.core.backups import Backups
 from tle.kcpc.services import KcpcServices
 from tle.util import codeforces_api as cf, shutdown, tasks
+from tle.util.tasks import TaskPhase
 
 # The steps, in the order they run.
 STEPS = (
@@ -95,6 +96,10 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> Steps:
     return made
 
 
+async def idle(arg: object) -> None:
+    pass
+
+
 def attach_the_rest(bot: TLEBot, steps: Steps) -> None:
     """What the booted bot lacks: an OAuth server and TLE's cache. Its user
     database's close is recorded too.
@@ -117,12 +122,26 @@ async def test_the_bot_closes_in_order(
 ) -> None:
     async with booted(db_path) as bot:
         attach_the_rest(bot, steps)
+        backups, kcpc = bot.backups, bot.kcpc
+        assert backups is not None and kcpc is not None
+        # The booted bot is never ready, so none of its own tasks starts: start
+        # one, as the caches do.
+        task = tasks.Task('CloseTest', idle, tasks.Waiter.fixed_delay(3600))
+        task.start()
+        assert backups._scheduler.running and kcpc.scheduler.running
 
         await bot.close()
 
         assert steps.ran == list(STEPS)
         assert bot.closed_cleanly is True
         assert bot.extensions == {}
+        # Every background job ;meta tasks lists is stopped (#103): TLE's
+        # tasks, the backups' jobs and KCPC's.
+        assert [(s.name, s.phase) for s in tasks.statuses()] == [
+            ('CloseTest', TaskPhase.STOPPED)
+        ]
+        assert not backups._scheduler.running
+        assert not kcpc.scheduler.running
     assert shutdown_errors(caplog) == []
 
 

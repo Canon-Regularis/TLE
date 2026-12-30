@@ -15,6 +15,7 @@ from discord.ext import commands
 # Imported before tle.util.tasks, which can't be imported first: its import of
 # codeforces_common loads the caches, which import tasks back.
 import tle.util.codeforces_common  # noqa: F401
+from tle.kcpc.core.errors import MAX_ERROR_LENGTH, describe_error
 from tle.util import codeforces_api as cf, tasks as tle_tasks
 from tle.util.events import ContestListRefresh, EventSystem
 from tle.util.tasks import (
@@ -304,6 +305,15 @@ def failing_task(error, handled):
 
 
 class TestTaskErrors:
+    async def test_a_long_error_is_kept_to_500_characters(self):
+        t = failing_task(ValueError('x' * 1000), [])
+
+        await t.manual_trigger()
+
+        text = t.status().last_error
+        assert text == 'ValueError: ' + 'x' * 487 + '\N{HORIZONTAL ELLIPSIS}'
+        assert len(text) == MAX_ERROR_LENGTH
+
     @pytest.mark.parametrize(
         'make_error',
         [
@@ -914,7 +924,7 @@ class TestStopping:
         assert status.phase is TaskPhase.STOPPED
         assert (status.failures, status.last_error) == (
             1,
-            tle_tasks.describe_error(error),
+            describe_error(error, limit=MAX_ERROR_LENGTH),
         )
 
     async def test_a_wait_that_fails_as_it_stops_ends_and_is_logged(
@@ -1176,14 +1186,6 @@ class TestStatus:
         await run
 
         assert (status.phase, status.running_since) == (TaskPhase.RUNNING, now)
-
-    def test_a_long_error_is_cut_to_500_characters(self):
-        text = tle_tasks.describe_error(ValueError('x' * 1000))
-
-        assert len(text) == 500
-        assert text.startswith('ValueError: xxx')
-        assert text.endswith('\N{HORIZONTAL ELLIPSIS}')
-        assert tle_tasks.describe_error(KeyError()) == 'KeyError'
 
     async def test_stop_all_stops_every_task_running_here(self):
         # Each in its run, which takes a few turns to end once cancelled.

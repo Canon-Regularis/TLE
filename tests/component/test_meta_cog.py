@@ -11,7 +11,7 @@ import logging
 import subprocess
 import threading
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -31,12 +31,15 @@ from tle.cogs.meta import (
     NO_DATABASE_FILES_TEXT,
     NO_DM_DELETE_AFTER,
     NO_DM_TEXT,
-    NO_TASKS_TEXT,
+    NO_JOBS_TEXT,
     Meta,
     git_history,
 )
 from tle.kcpc.core.backups import Copy, CopyResult
-from tle.util import shutdown, tasks as tle_tasks
+from tle.kcpc.core.clock import FakeClock
+from tle.kcpc.core.schedule import Every
+from tle.kcpc.core.scheduler import JobStatus, ScheduledJob, Scheduler
+from tle.util import discord_common, shutdown, tasks as tle_tasks
 from tle.util.tasks import TaskPhase, TaskStatus
 
 # Real snowflakes are 64-bit, so use big ones.
@@ -541,7 +544,7 @@ async def test_tasks_shows_each_task_s_status(
     await Meta.tasks_.callback(cog, ctx)
 
     [embed] = ctx.send.await_args.kwargs['embeds']  # type: ignore[attr-defined]
-    assert embed.title == 'Tasks'
+    assert embed.title == 'Background jobs'
     assert [(field.name, field.value) for field in embed.fields] == [
         (
             'Task `ContestCacheUpdate`',
@@ -563,7 +566,174 @@ async def test_tasks_says_when_none_has_started(
 
     await Meta.tasks_.callback(cog, ctx)
 
-    ctx.send.assert_awaited_once_with(NO_TASKS_TEXT)  # type: ignore[attr-defined]
+    ctx.send.assert_awaited_once_with(NO_JOBS_TEXT)  # type: ignore[attr-defined]
+
+
+def job_status(name: str, **changes: Any) -> JobStatus:
+    values: dict[str, Any] = {
+        'name': name,
+        'description': 'every 5 minutes',
+        'persistent': False,
+        'running': False,
+        'next_run': None,
+        'last_slot': None,
+        'failures': 0,
+        'last_error': None,
+    }
+    return JobStatus(**(values | changes))
+
+
+@pytest.mark.parametrize(
+    ('status', 'state'),
+    [
+        (job_status('a', running=True, next_run=NOW), 'Running now'),
+        (job_status('a', next_run=NOW), f'Next run {relative(NOW)}'),
+        (job_status('a'), 'Not scheduled'),
+    ],
+    ids=['running', 'timed', 'unscheduled'],
+)
+def test_each_job_says_its_schedule_and_what_it_does_now(
+    status: JobStatus, state: str
+) -> None:
+    assert meta._describe_job(status) == [
+        'every 5 minutes',
+        state,
+        'Last slot: never',
+        'Failures: 0',
+    ]
+
+
+def test_a_job_that_failed_says_its_last_slot_and_why() -> None:
+    status = job_status(
+        'a', last_slot=NOW, failures=2, last_error='OSError: ' + 'x' * 400
+    )
+
+    lines = meta._describe_job(status)
+
+    assert lines[2:4] == [f'Last slot: {relative(NOW)}', 'Failures: 2']
+    # Cut to 300 characters, in code, as a task's is.
+    assert lines[4] == (
+        f'Last error: `{discord_common.fit("OSError: " + "x" * 400, 300)}`'
+    )
+    assert len(lines[4]) < len('Last error: ') + 310
+
+
+class FakeBackupJobs:
+    """Backups whose own jobs are as ``statuses`` say."""
+
+    def __init__(self, statuses: list[JobStatus]) -> None:
+        self.statuses = statuses
+
+    def jobs(self) -> list[JobStatus]:
+        return self.statuses
+
+
+async def failing_scheduler() -> Scheduler:
+    """KCPC's scheduler, not started, with a job that has failed once and
+    another that hasn't run.
+    """
+
+    async def fail(slot: datetime) -> None:
+        raise OSError('codeforces.com is down')
+
+    scheduler = Scheduler(None, FakeClock(NOW))
+    scheduler.add(
+        ScheduledJob(
+            'contests.sync.codeforces',
+            Every(timedelta(minutes=5)),
+            fail,
+            persistent=False,
+        )
+    )
+    scheduler.add(
+        ScheduledJob(
+            'accounts.refresh',
+            Every(timedelta(hours=6)),
+            noop_handler,
+            persistent=False,
+        )
+    )
+    with pytest.raises(OSError):
+        await scheduler.run_slot('contests.sync.codeforces')
+    return scheduler
+
+
+async def noop_handler(slot: datetime) -> None:
+    pass
+
+
+async def test_tasks_shows_tle_s_tasks_then_the_backups_then_kcpc_s_jobs(
+    cog: Meta, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        tle_tasks,
+        'statuses',
+        lambda: [task_status('ContestCacheUpdate', TaskPhase.WAITING, next_run=NOW)],
+    )
+    bot.backups = FakeBackupJobs([job_status('backups.copy', next_run=NOW)])
+    bot.kcpc = MagicMock(scheduler=await failing_scheduler())
+    ctx = make_context(bot, slash=False)
+
+    await Meta.tasks_.callback(cog, ctx)
+
+    [embed] = ctx.send.await_args.kwargs['embeds']  # type: ignore[attr-defined]
+    assert embed.title == 'Background jobs'
+    assert [(field.name, field.value) for field in embed.fields] == [
+        (
+            'Task `ContestCacheUpdate`',
+            f'Next run {relative(NOW)}\nLast run: never\nFailures: 0',
+        ),
+        (
+            'Job `backups.copy`',
+            f'every 5 minutes\nNext run {relative(NOW)}\nLast slot: never\nFailures: 0',
+        ),
+        (
+            'Job `accounts.refresh`',
+            'every 6h\nNot scheduled\nLast slot: never\nFailures: 0',
+        ),
+        (
+            'Job `contests.sync.codeforces`',
+            'every 5m\nNot scheduled\nLast slot: never\nFailures: 1\n'
+            'Last error: `OSError: codeforces.com is down`',
+        ),
+    ]
+
+
+async def test_tasks_with_kcpc_off_shows_tle_s_tasks_and_the_backups(
+    cog: Meta, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        tle_tasks, 'statuses', lambda: [task_status('OrzUpdate', TaskPhase.STOPPED)]
+    )
+    bot.backups = FakeBackupJobs([job_status('backups.watch')])
+    bot.kcpc = None
+    ctx = make_context(bot, slash=False)
+
+    await Meta.tasks_.callback(cog, ctx)
+
+    [embed] = ctx.send.await_args.kwargs['embeds']  # type: ignore[attr-defined]
+    assert [field.name for field in embed.fields] == [
+        'Task `OrzUpdate`',
+        'Job `backups.watch`',
+    ]
+
+
+async def test_tasks_with_only_kcpc_s_jobs_shows_them(
+    cog: Meta, bot: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # TLE's tasks not started yet, and no backups: they failed to start,
+    # which leaves KCPC running.
+    monkeypatch.setattr(tle_tasks, 'statuses', lambda: [])
+    bot.kcpc = MagicMock(scheduler=await failing_scheduler())
+    ctx = make_context(bot, slash=False)
+
+    await Meta.tasks_.callback(cog, ctx)
+
+    [embed] = ctx.send.await_args.kwargs['embeds']  # type: ignore[attr-defined]
+    assert [field.name for field in embed.fields] == [
+        'Job `accounts.refresh`',
+        'Job `contests.sync.codeforces`',
+    ]
 
 
 async def test_many_tasks_fit_discord_s_limits(

@@ -18,6 +18,7 @@ from tle.util.context import GuildContext
 
 if TYPE_CHECKING:
     from tle.__main__ import TLEBot
+    from tle.kcpc.core.scheduler import JobStatus
     from tle.util.tasks import TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ NO_BACKUPS_TEXT = (
     'start (see the log).'
 )
 NO_DATABASE_FILES_TEXT = 'There is no database file to back up.'
-NO_TASKS_TEXT = 'No task has started yet.'
+NO_JOBS_TEXT = 'No background job has started yet.'
 # How long ;meta kill lets the bot close before it ends the process anyway, in
 # seconds: longer than the bot's own close steps take at most.
 KILL_TIME_LIMIT = 90.0
@@ -113,6 +114,29 @@ def _describe_task(status: 'TaskStatus') -> list[str]:
     lines = [
         state,
         f'Last run: {_when(status.last_run)}',
+        f'Failures: {status.failures}',
+    ]
+    if status.last_error is not None:
+        error = discord_common.fit(status.last_error, 300)
+        lines.append(f'Last error: {markdown.code(error)}')
+    return lines
+
+
+def _describe_job(status: 'JobStatus') -> list[str]:
+    """What ;meta tasks says of a scheduler's job, KCPC's or the backups': its
+    schedule, what it does now, its last slot, its failures in a row and its
+    last error.
+    """
+    if status.running:
+        state = 'Running now'
+    elif status.next_run is not None:
+        state = f'Next run {_when(status.next_run)}'
+    else:
+        state = 'Not scheduled'
+    lines = [
+        status.description,
+        state,
+        f'Last slot: {_when(status.last_slot)}',
         f'Failures: {status.failures}',
     ]
     if status.last_error is not None:
@@ -250,29 +274,39 @@ class Meta(commands.Cog):
         await ctx.send('\n'.join(lines) or NO_DATABASE_FILES_TEXT)
 
     @meta.command(
-        name='tasks', brief="Show the bot's background tasks and how they are doing"
+        name='tasks', brief="Show the bot's background jobs and how they are doing"
     )
     async def tasks_(self, ctx: GuildContext) -> None:
-        """Show each of TLE's background tasks, such as the updates of the
-        Codeforces caches: whether it runs or waits, when it next runs, when it
-        last ran, how many times in a row it has failed, and its last error.
-        KCPC's jobs are on /kcpc status.
+        """Show every background job: TLE's tasks, such as the updates of the
+        Codeforces caches, then the backups' jobs, then KCPC's jobs while KCPC
+        runs. Each says whether it runs or waits, when it next runs, when a
+        task last ran or a job's last slot was done (a failed run leaves the
+        slot as it was), how many times in a row it has failed, and its last
+        error.
         """
         # Here, not at the top: tasks can't be imported before
         # codeforces_common, which brings the caches in.
         from tle.util import tasks
 
-        statuses = tasks.statuses()
-        if not statuses:
-            await ctx.send(NO_TASKS_TEXT)
+        fields = [
+            (f'Task {markdown.code(status.name)}', _describe_task(status))
+            for status in tasks.statuses()
+        ]
+        backups = getattr(self.bot, 'backups', None)
+        kcpc = getattr(self.bot, 'kcpc', None)
+        jobs = [
+            *(backups.jobs() if backups is not None else ()),
+            *(kcpc.scheduler.status() if kcpc is not None else ()),
+        ]
+        fields += [
+            (f'Job {markdown.code(status.name)}', _describe_job(status))
+            for status in jobs
+        ]
+        if not fields:
+            await ctx.send(NO_JOBS_TEXT)
             return
         pages = discord_common.embed_pages(
-            discord.Embed(title='Tasks'),
-            (
-                (f'Task {markdown.code(status.name)}', _describe_task(status))
-                for status in statuses
-            ),
-            discord.Embed,
+            discord.Embed(title='Background jobs'), fields, discord.Embed
         )
         for batch in discord_common.embed_batches(pages):
             await ctx.send(embeds=batch)

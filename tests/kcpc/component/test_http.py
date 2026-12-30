@@ -261,6 +261,29 @@ def time_out(monkeypatch: pytest.MonkeyPatch, client: HttpClient, *calls: int) -
 
 
 class TestGet:
+    async def test_a_long_error_is_logged_whole(
+        self,
+        site: FakeSite,
+        make_client: ClientFactory,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # The log keeps all of it: only a status cuts an error to 500.
+        caplog.set_level(logging.INFO, logger=HTTP_LOGGER)
+        client = make_client(HostPolicy(max_attempts=1))
+        problem = 'x' * 600
+
+        async def refuse(*args: Any, **kwargs: Any) -> Any:
+            raise OSError(problem)
+
+        monkeypatch.setattr(client, '_send', refuse)
+        with pytest.raises(ExternalServiceError):
+            await client.get(site.url('/down'), service='Site')
+
+        assert http_messages(caplog) == [
+            f'GET {site.url("/down")} failed after 1 attempt(s): OSError: {problem}'
+        ]
+
     async def test_sends_the_user_agent(
         self, site: FakeSite, make_client: ClientFactory
     ) -> None:
