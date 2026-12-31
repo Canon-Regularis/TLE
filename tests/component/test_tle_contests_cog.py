@@ -62,6 +62,8 @@ from tle.util.codeforces_api import (
 from tle.util.db.user_db_conn import UserDbConn
 from tle.util.ranklist import Ranklist
 from tle.util.standings import (
+    NAME_LIMIT,
+    PROBLEMS_LEFT_OUT_NOTE,
     UNLISTED_NOTE,
     ContestCogError,
     cf_or_ioi_table,
@@ -496,6 +498,225 @@ def test_only_a_page_with_a_member_left_out_explains_the_mark() -> None:
     assert UNLISTED_NOTE not in second
     # Fifteen rows a page.
     assert [len(data_lines(page)) for page in (first, second)] == [15, 3]
+
+
+def wide_ranklist(contest: Contest, problems: int, rows: int) -> Ranklist:
+    """Rated standings of ``contest`` with ``problems`` problems, each solved
+    by every one of ``rows`` contestants whose handles are 24 characters, the
+    longest Codeforces allows.
+    """
+    indices = [
+        f'{chr(ord("A") + number % 26)}{number // 26 or ""}'
+        for number in range(problems)
+    ]
+    if contest.type == 'ICPC':
+        result = ProblemResult(
+            points=1.0,
+            penalty=99,
+            rejectedAttemptCount=12,
+            type='FINAL',
+            bestSubmissionTimeSeconds=600,
+        )
+    else:
+        points = 4500.0 if contest.type == 'CF' else 37.25
+        result = ProblemResult(
+            points=points,
+            penalty=None,
+            rejectedAttemptCount=0,
+            type='FINAL',
+            bestSubmissionTimeSeconds=600,
+        )
+    standings = [
+        make_row(
+            f'contestant{rank:03}'.ljust(24, 'x'), 45000.0 - rank, 99999, rank=rank
+        )._replace(problemResults=[result] * problems)
+        for rank in range(1, rows + 1)
+    ]
+    ranklist = Ranklist(
+        contest,
+        [watermelon(contest)._replace(index=index) for index in indices],
+        standings,
+        0.0,
+        is_rated=True,
+    )
+    ranklist.set_official_results(
+        [make_change(row.party.members[0].handle, row.rank, -1234) for row in standings]
+    )
+    return ranklist
+
+
+@pytest.mark.parametrize('kind', ['CF', 'ICPC', 'IOI'])
+async def test_ranklist_pages_fit_in_a_message(
+    cog: Contests, bot: MagicMock, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # Fifteen rows of 26 problems were longer than the 2000 characters of a
+    # message, which Discord refused.
+    contest = make_contest('FINISHED')._replace(type=kind)
+    ranklist = wide_ranklist(contest, 26, 30)
+    bot.cf_cache.contest_cache.get_contest.return_value = contest
+    paginate = AsyncMock()
+    monkeypatch.setattr(contests.paginator, 'paginate', paginate)
+    handles = [row.party.members[0].handle for row in ranklist.standings]
+
+    await cog._show_ranklist(
+        make_channel(BOT_CHANNEL_ID), CONTEST_ID, handles, ranklist
+    )
+
+    pages = [content for content, _ in paginate.await_args.args[1]]
+    assert all(len(page) <= 2000 for page in pages)
+    rows = [data_lines(page) for page in pages]
+    assert all(0 < len(page) < 15 for page in rows)
+    # Each contestant once, in order, with every problem's column.
+    assert [cells[1] for page in rows for cells in page] == [
+        f'{handle}:' for handle in handles
+    ]
+    assert PROBLEMS_LEFT_OUT_NOTE not in ''.join(pages)
+    assert pages[-1].endswith(f' # Page: {len(pages)} / {len(pages)}```')
+
+
+@pytest.mark.parametrize(
+    ('kind', 'scores'),
+    [('CF', ['44999']), ('ICPC', ['44999', '99999']), ('IOI', ['44999.0'])],
+)
+def test_a_page_too_wide_for_one_row_leaves_the_problems_out(
+    kind: str, scores: list[str]
+) -> None:
+    contest = make_contest('FINISHED')._replace(type=kind)
+    ranklist = wide_ranklist(contest, 90, 20)
+    standings = standing_rows(
+        ranklist,
+        [row.party.members[0].handle for row in ranklist.standings],
+        virtual_only=False,
+    )
+
+    pages = make_pages(
+        contest,
+        [problem.index for problem in ranklist.problems],
+        standings,
+        [-1234] * len(standings),
+    )
+
+    assert all(len(content) <= 2000 for content, _ in pages)
+    assert all(PROBLEMS_LEFT_OUT_NOTE in content.splitlines() for content, _ in pages)
+    assert [rows for _, rows in pages] == [15, 5]
+    # Rank, handle, points (and penalty) and change alone, with no problem's
+    # score taking the change's place.
+    first, *_ = data_lines(pages[0].content)
+    assert first == ['1', 'contestant001xxxxxxxxxxx:', *scores, '-1234']
+
+
+@pytest.mark.parametrize('rows', [15, 30])
+def test_pages_that_fit_whole_are_as_they_were(rows: int) -> None:
+    # Each page is measured with its own footer: none on a single page, and
+    # 'Page: 1 / 2' is shorter than the widest there could be.
+    contest = make_contest('FINISHED')
+    ranklist = wide_ranklist(contest, 10, rows)
+    standings = standing_rows(
+        ranklist,
+        [row.party.members[0].handle for row in ranklist.standings],
+        virtual_only=False,
+    )
+    indices = [problem.index for problem in ranklist.problems]
+    deltas: list[int | None] = [-1234] * rows
+    whole = make_pages(contest, indices, standings, deltas, limit=10**6)
+
+    pages = make_pages(
+        contest, indices, standings, deltas, limit=max(len(page) for page, _ in whole)
+    )
+
+    assert pages == whole
+    assert [count for _, count in pages] == [15] * (rows // 15)
+
+
+def test_pages_fit_whatever_the_limit() -> None:
+    # Each page is measured with its own footer, 'Page: i / n', so the page
+    # count must settle before it is drawn. Every limit is tried, from pages of
+    # a few rows to pages of 15: the ones where packing again for the real page
+    # count changes a page (403, 404, 459, 466, 467 and 521 here, where a page
+    # at the limit gets a footer one digit wider) are few and apart.
+    contest = make_contest('FINISHED')
+    ranklist = wide_ranklist(contest, 3, 40)
+    standings = standing_rows(
+        ranklist,
+        [row.party.members[0].handle for row in ranklist.standings],
+        virtual_only=False,
+    )
+    indices = [problem.index for problem in ranklist.problems]
+
+    for limit in range(400, 700):
+        pages = make_pages(contest, indices, standings, [-1234] * 40, limit=limit)
+        assert all(len(content) <= limit for content, _ in pages), limit
+        assert sum(rows for _, rows in pages) == 40
+
+
+def test_a_page_that_fits_whole_among_ten_is_as_it_was() -> None:
+    # Page 1, of long names, is the longest. Measured with its own footer,
+    # 'Page: 1 / 10', it fits whole at its own length; measured with the last
+    # page's, 'Page: 10 / 10', it would lose a row.
+    contest = make_contest('FINISHED')
+    names = [
+        f'first{rank:02}' + 'x' * 20 if rank <= 15 else f'r{rank}'
+        for rank in range(1, 151)
+    ]
+    standings = [
+        (name, make_row(name, 500, rank=rank)) for rank, name in enumerate(names, 1)
+    ]
+    deltas: list[int | None] = [-1234] * 150
+    whole = make_pages(contest, ['A'], standings, deltas, limit=10**6)
+    assert max(whole, key=lambda page: len(page.content)) == whole[0]
+
+    pages = make_pages(contest, ['A'], standings, deltas, limit=len(whole[0].content))
+
+    assert pages == whole
+    assert [rows for _, rows in pages] == [15] * 10
+
+
+def test_a_page_after_a_longer_one_takes_as_many_rows_as_fit() -> None:
+    # Page 1 of short names fits whole. The long names after it fit fewer to a
+    # page than it held, but more than one.
+    contest = make_contest('FINISHED')
+    names = [
+        f'r{rank}' if rank <= 15 else f'second{rank}' + 'x' * 30
+        for rank in range(1, 41)
+    ]
+    standings = [
+        (name, make_row(name, 500, rank=rank)) for rank, name in enumerate(names, 1)
+    ]
+    deltas: list[int | None] = [-1234] * 40
+    whole = make_pages(contest, ['A'], standings, deltas, limit=10**6)
+    limit = len(whole[0].content)
+
+    pages = make_pages(contest, ['A'], standings, deltas, limit=limit)
+
+    assert all(len(content) <= limit for content, _ in pages)
+    assert [rows for _, rows in pages] == [15, 5, 5, 5, 5, 5]
+
+
+def test_a_name_too_long_for_a_page_is_cut() -> None:
+    contest = make_contest('FINISHED')
+    team = 'A team with a very long name ' * 100
+    standings = [
+        ('Short', make_row('Short', 500, rank=1)),
+        (team, make_row(team, 400, rank=2, team=['alice'])),
+        *(
+            (f'after{rank}', make_row(f'after{rank}', 300, rank=rank))
+            for rank in range(3, 8)
+        ),
+    ]
+
+    pages = make_pages(contest, ['A'], standings)
+
+    assert all(len(content) <= 2000 for content, _ in pages)
+    # The page from the team on takes every row left, more than the one row of
+    # the page before it.
+    assert [rows for _, rows in pages] == [1, 6]
+    first, second = (content for content, _ in pages)
+    assert PROBLEMS_LEFT_OUT_NOTE not in first
+    assert PROBLEMS_LEFT_OUT_NOTE in second
+    assert f'{team[: NAME_LIMIT - 1]}…:' in second
+    assert [cells[1] for cells in data_lines(second)][1:] == [
+        f'after{rank}:' for rank in range(3, 8)
+    ]
 
 
 async def test_standings_go_by_rank_then_by_score(

@@ -1373,22 +1373,29 @@ class Handles(commands.Cog):
             ;handle unmagic_debug tourist
             ;handle unmagic_debug tourist Petr +skip_filter
         """
-        handles = list(args)
-        skip_filter = False
-        if '+skip_filter' in handles:
-            handles.remove('+skip_filter')
-            skip_filter = True
+        skip_filter = '+skip_filter' in args
+        # Each handle once, whatever its case, as Codeforces may answer once
+        # for a handle asked for twice; the first spelling is kept.
+        distinct: dict[str, str] = {}
+        for handle in args:
+            if handle != '+skip_filter':
+                distinct.setdefault(handle.lower(), handle)
+        handles = list(distinct.values())
+        if not handles:
+            raise HandleCogError('Give at least one handle.')
         handle_cf_user_mapping = await cf.resolve_redirects(handles, skip_filter)
 
-        lines = ['Resolved handles:']
-        for handle, cf_user in handle_cf_user_mapping.items():
-            if cf_user:
-                lines.append(
-                    f'{markdown.escape(handle)} -> {markdown.escape(cf_user.handle)}'
-                )
-            else:
-                lines.append(f'{markdown.escape(handle)} -> None')
-        await ctx.send(embed=discord_common.embed_success('\n'.join(lines)))
+        lines = ['Resolved handles:'] + [
+            f'{markdown.escape(handle)} -> {markdown.escape(cf_user.handle)}'
+            for handle, cf_user in handle_cf_user_mapping.items()
+        ]
+        # Many handles pass the length of one embed: as many as it takes.
+        embeds = [
+            discord_common.embed_success(chunk)
+            for chunk in discord_common.chunks(lines, discord_common.DESCRIPTION_LIMIT)
+        ]
+        for batch in discord_common.embed_batches(embeds):
+            await ctx.send(embeds=batch)
 
     async def _unmagic_handles(
         self, ctx: GuildContext, pairs: builtins.list[tuple[int, str]]

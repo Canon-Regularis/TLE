@@ -387,6 +387,69 @@ async def test_handle_unmagic_without_a_linked_handle_says_so(
     ctx.command.reset_cooldown.assert_called_once_with(ctx)
 
 
+def sent_embeds(ctx: MagicMock) -> list[list[discord.Embed]]:
+    """The embeds of each message that ``ctx``'s command sent."""
+    return [sent.kwargs['embeds'] for sent in ctx.send.await_args_list]
+
+
+async def test_handle_unmagic_debug_asks_once_for_a_handle_typed_twice(
+    cog: Any, ctx: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codeforces may answer once for a handle asked for twice, which matched
+    # no handle with no user and failed.
+    resolve = AsyncMock(return_value={'Tourist': codeforces_user('tourist')})
+    monkeypatch.setattr(cf, 'resolve_redirects', resolve)
+
+    await type(cog).unmagic_debug.callback(
+        cog, ctx, 'Tourist', 'tourist', '+skip_filter', 'TOURIST', 'Petr'
+    )
+
+    resolve.assert_awaited_once_with(['Tourist', 'Petr'], True)
+    [[embed]] = sent_embeds(ctx)
+    assert embed.description == 'Resolved handles:\nTourist -> tourist'
+
+
+async def test_handle_unmagic_debug_splits_a_long_answer(
+    cog: Any, ctx: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One embed holds 4096 characters, and Discord refused a longer answer.
+    typed = [f'handle{number:04}abcdefghijkl' for number in range(300)]
+    renamed = {handle: codeforces_user(handle + 'renamed') for handle in typed}
+    monkeypatch.setattr(cf, 'resolve_redirects', AsyncMock(return_value=renamed))
+
+    await type(cog).unmagic_debug.callback(cog, ctx, *typed)
+
+    messages = sent_embeds(ctx)
+    embeds = [embed for message in messages for embed in message]
+    assert len(embeds) > 1
+    assert all(len(embed.description or '') <= 4096 for embed in embeds)
+    assert all(
+        len(message) <= 10 and sum(map(len, message)) <= 6000 for message in messages
+    )
+    lines = '\n'.join(embed.description or '' for embed in embeds).split('\n')
+    assert lines == ['Resolved handles:'] + [
+        f'{handle} -> {handle}renamed' for handle in typed
+    ]
+
+
+@pytest.mark.parametrize('args', [(), ('+skip_filter',)])
+async def test_handle_unmagic_debug_without_a_handle_asks_for_one(
+    handles: ModuleType,
+    cog: Any,
+    ctx: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+) -> None:
+    resolve = AsyncMock(return_value={})
+    monkeypatch.setattr(cf, 'resolve_redirects', resolve)
+
+    with pytest.raises(handles.HandleCogError) as raised:
+        await type(cog).unmagic_debug.callback(cog, ctx, *args)
+
+    assert str(raised.value) == 'Give at least one handle.'
+    resolve.assert_not_awaited()
+
+
 async def test_handle_unmagic_all_types_while_it_asks_codeforces(
     cog: Any, ctx: MagicMock, user_db: UserDbConn, monkeypatch: pytest.MonkeyPatch
 ) -> None:

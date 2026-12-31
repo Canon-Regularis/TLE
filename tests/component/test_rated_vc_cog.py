@@ -99,6 +99,7 @@ from tle.util import (
 from tle.util.codeforces_api import (
     Member,
     Party,
+    ProblemResult,
     RanklistRow,
     RatingChange,
     Submission,
@@ -2643,6 +2644,104 @@ def test_standings_too_long_for_one_message_are_cut_with_a_note(
     assert sum(len(embed) for embed in embeds) <= 6000
     shown = len(standings_rows(embeds))
     assert shown < 200
+    assert embeds[0].fields[-1].value == f'The top {shown} of 200.'
+
+
+def test_rated_standings_pages_hold_15_rows_longer_than_a_message(
+    cog: RatedVc, clock: Clock
+) -> None:
+    # An embed holds 4096 characters, so its pages stay as they were: they
+    # need not fit the 2000 of a message's text, as ;ranklist's do.
+    handles = [f'member{number:02}'.ljust(24, 'x') for number in range(15)]
+    contest = make_contest('FINISHED')
+    problems = [
+        watermelon(contest)._replace(index=chr(ord('A') + number))
+        for number in range(26)
+    ]
+    solved = ProblemResult(
+        points=4500.0,
+        penalty=None,
+        rejectedAttemptCount=0,
+        type='FINAL',
+        bestSubmissionTimeSeconds=600,
+    )
+    rows = [
+        RanklistRow(
+            party=Party(
+                contestId=CONTEST_ID,
+                members=[Member(handle=handle)],
+                participantType='VIRTUAL',
+                teamId=None,
+                teamName=None,
+                ghost=False,
+                room=None,
+                startTimeSeconds=VC_START,
+            ),
+            rank=rank,
+            points=45000.0,
+            penalty=0,
+            problemResults=[solved] * len(problems),
+        )
+        for rank, handle in enumerate(handles, start=1)
+    ]
+    ranklist = Ranklist(contest, problems, rows, 0.0, is_rated=False)
+    vc = SimpleNamespace(id=1, start_time=VC_START, finish_time=VC_FINISH)
+
+    heading, page = cog._make_vc_standings_embeds(
+        vc, ranklist, handles, now=VC_START, judging=False, final=False
+    )
+
+    assert 2000 < len(page.description or '') <= 4096
+    assert len(data_lines(str(page.description))) == 15
+
+
+def test_the_note_on_cut_standings_counts_the_rows_of_pages_of_any_size(
+    cog: RatedVc, clock: Clock
+) -> None:
+    # 60 problems solved: fewer than 15 rows fit an embed, which the note
+    # took each page to hold.
+    handles = [f'member_{number:03}_with_a_long_name' for number in range(200)]
+    contest = make_contest('FINISHED')
+    problems = [
+        watermelon(contest)._replace(index=f'P{number}') for number in range(60)
+    ]
+    solved = ProblemResult(
+        points=4500.0,
+        penalty=None,
+        rejectedAttemptCount=0,
+        type='FINAL',
+        bestSubmissionTimeSeconds=600,
+    )
+    rows = [
+        RanklistRow(
+            party=Party(
+                contestId=CONTEST_ID,
+                members=[Member(handle=handle)],
+                participantType='VIRTUAL',
+                teamId=None,
+                teamName=None,
+                ghost=False,
+                room=None,
+                startTimeSeconds=VC_START,
+            ),
+            rank=rank,
+            points=45000.0,
+            penalty=0,
+            problemResults=[solved] * len(problems),
+        )
+        for rank, handle in enumerate(handles, start=1)
+    ]
+    ranklist = Ranklist(contest, problems, rows, 0.0, is_rated=False)
+    vc = SimpleNamespace(id=1, start_time=VC_START, finish_time=VC_FINISH)
+
+    embeds = cog._make_vc_standings_embeds(
+        vc, ranklist, handles, now=VC_START, judging=False, final=False
+    )
+
+    pages = [data_lines(str(embed.description)) for embed in embeds[1:]]
+    assert all(len(embed.description or '') <= 4096 for embed in embeds[1:])
+    assert all(len(page) < 15 for page in pages)
+    shown = sum(map(len, pages))
     assert embeds[0].fields[-1].value == f'The top {shown} of 200.'
 
 

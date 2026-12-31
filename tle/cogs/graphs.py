@@ -78,6 +78,12 @@ NO_RATED_EXTREMES_MESSAGE = (
     "Codeforces hasn't rated the problems of `{handle}`'s contests yet, so "
     'there is nothing to plot.'
 )
+# ;plot visualrank's reply when no rating change is in its view: with no
+# handle named in the contest, the view holds the changes near 0 alone.
+NO_VISUALRANK_POINTS_MESSAGE = (
+    "No rating change in {contest} is within {low:+g} to {high:+g}, the plot's "
+    'view. Name a handle to widen the view to its change.'
+)
 EXTREMES_LEFT_OUT_NOTE = (
     "Leaves out {count} contests whose problems the bot doesn't have yet."
 )
@@ -1486,6 +1492,15 @@ class Graphs(commands.Cog):
                 color.append(rank_color)
 
         title = rating_changes[0].contestName
+        margin = plots.VISUALRANK_MARGIN
+        if not ranks:
+            raise GraphCogError(
+                NO_VISUALRANK_POINTS_MESSAGE.format(
+                    contest=markdown.code(title),
+                    low=limits.ymin - margin,
+                    high=limits.ymax + margin,
+                )
+            )
 
         mark_size = 2e4 / len(ranks)
 
@@ -1494,7 +1509,6 @@ class Graphs(commands.Cog):
             ax.set_xlabel('Rank')
             ax.set_ylabel('Rating Changes')
 
-            margin = plots.VISUALRANK_MARGIN
             ax.set_xlim(limits.xmin - margin, limits.xmax + margin)
             ax.set_ylim(limits.ymin - margin, limits.ymax + margin)
             ax.scatter(ranks, delta, s=mark_size, c=color)
