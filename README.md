@@ -52,8 +52,8 @@ everything.
   date filters a year from 1970. In the plots, `phase_days=` takes 1 to
   10000, `b=` 1 to 1000 and `s=` 1 to 100, and `/plot cfdistrib`'s contest
   count 0 to 1000. `;teamrate` counts a player at most 1000 times (`*1000`), and
-  `;remind here` posts a reminder from 1 to 43200 minutes (30 days) before a
-  contest.
+  `;remind here` posts up to 10 reminders, each from 1 to 43200 minutes (30
+  days) before a contest and each given once.
 - **One at a time.** `;vc` and the heaviest plots, `/plot cfdistrib`,
   `;plot centile`, `;plot country` and `;plot visualrank`, each run one at a
   time in a server: used while it runs, one says it is already running. Every
