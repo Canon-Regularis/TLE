@@ -51,6 +51,7 @@ from tle.cogs.graphs import (
     NO_RATED_EXTREMES_MESSAGE,
     NO_RATED_MEMBERS_MESSAGE,
     NO_RATINGS_MESSAGE,
+    NO_VISUALRANK_POINTS_MESSAGE,
     PLOT_COOLDOWN_SECONDS,
     GraphCogError,
     Graphs,
@@ -1091,6 +1092,43 @@ async def test_visualrank_matches_handles_whatever_their_case(
     # Every rank, and at least 200 either way, with a margin of 50.
     assert drawn.xlim == (-50, 52)
     assert drawn.ylim == (-250, 250)
+
+
+async def test_visualrank_with_no_change_in_its_view_says_so(
+    bot: GraphsBot,
+    cog: Graphs,
+    guild: MagicMock,
+    user_db: UserDbConn,
+    events: list[str],
+    posted: AsyncMock,
+    drawn: 'Drawn',
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The server's members all moved by more than 250, as newcomers do in
+    # their first contest, and no handle was named to widen the view.
+    await user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'newcomer')
+    await user_db.handles.set_handle(OTHER_MEMBER_ID, GUILD_ID, 'faller')
+    changes = [
+        rating_change('newcomer', 1, 0, 500),
+        rating_change('faller', 2, 1500, 1200),
+        rating_change('stranger', 3, 1500, 1510),
+    ]
+    monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=changes))
+    monkeypatch.setattr(graphs.cf_common, 'resolve_handles', AsyncMock(return_value=[]))
+    ctx = make_context(bot, guild, 'plot visualrank', events, slash=False)
+
+    with pytest.raises(GraphCogError) as raised:
+        await Graphs.visualrank.callback(cog, ctx, 1950, '+server')
+
+    assert str(raised.value) == (
+        'No rating change in `Codeforces Round` is within -250 to +250, the '
+        "plot's view. Name a handle to widen the view to its change."
+    )
+    assert str(raised.value) == NO_VISUALRANK_POINTS_MESSAGE.format(
+        contest='`Codeforces Round`', low=-250, high=250
+    )
+    assert drawn.saved == 0
+    posted.assert_not_awaited()
 
 
 # The heaviest plots run one at a time in a server

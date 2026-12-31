@@ -53,9 +53,12 @@ from tle.access.help import describe_cooldown
 from tle.access.service import AccessService
 from tle.cogs import reminders
 from tle.cogs.reminders import (
+    MAX_REMINDER_TIMES,
+    NO_POSTABLE_REMINDER_TIMES_TEXT,
     NO_REMINDERS_TEXT,
     REMINDER_CHANNEL_GONE_TEXT,
     REMINDER_ROLE_GONE_TEXT,
+    REMINDER_TIMES_TEXT,
     UNASSIGNABLE_REMINDER_ROLE_TEXT,
     UNSUITABLE_REMINDER_ROLE_TEXT,
     Reminders,
@@ -229,7 +232,15 @@ async def test_remind_here_sets_reminders_up_in_this_channel(
 
 @pytest.mark.parametrize(
     'before',
-    [(), (0,), (60, -5), (reminders.MAX_REMINDER_MINUTES + 1,), (10, int('9' * 400))],
+    [
+        (),
+        (0,),
+        (60, -5),
+        (reminders.MAX_REMINDER_MINUTES + 1,),
+        (10, int('9' * 400)),
+        # One more than the most times a channel takes.
+        tuple(range(1, MAX_REMINDER_TIMES + 2)),
+    ],
 )
 async def test_remind_here_refuses_a_time_it_cannot_post_at(
     cog: Reminders,
@@ -244,11 +255,109 @@ async def test_remind_here_refuses_a_time_it_cannot_post_at(
     with pytest.raises(ContestCogError) as refused:
         await type(cog).here.callback(cog, ctx, pings_role, *before)
 
-    assert str(refused.value) == (
-        'Give one or more times to post reminders, each a number of minutes '
+    assert str(refused.value) == REMINDER_TIMES_TEXT
+    assert REMINDER_TIMES_TEXT == (
+        'Give from 1 to 10 times to post reminders, each a number of minutes '
         'from 1 to 43200 (30 days).'
     )
     assert await user_db.reminders.get_reminder_settings(GUILD_ID) is None
+
+
+@pytest.mark.parametrize(
+    ('before', 'answer'),
+    [
+        ((60, 10, 60), 'Give each time once: 60 is given more than once.'),
+        ((5, 60, 5, 60, 60), 'Give each time once: 5, 60 are given more than once.'),
+    ],
+)
+async def test_remind_here_refuses_a_time_given_twice(
+    cog: Reminders,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+    before: tuple[int, ...],
+    answer: str,
+) -> None:
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    with pytest.raises(ContestCogError) as refused:
+        await type(cog).here.callback(cog, ctx, pings_role, *before)
+
+    assert str(refused.value) == answer
+    assert await user_db.reminders.get_reminder_settings(GUILD_ID) is None
+
+
+async def test_remind_here_takes_the_most_times(
+    cog: Reminders, user_db: UserDbConn, guild: MagicMock, pings_role: discord.Role
+) -> None:
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+    before = range(1, MAX_REMINDER_TIMES + 1)
+
+    await type(cog).here.callback(cog, ctx, pings_role, *before)
+
+    settings = await user_db.reminders.get_reminder_settings(GUILD_ID)
+    assert settings is not None
+    assert json.loads(settings[2]) == sorted(before, reverse=True)
+
+
+@pytest.mark.parametrize(
+    ('stored', 'shown'),
+    [
+        # Stored before ;remind here limited them: as many as fit, then a count.
+        ([43200] * 300 + list(range(1, 400)), None),
+        # Too far ahead to post, so never scheduled: left out.
+        ([int('9' * 1000), 60, 60, 10], '60, 10 minutes before each contest'),
+        ([int('9' * 1000), 0], NO_POSTABLE_REMINDER_TIMES_TEXT),
+    ],
+    ids=['many', 'too far', 'none postable'],
+)
+async def test_remind_settings_fit_times_stored_before_the_limits(
+    cog: Reminders,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+    stored: list[int],
+    shown: str | None,
+) -> None:
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps(stored)
+    )
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    await type(cog).settings.callback(cog, ctx)
+
+    embed = sent_embed(ctx)
+    assert len(embed) <= 6000
+    assert all(len(field.value or '') <= 1024 for field in embed.fields)
+    before = embed.fields[-1].value
+    assert before is not None
+    if shown is not None:
+        assert before == shown
+    else:
+        # 43200 once, then 1 to 399: what fits, and how many are left out.
+        assert before.startswith('43200, 1, 2, 3, ')
+        listed, more = before.removesuffix(' more minutes before each contest').split(
+            ', …and '
+        )
+        assert len(listed.split(', ')) + int(more) == 400
+
+
+async def test_a_time_stored_too_far_ahead_is_not_scheduled(
+    cog: Reminders,
+    user_db: UserDbConn,
+    reminder_clock: 'FakeClock',
+    reminder_channel: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Stored before ;remind here refused it, it overflowed the float that
+    # schedules it, and each contest warned of it.
+    [reminder] = await plan_reminders(cog, user_db, before=(60, int('9' * 400)))
+
+    await reminder
+
+    reminder_channel.send.assert_awaited_once()
+    assert reminder_clock.waits == [3600]
+    assert warnings(caplog) == []
 
 
 async def test_remind_here_takes_a_reminder_30_days_before(

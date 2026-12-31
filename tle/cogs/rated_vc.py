@@ -348,13 +348,11 @@ class RatedVc(commands.Cog):
         heading.description = '\n'.join(notes) or None
         heading.set_footer(text=f'{VC_RANKLIST_NOTE}\nUpdated')
         heading.timestamp = dt.datetime.fromtimestamp(now, dt.timezone.utc)
-        pages = [
-            discord.Embed(description=content)
-            for content, _ in standings.standings_pages(
-                contest, ranklist, rows, left=left
-            )
-        ]
-        embeds = [heading, *pages]
+        # Each page is an embed's description, which holds 4096 characters.
+        pages = standings.standings_pages(
+            contest, ranklist, rows, left=left, limit=discord_common.DESCRIPTION_LIMIT
+        )
+        embeds = [heading, *(discord.Embed(description=page.content) for page in pages)]
         room = discord_common.EMBED_LIMIT - _RESULTS_FOOTER_ROOM
         while len(embeds) > 1 and (
             len(embeds) > discord_common.EMBEDS_PER_MESSAGE
@@ -363,10 +361,10 @@ class RatedVc(commands.Cog):
             embeds.pop()
         shown = len(embeds) - 1
         if shown < len(pages):
+            # Pages hold different numbers of rows, where some are wider.
+            top = sum(page.rows for page in pages[:shown])
             heading.add_field(
-                name='Shown',
-                value=f'The top {shown * standings.STANDINGS_PER_PAGE} of {len(rows)}.',
-                inline=False,
+                name='Shown', value=f'The top {top} of {len(rows)}.', inline=False
             )
         discord_common.set_same_cf_color(embeds)
         return embeds

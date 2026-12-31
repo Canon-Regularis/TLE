@@ -67,6 +67,21 @@ UNASSIGNABLE_REMINDER_ROLE_TEXT = (
 # The furthest before a contest that a reminder goes: 30 days, in minutes.
 # Much more would not fit the float that schedules it.
 MAX_REMINDER_MINUTES = 30 * 24 * 60
+# The most reminders before each contest, so that ;remind settings lists them
+# all in one field.
+MAX_REMINDER_TIMES = 10
+REMINDER_TIMES_TEXT = (
+    f'Give from 1 to {MAX_REMINDER_TIMES} times to post reminders, each a number '
+    f'of minutes from 1 to {MAX_REMINDER_MINUTES} (30 days).'
+)
+REPEATED_REMINDER_TIMES_TEXT = (
+    'Give each time once: {times} {verb} given more than once.'
+)
+# ;remind settings' times, and its line when none stored can be posted.
+REMINDER_TIMES_FIELD = '{times} minutes before each contest'
+NO_POSTABLE_REMINDER_TIMES_TEXT = (
+    'None that can be posted. Set them again with `;remind here`.'
+)
 
 
 # A contest reminder: its channel, its role, the start of its contests, how
@@ -167,14 +182,45 @@ def _channel_and_role(
     return channel, role
 
 
+def _postable(minutes: int) -> bool:
+    """Whether a reminder can be posted ``minutes`` before a contest."""
+    return 0 < minutes <= MAX_REMINDER_MINUTES
+
+
 def _before_minutes(settings: db.ReminderSettings) -> list[int]:
-    """How many minutes before a contest each reminder comes; none if a row
-    kept from before migration 11 has no times.
+    """How many minutes before a contest each reminder comes, each once;
+    none if a row kept from before migration 11 has no times. A time stored
+    before ;remind here refused it, too far ahead to schedule, is left out.
     """
     if settings.before is None:
         return []
     minutes: list[int] = json.loads(settings.before)
-    return minutes
+    return list(dict.fromkeys(filter(_postable, minutes)))
+
+
+def _times_field(minutes: Sequence[int]) -> str:
+    """``minutes`` as ;remind settings lists them, as many as fit in one
+    field and then how many more, as a row may hold many stored before
+    ;remind here limited them.
+    """
+    if not minutes:
+        return NO_POSTABLE_REMINDER_TIMES_TEXT
+    whole = REMINDER_TIMES_FIELD.format(times=', '.join(map(str, minutes)))
+    if len(whole) <= discord_common.FIELD_LIMIT:
+        return whole
+    # Room kept for the widest count of those left out.
+    more = f', …and {len(minutes)} more'
+    room = discord_common.FIELD_LIMIT - len(REMINDER_TIMES_FIELD.format(times=more))
+    shown: list[str] = []
+    size = 0
+    for mins in minutes:
+        added = len(str(mins)) + (2 if shown else 0)
+        if size + added > room:
+            break
+        shown.append(str(mins))
+        size += added
+    times = f'{", ".join(shown)}, …and {len(minutes) - len(shown)} more'
+    return REMINDER_TIMES_FIELD.format(times=times)
 
 
 def _reminder_problems(
@@ -561,8 +607,9 @@ class Reminders(commands.Cog):
     async def here(self, ctx: GuildContext, role: discord.Role, *before: int) -> None:
         """Post Codeforces contest reminders in this channel, pinging the role
         you give. Each number after the role is a reminder, that many minutes
-        before the contest. Members take the role themselves with /remind on,
-        so choose a role just for pings.
+        before the contest: up to 10 of them, each once, from 1 to 43200 (30
+        days). Members take the role themselves with /remind on, so choose a
+        role just for pings.
 
         Examples:
             ;remind here @Contests 60 10
@@ -577,12 +624,15 @@ class Reminders(commands.Cog):
                 "Reminders can't ping that role. Allow anyone to mention it "
                 '(Server Settings → Roles), then try again.'
             )
-        if not before or any(
-            not 0 < before_mins <= MAX_REMINDER_MINUTES for before_mins in before
-        ):
+        if not 0 < len(before) <= MAX_REMINDER_TIMES or not all(map(_postable, before)):
+            raise ContestCogError(REMINDER_TIMES_TEXT)
+        repeated = sorted({mins for mins in before if before.count(mins) > 1})
+        if repeated:
             raise ContestCogError(
-                'Give one or more times to post reminders, each a number of '
-                f'minutes from 1 to {MAX_REMINDER_MINUTES} (30 days).'
+                REPEATED_REMINDER_TIMES_TEXT.format(
+                    times=', '.join(map(str, repeated)),
+                    verb='is' if len(repeated) == 1 else 'are',
+                )
             )
         before_sorted = sorted(before, reverse=True)
         await self.bot.user_db.reminders.set_reminder_settings(
@@ -626,13 +676,10 @@ class Reminders(commands.Cog):
             raise ContestCogError(REMINDER_CHANNEL_GONE_TEXT)
         if role is None:
             raise ContestCogError(REMINDER_ROLE_GONE_TEXT)
-        before_str = ', '.join(str(before_mins) for before_mins in before)
         embed = discord_common.embed_success('Current reminder settings')
         embed.add_field(name='Channel', value=channel.mention)
         embed.add_field(name='Role', value=role.mention)
-        embed.add_field(
-            name='Before', value=f'{before_str} minutes before each contest'
-        )
+        embed.add_field(name='Before', value=_times_field(before))
         await ctx.send(embed=embed)
 
     async def _get_remind_role(self, guild: discord.Guild) -> discord.Role:

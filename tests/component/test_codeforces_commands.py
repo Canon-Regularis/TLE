@@ -53,6 +53,7 @@ from tle.util.ranklist import Ranklist
 GUILD_ID = 1_100_000_000_000_000_001
 BOT_CHANNEL_ID = 1_200_000_000_000_000_001
 GENERAL_ID = 1_200_000_000_000_000_020  # not a bot channel
+STAFF_ID = 1_200_000_000_000_000_010
 MEMBER_ID = 1_400_000_000_000_000_001
 OTHER_ID = 1_400_000_000_000_000_002
 BOT_USER_ID = 1_400_000_000_000_000_050
@@ -231,7 +232,7 @@ def guild() -> MagicMock:
             guild=guild,
             mention=f'<#{channel_id}>',
         )
-        for channel_id in (BOT_CHANNEL_ID, GENERAL_ID)
+        for channel_id in (BOT_CHANNEL_ID, GENERAL_ID, STAFF_ID)
     }
     for channel in channels.values():
         channel.permissions_for.return_value = discord.Permissions(view_channel=True)
@@ -955,6 +956,69 @@ async def test_teamrate_refuses_a_handle_codeforces_would_change(
     )
 
     assert texts(posted) == [f'`{handle}` is not a valid Codeforces handle']
+    asked.assert_not_awaited()
+    assert errors_logged(caplog) == []
+
+
+async def test_visualrank_with_no_change_in_its_view_is_answered(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Each member here moved by more than 250, as in a newcomer's first
+    # contest, which divided by no points at all.
+    await bot.user_db.handles.set_handle(MEMBER_ID, GUILD_ID, 'newcomer')
+    changes = [
+        cf.RatingChange(
+            contestId=1950,
+            contestName='Codeforces Round',
+            handle='newcomer',
+            rank=1,
+            ratingUpdateTimeSeconds=1_700_000_000,
+            oldRating=0,
+            newRating=500,
+        )
+    ]
+    monkeypatch.setattr(cf.contest, 'ratingChanges', AsyncMock(return_value=changes))
+    monkeypatch.setattr(cf_common, 'resolve_handles', AsyncMock(return_value=[]))
+
+    await use_prefix(
+        bot,
+        make_member(guild, MEMBER_ID),
+        BOT_CHANNEL_ID,
+        ';plot visualrank 1950 +server',
+    )
+
+    assert texts(posted) == [
+        'No rating change in `Codeforces Round` is within -250 to +250, the '
+        "plot's view. Name a handle to widen the view to its change."
+    ]
+    assert errors_logged(caplog) == []
+
+
+@pytest.mark.parametrize('typed', ['tourist;Petr', 'tourist;zz_no_such_user'])
+async def test_unmagic_debug_with_a_handle_codeforces_would_split_is_answered(
+    bot: TLEBot,
+    guild: MagicMock,
+    posted: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    typed: str,
+) -> None:
+    # Codeforces reads ; as between handles, so it answered for two users.
+    await bot.access.change(
+        GUILD_ID,
+        lambda _: GuildAccess(frozenset({BOT_CHANNEL_ID}), staff_channel=STAFF_ID),
+    )
+    asked = AsyncMock()
+    monkeypatch.setattr(cf, '_query_api', asked)
+    moderator = make_member(guild, MEMBER_ID, manage_guild=True)
+
+    await use_prefix(bot, moderator, STAFF_ID, f';handle unmagic_debug {typed}')
+
+    assert texts(posted) == [f'`{typed}` is not a valid Codeforces handle']
     asked.assert_not_awaited()
     assert errors_logged(caplog) == []
 

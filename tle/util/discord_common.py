@@ -114,9 +114,10 @@ class RefusalThrottle:
 # are private, and each gets its reply.
 refusal_throttle = RefusalThrottle(REFUSAL_THROTTLE_SECONDS)
 
-# Discord's limits: on an embed's description and on a field's value, on an
-# embed's fields, on the characters of a message's embeds in all, and on a
-# message's embeds.
+# Discord's limits: on a message's text, on an embed's description and on a
+# field's value, on an embed's fields, on the characters of a message's embeds
+# in all, and on a message's embeds.
+MESSAGE_LIMIT = 2000
 DESCRIPTION_LIMIT = 4096
 FIELD_LIMIT = 1024
 FIELDS_PER_EMBED = 25

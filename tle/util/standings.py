@@ -7,18 +7,24 @@ ContestCogError. It lives in tle/util, as cogs don't import each other.
 
 import functools
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from discord.ext import commands
 
-from tle.util import discord_common, markdown, paginator, ranklist as rl, table
+from tle.util import discord_common, markdown, ranklist as rl, table
 from tle.util.cache import ContestNotFound
 from tle.util.context import GuildContext
 
 if TYPE_CHECKING:
     from tle.__main__ import TLEBot
 
+# The most rows a page of standings holds; fewer where they don't fit.
 STANDINGS_PER_PAGE = 15
+# Under a page of standings too wide for even one row with every problem: it
+# shows points alone. Its names are cut to NAME_LIMIT if even that doesn't fit,
+# as a team's name may be long.
+PROBLEMS_LEFT_OUT_NOTE = '# Problem columns left out: too many to fit'
+NAME_LIMIT = 40
 # Under a page of standings that shows a member whom the public standings
 # leave out, as a comment in the page's yaml.
 UNLISTED_NOTE = (
@@ -33,6 +39,15 @@ PARTY_MARKS = {'VIRTUAL': '#', rl.UNLISTED: '*'}
 
 class ContestCogError(commands.CommandError):
     pass
+
+
+class StandingsPage(NamedTuple):
+    """A page of standings, as the text of a yaml code block, and how many
+    rows it holds.
+    """
+
+    content: str
+    rows: int
 
 
 def cf_or_ioi_table(
@@ -61,7 +76,8 @@ def cf_or_ioi_table(
         tokens = [standing.rank, handle + ':' + mark]
         if standing.party.participantType != rl.UNLISTED:
             tokens.append(maybe_int(standing.points))
-            for problem_result in standing.problemResults:
+            # Only the problems shown: none on a page that leaves them out.
+            for problem_result in standing.problemResults[: len(problem_indices)]:
                 score = ''
                 if problem_result.points:
                     score = str(maybe_int(problem_result.points))
@@ -99,7 +115,8 @@ def icpc_table(
         tokens = [standing.rank, handle + ':' + mark]
         if standing.party.participantType != rl.UNLISTED:
             tokens += [int(standing.points), int(standing.penalty)]
-            for problem_result in standing.problemResults:
+            # Only the problems shown: none on a page that leaves them out.
+            for problem_result in standing.problemResults[: len(problem_indices)]:
                 score = '+' if problem_result.points else ''
                 if problem_result.rejectedAttemptCount:
                     penalty = str(problem_result.rejectedAttemptCount)
@@ -123,16 +140,14 @@ def make_pages(
     problem_indices: list[str],
     handle_standings: list[tuple[str, Any]],
     deltas: list[int | None] | None = None,
-) -> list[tuple[str, None]]:
-    pages = []
-    handle_standings_chunks = paginator.chunkify(handle_standings, STANDINGS_PER_PAGE)
-    num_chunks = len(handle_standings_chunks)
-    delta_chunks: list[Sequence[Any] | None]
-    if deltas:
-        delta_chunks = list(paginator.chunkify(deltas, STANDINGS_PER_PAGE))
-    else:
-        delta_chunks = [None] * num_chunks
-
+    *,
+    limit: int = discord_common.MESSAGE_LIMIT,
+) -> list[StandingsPage]:
+    """The pages of ``handle_standings``, each at most ``limit`` characters:
+    as many rows as fit, up to STANDINGS_PER_PAGE. A page where even one row
+    with every problem doesn't fit leaves the problem columns out, and cuts
+    its names to NAME_LIMIT if that still doesn't fit.
+    """
     get_table: Callable[..., tuple[str, str, list[str], list[list[Any]]]]
     if contest.type == 'CF':
         get_table = functools.partial(cf_or_ioi_table, mode='cf')
@@ -143,35 +158,125 @@ def make_pages(
     else:
         raise AssertionError(f'Unexpected contest type {contest.type}')
 
-    num_pages = 1
-    for handle_standings_chunk, delta_chunk in zip(
-        handle_standings_chunks, delta_chunks, strict=False
-    ):
-        header_style, body_style, header, body = get_table(
-            problem_indices, handle_standings_chunk, delta_chunk
-        )
+    def render(
+        start: int,
+        count: int,
+        footer: str,
+        *,
+        columns: bool = True,
+        names: int | None = None,
+    ) -> str:
+        chunk = handle_standings[start : start + count]
+        if names is not None:
+            chunk = [(discord_common.fit(handle, names), row) for handle, row in chunk]
+        delta_chunk = deltas[start : start + count] if deltas else None
+        indices = problem_indices if columns else []
+        header_style, body_style, header, body = get_table(indices, chunk, delta_chunk)
         t = table.Table(table.Style(header=header_style, body=body_style))
         t += table.Header(*header)
         t += table.Line('\N{EM DASH}')
         for row in body:
             t += table.Data(*row)
         t += table.Line('\N{EM DASH}')
-        page_num_footer = (
-            f' # Page: {num_pages} / {num_chunks}' if num_chunks > 1 else ''
-        )
-        unlisted = any(
-            standing.party.participantType == rl.UNLISTED
-            for _, standing in handle_standings_chunk
-        )
-        note = f'{UNLISTED_NOTE}\n' if unlisted else ''
-
+        notes = []
+        if any(standing.party.participantType == rl.UNLISTED for _, standing in chunk):
+            notes.append(UNLISTED_NOTE)
+        if indices != problem_indices:
+            notes.append(PROBLEMS_LEFT_OUT_NOTE)
+        note = ''.join(f'{line}\n' for line in notes)
         # We use yaml to get nice colors in the ranklist.
         rows = markdown.code_block_text(str(t))
-        content = f'```yaml\n{rows}\n{note}{page_num_footer}```'
-        pages.append((content, None))
-        num_pages += 1
+        return f'```yaml\n{rows}\n{note}{footer}```'
 
-    return pages
+    def footer(page: int, pages: int) -> str:
+        return f' # Page: {page} / {pages}' if pages > 1 else ''
+
+    # The ways to draw a page, the first that fits one row taken.
+    shapes: list[dict[str, Any]] = [
+        {},
+        {'columns': False},
+        {'columns': False, 'names': NAME_LIMIT},
+    ]
+    total = len(handle_standings)
+
+    def fits(start: int, count: int, end: str, shape: dict[str, Any]) -> bool:
+        return len(render(start, count, end, **shape)) <= limit
+
+    def most_rows(start: int, end: str, shape: dict[str, Any], guess: int) -> int:
+        """The most rows from ``start`` that fit drawn as ``shape``, or 0 if
+        not even one does. A page only gets longer as rows are added, and
+        pages are much alike, so the search starts from ``guess``, the rows
+        of the page before: most pages take one render, as they always did.
+        """
+        most = min(STANDINGS_PER_PAGE, total - start)
+        rows = max(1, min(guess, most))
+        if fits(start, rows, end, shape):
+            while rows < most and fits(start, rows + 1, end, shape):
+                rows += 1
+            return rows
+        # Fewer than the guess: none at all is found in one render, which
+        # matters for a shape too wide for any row, tried first on every page.
+        if rows == 1 or not fits(start, 1, end, shape):
+            return 0
+        low, high = 1, rows - 1
+        while low < high:
+            middle = (low + high + 1) // 2
+            if fits(start, middle, end, shape):
+                low = middle
+            else:
+                high = middle - 1
+        return low
+
+    def layout(start: int, end: str, guess: int) -> _Layout:
+        """The page from ``start``, with ``end`` as its footer, drawn the first
+        way that fits a row.
+        """
+        for shape in shapes:
+            rows = most_rows(start, end, shape, guess)
+            if rows:
+                return _Layout(start, rows, shape)
+        return _Layout(start, 1, shapes[-1])
+
+    def pack(pages: int) -> list[_Layout]:
+        """The pages, each measured with its footer as one of ``pages``."""
+        layouts: list[_Layout] = []
+        start = 0
+        while start < total:
+            end = footer(len(layouts) + 1, pages)
+            guess = layouts[-1].rows if layouts else STANDINGS_PER_PAGE
+            layouts.append(layout(start, end, guess))
+            start += layouts[-1].rows
+        return layouts
+
+    # Each page is measured with its own footer, which needs how many pages
+    # there are: first the fewest there can be, then as many as packing gave.
+    # Pages measured as one of more pages than there turn out to be keep
+    # footers no wider than measured, so packing stops once it gives no more
+    # pages than it was measured with. It always stops: the count only grows,
+    # and there are never more pages than rows.
+    pages = -(-total // STANDINGS_PER_PAGE)
+    layouts = pack(pages)
+    while len(layouts) > pages:
+        pages = len(layouts)
+        layouts = pack(pages)
+
+    return [
+        StandingsPage(
+            render(page.start, page.rows, footer(number, len(layouts)), **page.shape),
+            page.rows,
+        )
+        for number, page in enumerate(layouts, 1)
+    ]
+
+
+class _Layout(NamedTuple):
+    """Where a page of standings starts, its number of rows, and how it is
+    drawn.
+    """
+
+    start: int
+    rows: int
+    shape: dict[str, Any]
 
 
 def get_contest(bot: 'TLEBot', ctx: GuildContext, contest_id: int) -> Any:
@@ -216,9 +321,11 @@ def standings_pages(
     rows: list[tuple[str, Any]],
     *,
     left: frozenset[str] = frozenset(),
-) -> list[tuple[str, None]]:
-    """The pages of ``rows``; the handles, in lower case, in ``left`` are
-    marked as having left the rated virtual contest.
+    limit: int = discord_common.MESSAGE_LIMIT,
+) -> list[StandingsPage]:
+    """The pages of ``rows``, each at most ``limit`` characters; the
+    handles, in lower case, in ``left`` are marked as having left the rated
+    virtual contest.
     """
     if not rows:
         return []
@@ -231,4 +338,4 @@ def standings_pages(
         for handle, row in rows
     ]
     problem_indices = [problem.index for problem in ranklist.problems]
-    return make_pages(contest, problem_indices, shown, deltas)
+    return make_pages(contest, problem_indices, shown, deltas, limit=limit)

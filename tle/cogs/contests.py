@@ -321,9 +321,11 @@ class Contests(commands.Cog):
                 'None of these handles are in the standings of '
                 f'{markdown.code(contest.name)}.'
             )
+        # Each page is a message's text, so it fits 2000 characters.
+        pages = standings.standings_pages(contest, ranklist, rows)
         await paginator.paginate(
             channel,
-            standings.standings_pages(contest, ranklist, rows),
+            [(page.content, None) for page in pages],
             wait_time=_STANDINGS_PAGINATE_WAIT_TIME,
             ctx=ctx,
         )
