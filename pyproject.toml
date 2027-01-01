@@ -1,7 +1,9 @@
 [project]
 name = "TLE"
 version = "0.1.0"
-requires-python = ">= 3.10"
+# Below 3.15: pandas < 3 has no build for 3.15, and the tests crashed the
+# interpreter with one built from source. See #107.
+requires-python = ">= 3.10, < 3.15"
 dependencies = [
   # Discord bot core
   "discord.py >= 2.4, < 3",
@@ -58,6 +60,11 @@ disable_error_code = [
     "override",
     "method-assign",
 ]
+
+[tool.coverage.report]
+# CI fails a run whose total, rounded to a whole percent, is below this: the
+# total master had when the floor was set (#80), rounded down.
+fail_under = 97
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

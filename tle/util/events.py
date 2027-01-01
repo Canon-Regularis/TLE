@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable
 from typing import Any, overload
@@ -129,7 +130,7 @@ class EventSystem:
 
 
 def _ensure_coroutine_func(func: Callable[..., Any]) -> None:
-    if not asyncio.iscoroutinefunction(func):
+    if not inspect.iscoroutinefunction(func):
         raise TypeError('The listener function must be a coroutine function.')
 
 
@@ -239,9 +240,7 @@ class ListenerSpec:
         except AttributeError:
             listeners = instance.___listeners___ = {}
         if self.name not in listeners:
-            # In Python <=3.7 iscoroutinefunction returns False for async
-            # functions wrapped by functools.partial.
-            # TODO: Use functools.partial when we move to Python 3.8.
+            # Binds the instance, as a bound method would.
             async def wrapper(event: Event) -> None:
                 await self.func(instance, event)
 

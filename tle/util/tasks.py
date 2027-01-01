@@ -1,5 +1,6 @@
 import asyncio
 import enum
+import inspect
 import logging
 import weakref
 from collections.abc import Callable
@@ -42,7 +43,7 @@ class TaskAlreadyRunning(TaskError):
 
 
 def _ensure_coroutine_func(func: Callable[..., Any]) -> None:
-    if not asyncio.iscoroutinefunction(func):
+    if not inspect.iscoroutinefunction(func):
         raise TypeError('The decorated function must be a coroutine function.')
 
 

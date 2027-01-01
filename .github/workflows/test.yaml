@@ -17,7 +17,8 @@ jobs:
       # A failure on one Python, such as a download, doesn't cancel the others.
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        # Every Python that requires-python in pyproject.toml allows.
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -40,4 +41,8 @@ jobs:
         uses: codecov/codecov-action@v7
         with:
           files: coverage.xml
-          fail_ci_if_error: false
+          # A pull request from a fork gets no secrets: the action then
+          # uploads without a token, which Codecov accepts from forks of a
+          # public repository.
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: true
