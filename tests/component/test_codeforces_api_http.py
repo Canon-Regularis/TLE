@@ -1221,7 +1221,11 @@ class TestEveryMethodBuildsOffTheLoop:
 class TestNestingTooDeep:
     @pytest.mark.parametrize('depth', [10_000, 100_000], ids=['small', 'large'])
     async def test_an_answer_nested_too_deeply_is_retried(
-        self, codeforces: FakeCodeforces, logs: pytest.LogCaptureFixture, depth: int
+        self,
+        codeforces: FakeCodeforces,
+        logs: pytest.LogCaptureFixture,
+        depth: int,
+        deep_json_overflows: None,
     ) -> None:
         # Decoded on the loop, and a piece at a time in a thread.
         body = b'{"status": "OK", "result": ' + b'[' * depth

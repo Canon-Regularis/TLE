@@ -523,7 +523,9 @@ class TestUnreadableFiles:
     @pytest.mark.parametrize(
         'case', UNREADABLE_FILES.values(), ids=list(UNREADABLE_FILES)
     )
-    def test_are_refused(self, case: dict[str, object]) -> None:
+    def test_are_refused(
+        self, case: dict[str, object], deep_json_overflows: None
+    ) -> None:
         # Kept from changing a good problem list: a list that can't be read
         # all through isn't read at all.
         with pytest.raises(ExternalServiceError, match=UNREADABLE) as excinfo:
@@ -533,7 +535,9 @@ class TestUnreadableFiles:
             None,
         )
 
-    def test_are_logged_at_debug(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_are_logged_at_debug(
+        self, caplog: pytest.LogCaptureFixture, deep_json_overflows: None
+    ) -> None:
         caplog.set_level(logging.DEBUG, logger=LOGGER)
         for case in UNREADABLE_FILES.values():
             with pytest.raises(ExternalServiceError):
@@ -860,7 +864,11 @@ class TestFetchSubmissions:
         ],
     )
     async def test_a_list_that_cannot_be_read_is_refused(
-        self, site: FakeKenkoooo, client: AtCoderProblemsClient, body: bytes
+        self,
+        site: FakeKenkoooo,
+        client: AtCoderProblemsClient,
+        body: bytes,
+        deep_json_overflows: None,
     ) -> None:
         site.reply('submissions', body)
 

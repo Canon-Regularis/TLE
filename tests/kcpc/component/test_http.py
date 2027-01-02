@@ -319,7 +319,7 @@ class TestGet:
         assert caught.value.status == 200
 
     async def test_get_json_rejects_json_nested_too_deeply(
-        self, site: FakeSite, make_client: ClientFactory
+        self, site: FakeSite, make_client: ClientFactory, deep_json_overflows: None
     ) -> None:
         site.script(web.Response(body=b'[' * 100_000 + b']' * 100_000))
         with pytest.raises(ExternalServiceError) as caught:
@@ -1540,7 +1540,9 @@ class TestHttpResponse:
     def test_json(self) -> None:
         assert response_with(b'{"ok": true}').json() == {'ok': True}
 
-    def test_json_nested_too_deeply_is_a_value_error(self) -> None:
+    def test_json_nested_too_deeply_is_a_value_error(
+        self, deep_json_overflows: None
+    ) -> None:
         body = b'[' * 100_000 + b']' * 100_000
         with pytest.raises(ValueError, match='nested too deeply') as caught:
             response_with(body).json()
@@ -1561,7 +1563,7 @@ class TestHttpResponse:
         assert len(threads) == threaded
 
     async def test_json_in_thread_nested_too_deeply_is_a_value_error(
-        self, threads: list[Callable[..., object]]
+        self, threads: list[Callable[..., object]], deep_json_overflows: None
     ) -> None:
         # 200,000 bytes, parsed in a thread.
         response = response_with(b'[' * 100_000 + b']' * 100_000)

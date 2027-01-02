@@ -19,6 +19,32 @@ def fresh_refusal_throttle():
     discord_common.refusal_throttle.clear()
 
 
+# A body with this many '[' in a row stands for JSON nested too deeply.
+DEEP_JSON_RUN = 10_000
+
+
+@pytest.fixture
+def deep_json_overflows(monkeypatch):
+    """Makes ``json.loads`` raise RecursionError, as a small stack would,
+    for JSON with DEEP_JSON_RUN '[' in a row, and parse all else as usual.
+
+    Before Python 3.14, JSON deeper than the recursion limit always failed.
+    From 3.14 Python measures the C stack, so such JSON parses where the
+    stack is large, as on GitHub's runners, and fails where it is small.
+    """
+    import json
+
+    loads = json.loads
+
+    def overflowing(text, *args, **kwargs):
+        run = b'[' if isinstance(text, (bytes, bytearray)) else '['
+        if run * DEEP_JSON_RUN in text:
+            raise RecursionError('maximum recursion depth exceeded')
+        return loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(json, 'loads', overflowing)
+
+
 @pytest.fixture(autouse=True)
 def plots_off_the_loop(monkeypatch):
     """Fails a plot saved on the event loop's thread, or drawn through
