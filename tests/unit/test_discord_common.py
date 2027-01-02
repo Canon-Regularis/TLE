@@ -1677,3 +1677,89 @@ def test_an_empty_member_name_is_answered_with_what_was_typed() -> None:
     assert discord_common.EMPTY_MEMBER_MESSAGE == (
         'Name a member: give their name, mention or ID, not `""`.'
     )
+
+
+# Missing permissions, and their names
+
+
+@pytest.mark.parametrize(
+    'kind', [discord.TextChannel, discord.Thread, discord.VoiceChannel]
+)
+def test_missing_permissions_are_the_names_lacking_in_their_order(
+    kind: type[Any],
+) -> None:
+    channel = MagicMock(spec=kind)
+    member = MagicMock(spec=discord.Member)
+    channel.permissions_for.return_value = discord.Permissions(send_messages=True)
+
+    missing = discord_common.missing_permissions(
+        channel, member, ('view_channel', 'send_messages', 'embed_links')
+    )
+
+    assert missing == ['view_channel', 'embed_links']
+    channel.permissions_for.assert_called_once_with(member)
+
+
+def test_missing_permissions_are_none_when_all_are_there() -> None:
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.permissions_for.return_value = discord.Permissions(
+        view_channel=True, send_messages=True
+    )
+
+    missing = discord_common.missing_permissions(
+        channel, MagicMock(spec=discord.Member), ('view_channel', 'send_messages')
+    )
+
+    assert missing == []
+
+
+@pytest.mark.parametrize(
+    ('names', 'shown'),
+    [
+        ([], ''),
+        (['embed_links'], 'Embed Links'),
+        (['view_channel', 'embed_links'], 'View Channel and Embed Links'),
+        (
+            ['view_channel', 'send_messages', 'embed_links'],
+            'View Channel, Send Messages and Embed Links',
+        ),
+    ],
+)
+def test_permission_names_are_joined_as_a_sentence(
+    names: list[str], shown: str
+) -> None:
+    assert discord_common.permission_names(names) == shown
+
+
+@pytest.mark.parametrize(
+    ('name', 'shown'),
+    [
+        ('send_messages_in_threads', 'Send Messages in Threads'),
+        ('manage_guild', 'Manage Server'),
+        ('moderate_members', 'Timeout Members'),
+        # As iterating discord.Permissions names View Channel.
+        ('read_messages', 'View Channel'),
+        ('view_channel', 'View Channel'),
+        ('stream', 'Video'),
+        ('send_polls', 'Create Polls'),
+        ('use_embedded_activities', 'Use Activities'),
+        ('create_instant_invite', 'Create Invite'),
+        ('external_emojis', 'Use External Emojis'),
+        ('read_message_history', 'Read Message History'),
+    ],
+)
+def test_permission_names_are_discords(name: str, shown: str) -> None:
+    assert discord_common.permission_names([name]) == shown
+
+
+def test_mention_everyone_reads_as_one_permission_in_a_list() -> None:
+    # Discord's own name for it has a comma and an 'and' of its own.
+    assert discord_common.permission_names(['mention_everyone', 'mute_members']) == (
+        'Mention Everyone and Mute Members'
+    )
+
+
+def test_every_renamed_permission_is_one() -> None:
+    # A name mistyped in the map would never be used.
+    renamed = discord_common._DISCORD_PERMISSION_NAMES
+    assert set(renamed) <= set(discord.Permissions.VALID_FLAGS)

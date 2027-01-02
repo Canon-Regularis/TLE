@@ -100,7 +100,11 @@ everything.
   else. A reminder that Discord didn't take, after a server error or a
   timeout, is tried again until the contest starts. One that can't be posted,
   as its channel or role was deleted or the bot lacks a permission there, is
-  reported in the log with the server and the cause.
+  reported in the log with the server and the cause. In a server where
+  KCPC's contest reminders post Codeforces rounds (on, with a channel the
+  bot can post in, following `codeforces`, and with a reminder time or start
+  posts), TLE's reminders aren't sent, so each round gets one post;
+  `;remind settings`, `;remind here` and `/remind on` say so.
 - **The trusted role** is the one an admin chose with `/access staff-role`,
   or else the one `TLE_TRUSTED` names (by ID or name; if several roles have
   that name, the bot gives none, so choose the role).
@@ -494,9 +498,21 @@ On a new install, the bot posts no results of contests that ended before it
 started. Admins turn the results posts off, or on again, with
 `/kcpc contests results off|on`, for Codeforces and AtCoder alike.
 
-TLE's own contest reminders (`;remind`) also ping for Codeforces rounds. In a
-server that uses KCPC's contest reminders, a TLE admin should switch TLE's off
-with `;remind clear`, or members are pinged twice for each round. Likewise,
+TLE's own contest reminders (`;remind`) also ping for Codeforces rounds. They
+step back by themselves wherever KCPC's contest reminders post Codeforces
+rounds: while KCPC's are on, have a channel the bot can post in, follow
+`codeforces` and have a reminder time or start posts, TLE's aren't sent, so
+each round gets one post. To keep TLE's for Codeforces (with their own times,
+role and channel) and KCPC's for the other sites, take
+`codeforces` out with `/kcpc contests platforms`; KCPC then posts no Codeforces
+results either, and its lists leave Codeforces out unless a member asks
+`/contests` for it. If KCPC isn't running, or can't post in its channel when a
+TLE reminder is due, that reminder is sent as before, and the round may then
+get KCPC's post too (sent earlier, or once its channel works again before the
+start); KCPC breaking after the last of TLE's reminders for a round stepped
+back still leaves that round without one.
+
+Results are another matter: they don't step back by themselves.
 TLE's `;roleupdate channel here` posts the rank changes and the top rating
 gains of a server's members after each rated Codeforces round, in the channel
 where it was run. A server that wants one post per round should turn off one

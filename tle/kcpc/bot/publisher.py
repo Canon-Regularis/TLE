@@ -276,6 +276,16 @@ class DiscordPublisher:
             logger.info('Reconciled %d unconfirmed KCPC posts: %s', len(stale), report)
         return report
 
+    def can_post(self, guild_id: int, channel_id: int) -> bool:
+        """Whether Discord would let a post to the guild's channel
+        ``channel_id`` out now, as ``publish`` checks before sending: the channel
+        exists in the guild, can take posts, and the bot has the permissions of
+        ``missing_post_permissions`` there. The feature's settings, and
+        ALLOWED_GUILD_IDS, are the caller's to check.
+        """
+        channel = self._post_channel(guild_id, channel_id)
+        return channel is not None and not missing_post_permissions(channel)
+
     def _post_channel(
         self, guild_id: int, channel_id: int | None
     ) -> PostChannel | None:
@@ -571,7 +581,9 @@ class DiscordPublisher:
             return _Settled.SKIPPED
         # First: without Read Message History, the history comes back empty, as
         # if the post had never arrived (without View Channel, Discord refuses).
-        unsearchable = _missing(channel, _SEARCH_PERMISSIONS)
+        unsearchable = discord_common.missing_permissions(
+            channel, channel.guild.me, _SEARCH_PERMISSIONS
+        )
         if unsearchable:
             return await self._unverifiable(
                 first, channel, config, expired, unsearchable
@@ -645,7 +657,7 @@ class DiscordPublisher:
             first.guild_id,
             first.feature,
             first.batch,
-            _permission_names(missing),
+            discord_common.permission_names(missing),
         )
         return _Settled.PENDING
 
@@ -737,7 +749,7 @@ class DiscordPublisher:
                 first.batch,
                 channel.id,
                 first.guild_id,
-                _permission_names(missing),
+                discord_common.permission_names(missing),
             )
             return _Settled.PENDING
         check = self._checks.check_for(first)
@@ -882,21 +894,6 @@ def _off_reason(config: FeatureSettings) -> str | None:
     return None
 
 
-def _missing(channel: PostChannel, names: Sequence[str]) -> list[str]:
-    permissions = channel.permissions_for(channel.guild.me)
-    return [name for name in names if not getattr(permissions, name)]
-
-
-def _permission_names(names: Sequence[str]) -> str:
-    """Permissions as Discord names them, as in 'View Channel and Read Message
-    History'.
-    """
-    shown = [name.replace('_', ' ').title() for name in names]
-    if len(shown) <= 1:
-        return ''.join(shown)
-    return ', '.join(shown[:-1]) + ' and ' + shown[-1]
-
-
 def missing_post_permissions(channel: PostChannel) -> list[str]:
     """The permissions the bot lacks in ``channel`` to post there.
 
@@ -908,7 +905,7 @@ def missing_post_permissions(channel: PostChannel) -> list[str]:
         if isinstance(channel, discord.Thread)
         else _POST_PERMISSIONS
     )
-    return _missing(channel, required)
+    return discord_common.missing_permissions(channel, channel.guild.me, required)
 
 
 def can_ping_role(channel: PostChannel, role: discord.Role) -> bool:

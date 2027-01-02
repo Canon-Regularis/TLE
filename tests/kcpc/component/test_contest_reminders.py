@@ -46,6 +46,7 @@ from tle.kcpc.features.contests.settings import (
     PLATFORMS,
     SPEC,
     ContestSettings,
+    reminds_of_codeforces,
 )
 from tle.kcpc.features.contests.sync import ContestSync, SourceSnapshot
 
@@ -207,6 +208,107 @@ def server_settings(
 def mark_all_synced(source: ContestReminders) -> None:
     for platform in ('codeforces', 'atcoder', 'icpc'):
         source.mark_synced(platform)
+
+
+@pytest.mark.parametrize(
+    ('changes', 'reminds'),
+    [
+        ({}, False),
+        ({'enabled': True}, False),  # no channel
+        ({'channel_id': CHANNEL}, False),  # off
+        ({'enabled': True, 'channel_id': CHANNEL, 'platforms': ('atcoder',)}, False),
+        ({'enabled': True, 'channel_id': CHANNEL}, True),
+        ({'enabled': True, 'channel_id': CHANNEL, 'platforms': ('codeforces',)}, True),
+        ({'enabled': True, 'channel_id': CHANNEL, 'reminder_minutes': ()}, False),
+        ({'enabled': True, 'channel_id': CHANNEL, 'reminder_minutes': (0,)}, False),
+        (
+            {
+                'enabled': True,
+                'channel_id': CHANNEL,
+                'reminder_minutes': (),
+                'start_posts': True,
+            },
+            True,
+        ),
+    ],
+    ids=[
+        'untouched',
+        'no channel',
+        'off',
+        'not following codeforces',
+        'set up',
+        'codeforces alone',
+        'no reminder times',
+        'only a reminder time it ignores',
+        'start posts alone',
+    ],
+)
+async def test_kcpc_reminds_of_codeforces_when_set_up_to(
+    guild_settings: GuildSettingsRepo,
+    ledger: DeliveryLedger,
+    source: ContestReminders,
+    clock: FakeClock,
+    changes: dict[str, object],
+    reminds: bool,
+) -> None:
+    # Where it does, TLE's own Codeforces reminders step back.
+    engine = ReminderEngine(
+        guild_settings, ledger, FakePublisher(guild_settings, ledger), clock
+    )
+    engine.register(source)
+    await guild_settings.update(GUILD, CONTESTS, **changes)
+    asked: list[tuple[int, int]] = []
+
+    def can_post(guild_id: int, channel_id: int) -> bool:
+        asked.append((guild_id, channel_id))
+        return True
+
+    assert (
+        await reminds_of_codeforces(engine, guild_settings, can_post, GUILD) is reminds
+    )
+    assert asked == ([(GUILD, CHANNEL)] if reminds else [])
+    assert (
+        await reminds_of_codeforces(engine, guild_settings, can_post, OTHER_GUILD)
+        is False
+    )
+
+
+async def test_kcpc_reminds_of_nothing_where_it_cannot_post(
+    guild_settings: GuildSettingsRepo,
+    ledger: DeliveryLedger,
+    source: ContestReminders,
+    clock: FakeClock,
+) -> None:
+    # Its channel gone, or a permission missing there: TLE's are sent.
+    engine = ReminderEngine(
+        guild_settings, ledger, FakePublisher(guild_settings, ledger), clock
+    )
+    engine.register(source)
+    await guild_settings.update(GUILD, CONTESTS, enabled=True, channel_id=CHANNEL)
+
+    assert (
+        await reminds_of_codeforces(
+            engine, guild_settings, lambda guild_id, channel_id: False, GUILD
+        )
+        is False
+    )
+
+
+async def test_kcpc_reminds_of_nothing_without_the_contests_feature(
+    guild_settings: GuildSettingsRepo, ledger: DeliveryLedger, clock: FakeClock
+) -> None:
+    # Its cog not loaded, as with kcpc.contests disabled.
+    engine = ReminderEngine(
+        guild_settings, ledger, FakePublisher(guild_settings, ledger), clock
+    )
+    await guild_settings.update(GUILD, CONTESTS, enabled=True, channel_id=CHANNEL)
+
+    assert (
+        await reminds_of_codeforces(
+            engine, guild_settings, lambda guild_id, channel_id: True, GUILD
+        )
+        is False
+    )
 
 
 def test_the_feature_is_contests(source: ContestReminders) -> None:

@@ -508,9 +508,53 @@ MODERATION = discord.Permissions(
 )
 
 
+# Permissions that Discord names otherwise than their attributes in title
+# case, under the attribute names that iterating ``discord.Permissions``
+# gives (``read_messages``, not its alias ``view_channel``). Mention Everyone
+# keeps its title case: Discord's name for it, 'Mention @everyone, @here, and
+# All Roles', would read as several permissions in a list.
+_DISCORD_PERMISSION_NAMES = {
+    'create_instant_invite': 'Create Invite',
+    'external_emojis': 'Use External Emojis',
+    'external_stickers': 'Use External Stickers',
+    'manage_guild': 'Manage Server',
+    'moderate_members': 'Timeout Members',
+    'read_messages': 'View Channel',
+    'request_to_speak': 'Request to Speak',
+    'send_messages_in_threads': 'Send Messages in Threads',
+    'send_polls': 'Create Polls',
+    'send_tts_messages': 'Send Text-to-Speech Messages',
+    'stream': 'Video',
+    'use_embedded_activities': 'Use Activities',
+    'use_voice_activation': 'Use Voice Activity',
+    'view_guild_insights': 'View Server Insights',
+}
+
+
 def permission_names(names: Iterable[str]) -> str:
-    """Permissions as Discord names them: ``['embed_links']`` as 'Embed Links'."""
-    return ', '.join(name.replace('_', ' ').title() for name in names)
+    """Permissions, given as ``discord.Permissions`` attributes, as Discord
+    names them: 'Embed Links', 'View Channel and Embed Links', or 'View
+    Channel, Send Messages and Embed Links'; '' for none.
+    """
+    shown = [
+        _DISCORD_PERMISSION_NAMES.get(name, name.replace('_', ' ').title())
+        for name in names
+    ]
+    if len(shown) <= 1:
+        return ''.join(shown)
+    return f'{", ".join(shown[:-1])} and {shown[-1]}'
+
+
+def missing_permissions(
+    channel: discord.abc.GuildChannel | discord.Thread,
+    member: discord.Member | discord.Role,
+    names: Iterable[str],
+) -> list[str]:
+    """Those of ``names``, ``discord.Permissions`` attributes, that ``member``
+    lacks in ``channel``, in their order. ``permission_names`` shows them.
+    """
+    permissions = channel.permissions_for(member)
+    return [name for name in names if not getattr(permissions, name)]
 
 
 @dataclasses.dataclass(frozen=True)

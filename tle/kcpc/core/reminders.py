@@ -874,6 +874,15 @@ class ReminderEngine:
         """The features with a registered source, sorted."""
         return sorted(self._sources)
 
+    def policy_for(
+        self, feature: str, settings: FeatureSettings
+    ) -> ReminderPolicy | None:
+        """The feature's source's policy for a guild with ``settings``, or None
+        if it has no registered source.
+        """
+        source = self._sources.get(feature)
+        return None if source is None else source.policy(settings)
+
     async def tick(self) -> TickReport:
         """Post, and record as skipped, whatever ``plan`` says for every guild.
 

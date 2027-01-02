@@ -82,6 +82,20 @@ REMINDER_TIMES_FIELD = '{times} minutes before each contest'
 NO_POSTABLE_REMINDER_TIMES_TEXT = (
     'None that can be posted. Set them again with `;remind here`.'
 )
+# What /remind on adds there: members hear which pings reach them.
+KCPC_REMINDS_ON_TEXT = (
+    "KCPC's contest reminders post Codeforces rounds in this server, so these "
+    "aren't sent. If KCPC's posts ping a role, `/notify contests on` gives it "
+    'to you.'
+)
+# What ;remind settings and ;remind here add where KCPC's contest reminders
+# post Codeforces rounds, so that these step back (see
+# _kcpc_reminds_of_codeforces).
+KCPC_REMINDS_TEXT = (
+    "KCPC's contest reminders post Codeforces rounds in this server, so these "
+    "aren't sent. To send these instead, stop KCPC following Codeforces with "
+    '`/kcpc contests platforms`, which also stops its Codeforces results posts.'
+)
 
 
 # A contest reminder: its channel, its role, the start of its contests, how
@@ -141,18 +155,6 @@ def _reminder_nonce(key: _ReminderKey) -> str:
 
 def _channel_text(channel: Any) -> str:
     return f'#{channel.name} ({channel.id})'
-
-
-def _missing_reminder_permissions(guild: discord.Guild, channel: Any) -> list[str]:
-    """The permissions the bot lacks to post reminders in ``channel``, as
-    Discord names them.
-    """
-    permissions = channel.permissions_for(guild.me)
-    return [
-        name.replace('_', ' ').title()
-        for name in _REMINDER_PERMISSIONS
-        if not getattr(permissions, name)
-    ]
 
 
 def _unpingable_text(role: discord.Role, channel: Any) -> str:
@@ -243,11 +245,13 @@ def _reminder_problems(
     if problems:
         return problems, _STOPPED
     assert role is not None
-    missing = _missing_reminder_permissions(guild, channel)
+    missing = discord_common.missing_permissions(
+        channel, guild.me, _REMINDER_PERMISSIONS
+    )
     if missing:
         problems.append(
-            f'the bot lacks {", ".join(missing)} in {_channel_text(channel)}, so '
-            'they fail until it has them'
+            f'the bot lacks {discord_common.permission_names(missing)} in '
+            f'{_channel_text(channel)}, so they fail until it has them'
         )
     level = _UNSENDABLE if missing else _SENDABLE
     # Discord notifies a role's members only if it is mentionable, or if the
@@ -439,6 +443,33 @@ class Reminders(commands.Cog):
     def _forget_reminder_after(self, task: 'asyncio.Task[bool]') -> None:
         self._reminder_after.pop(task, None)
 
+    async def _kcpc_reminds_of_codeforces(self, guild_id: int) -> bool:
+        """Whether KCPC's contest reminders post Codeforces rounds in the
+        server, and can post there now, so that these step back and members
+        get one post for each round. Asked as each reminder is sent, as KCPC's
+        settings and channel change without telling this cog.
+
+        False when KCPC isn't running, and when asking fails, which is logged:
+        two posts are better than none.
+        """
+        kcpc = getattr(self.bot, 'kcpc', None)
+        if kcpc is None:
+            return False
+        try:
+            # Imported here, as KCPC is optional: a KCPC module that fails to
+            # import must not stop this cog from loading.
+            from tle.kcpc.features.contests.settings import reminds_of_codeforces
+
+            return await reminds_of_codeforces(
+                kcpc.reminders, kcpc.guild_settings, kcpc.publisher.can_post, guild_id
+            )
+        except Exception:
+            self.logger.exception(
+                f"Could not tell whether KCPC's contest reminders post Codeforces "
+                f'rounds in server {guild_id}, so its reminders are sent'
+            )
+            return False
+
     def _report_reminder_problems(
         self, guild: discord.Guild, problems: Sequence[str]
     ) -> None:
@@ -539,8 +570,9 @@ class Reminders(commands.Cog):
         self, guild_id: int, key: _ReminderKey, contests: list[Any]
     ) -> str | None:
         """Send one contest reminder. None if it was sent; ``_NOT_SENT`` if it
-        can't be, which is warned of; else the cause of a failure worth
-        another try.
+        isn't to be: it can't be, which is warned of, or KCPC's contest
+        reminders post Codeforces rounds in the server, which is logged at
+        INFO; else the cause of a failure worth another try.
         """
         channel_id, role_id, start_time, before_secs, _ = key
         # The contests at its start as the last refresh found them: one kept
@@ -552,6 +584,12 @@ class Reminders(commands.Cog):
         guild = self.bot.get_guild(guild_id)
         if guild is None or guild.unavailable:
             return "the server can't be seen now"
+        if await self._kcpc_reminds_of_codeforces(guild_id):
+            self.logger.info(
+                f"{what} not sent: KCPC's contest reminders post Codeforces rounds "
+                'in this server.'
+            )
+            return _NOT_SENT
         channel = guild.get_channel(channel_id)
         role = guild.get_role(role_id)
         problems, level = _reminder_problems(guild, channel, role)
@@ -595,7 +633,8 @@ class Reminders(commands.Cog):
     )
     async def remind(self, ctx: GuildContext) -> None:
         """Show the commands for contest reminders, which ping a role before each
-        Codeforces contest. Take the role with /remind on to be pinged.
+        Codeforces contest. Take the role with /remind on to be pinged. Where
+        KCPC's contest reminders post Codeforces rounds, these aren't sent.
         """
         await ctx.send_help(ctx.command)
 
@@ -609,7 +648,8 @@ class Reminders(commands.Cog):
         you give. Each number after the role is a reminder, that many minutes
         before the contest: up to 10 of them, each once, from 1 to 43200 (30
         days). Members take the role themselves with /remind on, so choose a
-        role just for pings.
+        role just for pings. Where KCPC's contest reminders post Codeforces
+        rounds, these aren't sent.
 
         Examples:
             ;remind here @Contests 60 10
@@ -638,11 +678,10 @@ class Reminders(commands.Cog):
         await self.bot.user_db.reminders.set_reminder_settings(
             ctx.guild.id, ctx.channel.id, role.id, json.dumps(before_sorted)
         )
-        await ctx.send(
-            embed=discord_common.embed_success(
-                'Reminder settings saved. `/remind settings` shows them.'
-            )
-        )
+        saved = 'Reminder settings saved. `/remind settings` shows them.'
+        if await self._kcpc_reminds_of_codeforces(ctx.guild.id):
+            saved = f'{saved}\n\n{KCPC_REMINDS_TEXT}'
+        await ctx.send(embed=discord_common.embed_success(saved))
         await self._reschedule_tasks(ctx.guild.id)
 
     @remind.command(brief='Stop posting contest reminders in this server')
@@ -680,6 +719,8 @@ class Reminders(commands.Cog):
         embed.add_field(name='Channel', value=channel.mention)
         embed.add_field(name='Role', value=role.mention)
         embed.add_field(name='Before', value=_times_field(before))
+        if await self._kcpc_reminds_of_codeforces(ctx.guild.id):
+            embed.description = f'{embed.description}\n\n{KCPC_REMINDS_TEXT}'
         await ctx.send(embed=embed)
 
     async def _get_remind_role(self, guild: discord.Guild) -> discord.Role:
@@ -711,7 +752,9 @@ class Reminders(commands.Cog):
     @remind.command(brief='Get pinged before Codeforces contests')
     async def on(self, ctx: GuildContext) -> None:
         """Give yourself the role that contest reminders ping, so that they ping
-        you before each Codeforces contest.
+        you before each Codeforces contest. Where KCPC's contest reminders post
+        Codeforces rounds, these aren't sent: if KCPC's posts ping a role,
+        /notify contests on gives it to you.
 
         Examples:
             /remind on
@@ -745,6 +788,8 @@ class Reminders(commands.Cog):
             embed = discord_common.embed_success(
                 'Successfully subscribed to contest reminders'
             )
+        if await self._kcpc_reminds_of_codeforces(ctx.guild.id):
+            embed.description = f'{embed.description}\n\n{KCPC_REMINDS_ON_TEXT}'
         await ctx.send(embed=embed)
 
     @remind.command(brief='Stop getting pinged before Codeforces contests')
