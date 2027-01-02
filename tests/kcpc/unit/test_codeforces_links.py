@@ -33,6 +33,14 @@ HANDLE = 'Fake_Coder'  # a made-up account, in Codeforces' case
 LINK_REASON = 'Codeforces handle verified with /link'
 
 
+def timed_out() -> cf.ClientError:
+    """What TLE's client raises once Codeforces has timed out on every try."""
+    try:
+        raise cf.ClientError() from asyncio.TimeoutError()
+    except cf.ClientError as exc:
+        return exc
+
+
 def codeforces_user(rating: int | None) -> cf.User:
     """The made-up account, as cf.user.info returns it."""
     return cf.User(
@@ -422,8 +430,7 @@ class TestLink:
             cf.ClientError(),
             cf.CallLimitExceededError('Call limit exceeded'),
             cf.TrueApiError('Internal Server Error'),
-            # TLE's client doesn't catch its session's timeout.
-            asyncio.TimeoutError(),
+            timed_out(),
         ],
         ids=['unreachable', 'call-limit', 'api-error', 'timeout'],
     )

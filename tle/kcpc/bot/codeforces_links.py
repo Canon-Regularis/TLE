@@ -8,7 +8,6 @@ handles only through this module: it is the one KCPC module that may use TLE's
 included, as with ``;handle set``.
 """
 
-import asyncio
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -144,8 +143,8 @@ async def _fetch_user(handle: str) -> cf.User:
         raise KcpcUserError(
             f'No Codeforces user called {markdown.escape(handle)}.'
         ) from None
-    # TLE's client lets its session's timeout through uncaught.
-    except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
+    # TLE's client raises a timeout as a ClientError, one of these.
+    except cf.CodeforcesApiError as exc:
         raise ExternalServiceError('Codeforces', _failure_text(exc)) from exc
     return user
 
