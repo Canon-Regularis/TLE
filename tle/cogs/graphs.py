@@ -36,8 +36,6 @@ from tle.util.context import GuildContext
 if TYPE_CHECKING:
     from tle.__main__ import TLEBot
 
-pd.plotting.register_matplotlib_converters()
-
 # A user is considered active if the duration since his last contest is not
 # more than this
 CONTEST_ACTIVE_TIME_CUTOFF = 90 * 24 * 60 * 60  # 90 days
