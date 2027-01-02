@@ -2,18 +2,21 @@
 its results posts.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from tle.kcpc.core.settings import FeatureSettings, FeatureSpec
+from tle.kcpc.core.reminders import ReminderEngine
+from tle.kcpc.core.settings import FeatureSettings, FeatureSpec, GuildSettingsRepo
 
 CONTESTS = 'contests'
+CODEFORCES = 'codeforces'
 # The platform of contests that admins add by hand, which no site lists.
 MANUAL = 'manual'
 # Every platform a server can follow, in the order they are shown. CodeChef,
 # LeetCode and TopCoder contests come from clist.by, so only once its
 # credentials are set.
 PLATFORMS = (
-    'codeforces',
+    CODEFORCES,
     'atcoder',
     'codechef',
     'leetcode',
@@ -59,3 +62,33 @@ def contest_settings(settings: FeatureSettings) -> ContestSettings:
     if not isinstance(settings, ContestSettings):
         raise TypeError(f'Expected ContestSettings, got {type(settings).__name__}')
     return settings
+
+
+async def reminds_of_codeforces(
+    reminders: ReminderEngine,
+    guild_settings: GuildSettingsRepo,
+    can_post: Callable[[int, int], bool],
+    guild_id: int,
+) -> bool:
+    """Whether KCPC's contest reminders post Codeforces rounds in the guild: the
+    contests feature reminds (its cog registered its source with
+    ``reminders``), the guild's contest settings are enabled, have a channel
+    and follow Codeforces, their policy posts something (a reminder time it
+    keeps, or start posts), and ``can_post(guild_id, channel_id)`` (the
+    publisher's ``can_post``) says a post there would go out.
+
+    TLE's own Codeforces reminders step back where this holds as each is due,
+    so that members get one post for each round. Where KCPC's channel is gone,
+    or the bot lacks a permission there, at that time, TLE's are sent.
+    """
+    settings = contest_settings(await guild_settings.get(guild_id, CONTESTS))
+    if not (
+        settings.enabled
+        and settings.channel_id is not None
+        and CODEFORCES in settings.platforms
+    ):
+        return False
+    policy = reminders.policy_for(CONTESTS, settings)
+    if policy is None or not (policy.offsets or policy.announce_start):
+        return False
+    return can_post(guild_id, settings.channel_id)

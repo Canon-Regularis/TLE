@@ -183,23 +183,6 @@ def message_id_in(text: str, guild_id: int) -> int:
     return message_id
 
 
-def _missing(channel: Any, member: Any, names: tuple[str, ...]) -> list[str]:
-    """The permissions of ``names`` that ``member`` lacks in ``channel``, as
-    Discord names them, such as 'Send Messages'.
-    """
-    permissions = channel.permissions_for(member)
-    return [
-        name.replace('_', ' ').title()
-        for name in names
-        if not getattr(permissions, name)
-    ]
-
-
-def _joined(names: list[str]) -> str:
-    """'a', 'a and b', or 'a, b and c'."""
-    return names[0] if len(names) == 1 else f'{", ".join(names[:-1])} and {names[-1]}'
-
-
 def _hidden_from_some_readers(readers: Any, source: Any, starboard: Any) -> bool:
     """Whether one of ``readers``, roles or members, can see the channel
     ``starboard`` but not the channel ``source``.
@@ -511,12 +494,13 @@ class Starboard(commands.Cog):
             (channel, _READ_PERMISSIONS, 'read starred messages'),
             (starboard_channel, _POST_PERMISSIONS, 'repost them'),
         ):
-            missing = _missing(place, guild.me, names)
+            missing = discord_common.missing_permissions(place, guild.me, names)
             if missing:
+                needed = discord_common.permission_names(missing)
                 self._report_once(
                     guild,
                     (to, place.id),
-                    f'I need {_joined(missing)} in #{place.name} ({place.id}) to {to}',
+                    f'I need {needed} in #{place.name} ({place.id}) to {to}',
                 )
                 return
         try:
@@ -789,11 +773,15 @@ class Starboard(commands.Cog):
             ctx.guild.id, emoji, channel.id
         )
         text = HERE_TEXT.format(emoji=emoji, channel=channel.mention)
-        missing = _missing(channel, ctx.guild.me, _POST_PERMISSIONS)
+        missing = discord_common.missing_permissions(
+            channel, ctx.guild.me, _POST_PERMISSIONS
+        )
         if not missing:
             await ctx.send(embed=discord_common.embed_success(text))
             return
-        text += ' ' + CANT_POST_HERE_TEXT.format(permissions=_joined(missing))
+        text += ' ' + CANT_POST_HERE_TEXT.format(
+            permissions=discord_common.permission_names(missing)
+        )
         if ctx.interaction is not None:
             # The answer to a slash command needs no permission in the channel.
             await ctx.send(embed=discord_common.embed_success(text))

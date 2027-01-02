@@ -780,11 +780,11 @@ async def test_channel_accepts_a_channel_the_admin_can_send_in(
     [
         (
             discord.Permissions.none(),
-            'View Channel, Send Messages, Embed Links, Read Message History',
+            'View Channel, Send Messages, Embed Links and Read Message History',
         ),
         (
             discord.Permissions(view_channel=True, send_messages=True),
-            'Embed Links, Read Message History',
+            'Embed Links and Read Message History',
         ),
         (
             discord.Permissions(

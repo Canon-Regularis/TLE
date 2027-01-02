@@ -813,6 +813,37 @@ def test_missing_post_permissions(
     assert missing_post_permissions(channel) == missing
 
 
+@pytest.mark.parametrize(
+    ('kind', 'permissions', 'can'),
+    [
+        (discord.TextChannel, POST_PERMISSIONS, True),
+        (discord.Thread, THREAD_POST_PERMISSIONS, True),
+        (discord.VoiceChannel, POST_PERMISSIONS, True),
+        (discord.TextChannel, THREAD_POST_PERMISSIONS, False),
+        (discord.TextChannel, discord.Permissions(view_channel=True), False),
+        (discord.StageChannel, POST_PERMISSIONS, False),  # takes no posts
+    ],
+)
+def test_can_post_checks_the_channel_as_publish_does(
+    publisher: DiscordPublisher,
+    fake: FakeDiscord,
+    kind: type[discord.abc.Messageable],
+    permissions: discord.Permissions,
+    can: bool,
+) -> None:
+    fake.add_channel(kind, OTHER_CHANNEL_ID, permissions=permissions)
+
+    assert publisher.can_post(GUILD_ID, OTHER_CHANNEL_ID) is can
+
+
+def test_can_post_is_false_for_a_channel_gone_or_in_another_guild(
+    publisher: DiscordPublisher,
+) -> None:
+    assert publisher.can_post(GUILD_ID, CHANNEL_ID)
+    assert not publisher.can_post(GUILD_ID, OTHER_CHANNEL_ID)  # no such channel
+    assert not publisher.can_post(OTHER_GUILD_ID, CHANNEL_ID)
+
+
 async def test_reconcile_confirms_a_post_that_arrived(
     publisher: DiscordPublisher,
     fake: FakeDiscord,

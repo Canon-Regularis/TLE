@@ -14,6 +14,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -47,12 +48,15 @@ from tests.component.contests_common import (
     sent_embed,
     until,
 )
+from tests.kcpc.fakes import FakePublisher
 from tle import constants
 from tle.__main__ import TLEBot
 from tle.access.help import describe_cooldown
 from tle.access.service import AccessService
 from tle.cogs import reminders
 from tle.cogs.reminders import (
+    KCPC_REMINDS_ON_TEXT,
+    KCPC_REMINDS_TEXT,
     MAX_REMINDER_TIMES,
     NO_POSTABLE_REMINDER_TIMES_TEXT,
     NO_REMINDERS_TEXT,
@@ -64,6 +68,15 @@ from tle.cogs.reminders import (
     Reminders,
 )
 from tle.config import Settings
+from tle.kcpc.core.clock import UTC, FakeClock as KcpcClock
+from tle.kcpc.core.db import Database
+from tle.kcpc.core.ledger import DeliveryLedger
+from tle.kcpc.core.migrations import open_database
+from tle.kcpc.core.reminders import ReminderEngine
+from tle.kcpc.core.settings import GuildSettingsRepo, default_registry
+from tle.kcpc.features.contests.reminders import ContestReminders
+from tle.kcpc.features.contests.repo import ContestInfo, ContestRepo
+from tle.kcpc.features.contests.settings import CONTESTS, SPEC
 from tle.util import (
     codeforces_api as cf,
     events,
@@ -1096,7 +1109,7 @@ async def test_a_permission_missing_when_planned_is_warned_of_once(
 
     problem = (
         f'Contest reminders of server KCPC ({GUILD_ID}): the bot lacks Send '
-        f'Messages, Embed Links in #contests ({BOT_CHANNEL_ID}), so they fail '
+        f'Messages and Embed Links in #contests ({BOT_CHANNEL_ID}), so they fail '
         'until it has them.'
     )
     assert warnings(caplog) == [problem]
@@ -2049,3 +2062,397 @@ async def test_a_reminder_planned_by_a_command_waits_as_background_work(
 
     assert await from_a_command(plan) is True
     assert counted == [False]
+
+
+# One post for each Codeforces round: where KCPC's contest reminders post
+# Codeforces rounds, these step back (#73)
+
+
+class DeliveringPublisher(FakePublisher):
+    """A ``FakePublisher`` whose ``can_post`` says whether its channel takes
+    posts: after ``break_channel``, it doesn't, and its next post is
+    UNDELIVERABLE, as DiscordPublisher's is in a channel that is gone or
+    lacks a permission.
+    """
+
+    deliverable = True
+
+    def can_post(self, guild_id: int, channel_id: int) -> bool:
+        return self.deliverable
+
+    def break_channel(self) -> None:
+        self.deliverable = False
+        self.undeliverable_next(reason='channel-missing')
+
+
+class Kcpc:
+    """KCPC's contest reminders as they run in the bot, on a real kcpc.db: its
+    settings, ledger and engine, with the contests feature's source over one
+    Codeforces round at START. Posts go to a ``FakePublisher``, which, like
+    the real one, posts nothing for a server whose feature is off or has no
+    channel.
+    """
+
+    def __init__(self, db: Database) -> None:
+        start = datetime.fromtimestamp(START, UTC)
+        self.start = start
+        # An hour before the round: when KCPC's one reminder is due.
+        self.clock = KcpcClock(start - timedelta(hours=1), io_grace=0)
+        registry = default_registry()
+        registry.register(SPEC, replace=True)
+        self.guild_settings = GuildSettingsRepo(db, self.clock, registry)
+        ledger = DeliveryLedger(db, self.clock)
+        self.publisher = DeliveringPublisher(
+            self.guild_settings, ledger, clock=self.clock
+        )
+        self.reminders = ReminderEngine(
+            self.guild_settings, ledger, self.publisher, self.clock
+        )
+        self.repo = ContestRepo(db, tz=UTC)
+        self.source = ContestReminders(self.repo)
+
+    async def add_round(self) -> None:
+        await self.repo.add(
+            [
+                ContestInfo(
+                    platform='codeforces',
+                    external_id=str(CONTEST_ID),
+                    name=f'Codeforces Round {CONTEST_ID}',
+                    start=self.start,
+                    start_date=None,
+                    end=self.start + timedelta(hours=2),
+                    url=f'https://codeforces.com/contests/{CONTEST_ID}',
+                )
+            ],
+            now=self.start - timedelta(days=1),
+        )
+        self.source.mark_synced('codeforces')
+
+    async def posts(self) -> int:
+        """How many posts KCPC makes for the round: it ticks at the time."""
+        await self.reminders.tick()
+        return len(self.publisher.posts)
+
+
+@pytest.fixture
+async def kcpc() -> AsyncIterator[Kcpc]:
+    db = await open_database(':memory:')
+    kcpc = Kcpc(db)
+    await kcpc.add_round()
+    yield kcpc
+    await db.close()
+
+
+# KCPC's contest settings in a server, as admins may leave them.
+KCPC_STATES = {
+    'untouched': {},
+    'enabled only': {'enabled': True},
+    'no channel': {'enabled': True, 'platforms': ('codeforces',)},
+    'disabled': {'channel_id': BOT_CHANNEL_ID},
+    'not following codeforces': {
+        'enabled': True,
+        'channel_id': BOT_CHANNEL_ID,
+        'platforms': ('atcoder', 'icpc'),
+    },
+    'set up': {'enabled': True, 'channel_id': BOT_CHANNEL_ID},
+    'set up for codeforces alone': {
+        'enabled': True,
+        'channel_id': BOT_CHANNEL_ID,
+        'platforms': ('codeforces',),
+    },
+    'set up with a role': {
+        'enabled': True,
+        'channel_id': BOT_CHANNEL_ID,
+        'role_id': OTHER_ROLE_ID,
+    },
+    'no reminder times': {
+        'enabled': True,
+        'channel_id': BOT_CHANNEL_ID,
+        'reminder_minutes': (),
+    },
+    'only a reminder time kcpc ignores': {
+        'enabled': True,
+        'channel_id': BOT_CHANNEL_ID,
+        'reminder_minutes': (0,),
+    },
+}
+
+
+@pytest.mark.parametrize('loaded', [True, False], ids=['loaded', 'not loaded'])
+@pytest.mark.parametrize('state', list(KCPC_STATES))
+async def test_a_codeforces_round_gets_one_post_whatever_kcpc_is_set_to(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+    kcpc: Kcpc,
+    state: str,
+    loaded: bool,
+) -> None:
+    # KCPC's contests cog registers its source as it loads.
+    if loaded:
+        kcpc.reminders.register(kcpc.source)
+    await kcpc.guild_settings.update(GUILD_ID, CONTESTS, **KCPC_STATES[state])
+    bot.kcpc = kcpc
+
+    [reminder] = await plan_reminders(cog, user_db)
+    await reminder
+    tle_posts = reminder_channel.send.await_count
+    kcpc_posts = await kcpc.posts()
+
+    assert tle_posts + kcpc_posts == 1
+    kcpc_covers = loaded and state.startswith('set up')
+    assert kcpc_posts == kcpc_covers
+
+
+async def test_tles_reminder_steps_back_for_kcpcs_start_post(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+    kcpc: Kcpc,
+) -> None:
+    # KCPC with no reminder times but start posts on still posts the round,
+    # at its start.
+    kcpc.reminders.register(kcpc.source)
+    await kcpc.guild_settings.update(
+        GUILD_ID,
+        CONTESTS,
+        enabled=True,
+        channel_id=BOT_CHANNEL_ID,
+        reminder_minutes=(),
+        start_posts=True,
+    )
+    bot.kcpc = kcpc
+
+    [reminder] = await plan_reminders(cog, user_db)
+    await reminder
+    assert reminder_channel.send.await_count == 0
+    assert await kcpc.posts() == 0
+
+    await kcpc.clock.advance_to(kcpc.start)
+
+    assert await kcpc.posts() == 1
+
+
+async def test_a_round_gets_tles_post_where_kcpc_cannot_post(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+    kcpc: Kcpc,
+) -> None:
+    # KCPC is set up, but its channel is gone, or the bot lacks a permission
+    # there: one post rather than none.
+    kcpc.reminders.register(kcpc.source)
+    await kcpc.guild_settings.update(
+        GUILD_ID, CONTESTS, enabled=True, channel_id=BOT_CHANNEL_ID
+    )
+    kcpc.publisher.break_channel()
+    bot.kcpc = kcpc
+
+    [reminder] = await plan_reminders(cog, user_db)
+    await reminder
+
+    reminder_channel.send.assert_awaited_once()
+    assert await kcpc.posts() == 0
+
+
+async def test_without_kcpc_the_round_gets_tles_post(
+    cog: Reminders,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+) -> None:
+    # The bot has no KCPC: started with --nodb, every KCPC extension
+    # disabled, or KCPC failed to start.
+    [reminder] = await plan_reminders(cog, user_db)
+
+    await reminder
+
+    reminder_channel.send.assert_awaited_once()
+
+
+async def test_tles_reminder_steps_back_with_a_note_in_the_log(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+    kcpc: Kcpc,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger='Reminders')
+    kcpc.reminders.register(kcpc.source)
+    await kcpc.guild_settings.update(
+        GUILD_ID, CONTESTS, enabled=True, channel_id=BOT_CHANNEL_ID
+    )
+    bot.kcpc = kcpc
+
+    [reminder] = await plan_reminders(cog, user_db)
+    await reminder
+
+    reminder_channel.send.assert_not_awaited()
+    assert logged(caplog)[-1][:2] == (
+        logging.INFO,
+        f'Contest reminder 1 hr before Codeforces Round {CONTEST_ID} in server '
+        f"KCPC ({GUILD_ID}) not sent: KCPC's contest reminders post Codeforces "
+        'rounds in this server.',
+    )
+
+
+async def test_tles_reminders_come_back_when_kcpc_stops_following_codeforces(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+    kcpc: Kcpc,
+) -> None:
+    kcpc.reminders.register(kcpc.source)
+    await kcpc.guild_settings.update(
+        GUILD_ID, CONTESTS, enabled=True, channel_id=BOT_CHANNEL_ID
+    )
+    bot.kcpc = kcpc
+    reminder_clock.going.clear()
+    [reminder] = await plan_reminders(cog, user_db)
+    await asyncio.sleep(0)  # it waits for its time
+
+    # KCPC's settings change after it was planned: TLE hears nothing of it,
+    # and asks as the reminder is sent.
+    await kcpc.guild_settings.update(GUILD_ID, CONTESTS, platforms=('atcoder',))
+    reminder_clock.going.set()
+    await reminder
+
+    reminder_channel.send.assert_awaited_once()
+
+
+async def test_tles_reminder_steps_back_when_kcpc_starts_following_codeforces(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+    kcpc: Kcpc,
+) -> None:
+    kcpc.reminders.register(kcpc.source)
+    bot.kcpc = kcpc
+    reminder_clock.going.clear()
+    [reminder] = await plan_reminders(cog, user_db)
+    await asyncio.sleep(0)  # it waits for its time
+
+    await kcpc.guild_settings.update(
+        GUILD_ID, CONTESTS, enabled=True, channel_id=BOT_CHANNEL_ID
+    )
+    reminder_clock.going.set()
+    await reminder
+
+    reminder_channel.send.assert_not_awaited()
+
+
+async def test_a_reminder_is_sent_when_asking_kcpc_fails(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    reminder_clock: FakeClock,
+    reminder_channel: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Two posts are better than none.
+    settings = MagicMock()
+    settings.get = AsyncMock(side_effect=RuntimeError('kcpc.db is locked'))
+    bot.kcpc = SimpleNamespace(
+        reminders=SimpleNamespace(features=[CONTESTS]),
+        guild_settings=settings,
+        publisher=SimpleNamespace(can_post=lambda guild_id, channel_id: True),
+    )
+
+    [reminder] = await plan_reminders(cog, user_db)
+    await reminder
+
+    reminder_channel.send.assert_awaited_once()
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert record.getMessage() == (
+        "Could not tell whether KCPC's contest reminders post Codeforces rounds "
+        f'in server {GUILD_ID}, so its reminders are sent'
+    )
+    assert isinstance(record.exc_info[1], RuntimeError)  # type: ignore[index]
+
+
+async def test_remind_settings_says_when_kcpc_posts_codeforces_rounds(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    reminder_channel: MagicMock,
+    pings_role: discord.Role,
+    kcpc: Kcpc,
+) -> None:
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
+    )
+    bot.kcpc = kcpc
+    before = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+    await type(cog).settings.callback(cog, before)
+    assert sent_embed(before).description == 'Current reminder settings'
+
+    kcpc.reminders.register(kcpc.source)
+    await kcpc.guild_settings.update(
+        GUILD_ID, CONTESTS, enabled=True, channel_id=BOT_CHANNEL_ID
+    )
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+    await type(cog).settings.callback(cog, ctx)
+
+    assert sent_embed(ctx).description == (
+        f'Current reminder settings\n\n{KCPC_REMINDS_TEXT}'
+    )
+
+
+async def test_remind_here_says_when_kcpc_posts_codeforces_rounds(
+    cog: Reminders,
+    bot: MagicMock,
+    guild: MagicMock,
+    pings_role: discord.Role,
+    kcpc: Kcpc,
+) -> None:
+    kcpc.reminders.register(kcpc.source)
+    await kcpc.guild_settings.update(
+        GUILD_ID, CONTESTS, enabled=True, channel_id=BOT_CHANNEL_ID
+    )
+    bot.kcpc = kcpc
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    await type(cog).here.callback(cog, ctx, pings_role, 60)
+
+    assert sent_embed(ctx).description == (
+        'Reminder settings saved. `/remind settings` shows them.\n\n'
+        f'{KCPC_REMINDS_TEXT}'
+    )
+
+
+async def test_remind_on_says_when_kcpc_posts_codeforces_rounds(
+    cog: Reminders,
+    bot: MagicMock,
+    user_db: UserDbConn,
+    guild: MagicMock,
+    pings_role: discord.Role,
+    kcpc: Kcpc,
+) -> None:
+    await user_db.reminders.set_reminder_settings(
+        GUILD_ID, BOT_CHANNEL_ID, PINGS_ROLE_ID, json.dumps([60])
+    )
+    kcpc.reminders.register(kcpc.source)
+    await kcpc.guild_settings.update(
+        GUILD_ID, CONTESTS, enabled=True, channel_id=BOT_CHANNEL_ID
+    )
+    bot.kcpc = kcpc
+    ctx = make_ctx(guild, make_channel(BOT_CHANNEL_ID), make_member())
+
+    await type(cog).on.callback(cog, ctx)
+
+    assert sent_embed(ctx).description == (
+        f'Successfully subscribed to contest reminders\n\n{KCPC_REMINDS_ON_TEXT}'
+    )

@@ -779,6 +779,21 @@ def test_features_lists_the_registered_sources_in_order(engine: ReminderEngine) 
     assert engine.features == [CONTESTS, WORKSHOPS]
 
 
+def test_policy_for_asks_the_features_source(engine: ReminderEngine) -> None:
+    policy = ReminderPolicy(offsets=(timedelta(minutes=5),), announce_start=True)
+    source = FakeSource(CONTESTS, policy)
+    settings = FeatureSettings(enabled=True, channel_id=CHANNEL)
+    assert engine.policy_for(CONTESTS, settings) is None
+
+    engine.register(source)
+
+    assert engine.policy_for(CONTESTS, settings) is policy
+    assert source.policies_for == [settings]
+    assert engine.policy_for(WORKSHOPS, settings) is None
+    engine.unregister(CONTESTS)
+    assert engine.policy_for(CONTESTS, settings) is None
+
+
 async def test_an_unregistered_source_gets_no_more_posts(
     clock: FakeClock,
     engine: ReminderEngine,
