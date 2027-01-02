@@ -160,9 +160,10 @@ class TestParseContest:
             ('2026-10-03T12:00:00', datetime(2026, 10, 3, 12, 0, tzinfo=UTC)),
             ('2026-10-03T21:00:00+09:00', datetime(2026, 10, 3, 12, 0, tzinfo=UTC)),
             ('2026-10-03T12:00:00Z', datetime(2026, 10, 3, 12, 0, tzinfo=UTC)),
+            ('2026-10-03T12:00:00z', datetime(2026, 10, 3, 12, 0, tzinfo=UTC)),
             (' 2026-10-03T12:00:00.750 ', datetime(2026, 10, 3, 12, 0, tzinfo=UTC)),
         ],
-        ids=['no zone', 'offset', 'Z', 'fraction'],
+        ids=['no zone', 'offset', 'Z', 'lowercase z', 'fraction'],
     )
     def test_times_are_utc_in_whole_seconds(
         self, written: str, expected: datetime
