@@ -16,7 +16,6 @@ codeforces.com is ever fetched: its robots.txt rules out the contest pages,
 and a bot check guards the problem pages.
 """
 
-import asyncio
 import logging
 import re
 from collections.abc import Iterable, Sequence
@@ -257,14 +256,13 @@ async def _user_info(handles: list[str]) -> list[CodeforcesUser]:
     """TLE's ``user.info`` for ``handles``.
 
     Its ``HandleNotFoundError`` is let through, for the caller to handle. Its
-    other errors, and timeouts, which TLE doesn't catch, become
-    ``ExternalServiceError``.
+    other errors, timeouts among them, become ``ExternalServiceError``.
     """
     try:
         users = await cf.user.info(handles=handles)
     except cf.HandleNotFoundError:
         raise
-    except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
+    except cf.CodeforcesApiError as exc:
         raise ExternalServiceError(_SERVICE, _failure_text(exc)) from exc
     return [_codeforces_user(user) for user in users]
 
@@ -384,7 +382,7 @@ async def fetch_problems() -> list[CodeforcesProblem]:
     try:
         problems, statistics = await cf.problemset.problems()
         contests = await cf.contest.to_list(gym=False)
-    except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
+    except cf.CodeforcesApiError as exc:
         raise ExternalServiceError(_SERVICE, _failure_text(exc)) from exc
     return problem_catalog(problems, statistics, contests)
 
@@ -415,7 +413,7 @@ async def fetch_solved(handle: str) -> SolvedProblems | None:
     except (cf.HandleNotFoundError, cf.HandleInvalidError):
         logger.debug('Codeforces has no user %s', handle)
         return None
-    except (cf.CodeforcesApiError, asyncio.TimeoutError) as exc:
+    except cf.CodeforcesApiError as exc:
         raise ExternalServiceError(_SERVICE, _failure_text(exc)) from exc
     solved = [sub.problem for sub in submissions if sub.verdict == _ACCEPTED]
     named = frozenset(

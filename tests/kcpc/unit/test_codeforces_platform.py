@@ -48,6 +48,14 @@ def at(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> datet
 ROUND_START = at(2026, 10, 3, 14, 35)
 
 
+def timed_out() -> cf.ClientError:
+    """What TLE's client raises once Codeforces has timed out on every try."""
+    try:
+        raise cf.ClientError() from asyncio.TimeoutError()
+    except cf.ClientError as exc:
+        return exc
+
+
 def contest(
     contest_id: int,
     *,
@@ -518,7 +526,7 @@ class TestFetchUsers:
             cf.CallLimitExceededError('Call limit exceeded'),
             cf.TrueApiError('HTTP Error 503, Service Unavailable'),
             cf.CodeforcesApiError(),
-            asyncio.TimeoutError(),
+            timed_out(),
         ],
         ids=['client', 'call-limit', 'api', 'not-json', 'timeout'],
     )
@@ -855,7 +863,7 @@ API_FAILURES = [
     cf.CallLimitExceededError('Call limit exceeded'),
     cf.TrueApiError('HTTP Error 503, Service Unavailable'),
     cf.CodeforcesApiError(),
-    asyncio.TimeoutError(),
+    timed_out(),
 ]
 API_FAILURE_IDS = ['client', 'call-limit', 'api', 'not-json', 'timeout']
 
