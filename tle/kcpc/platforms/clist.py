@@ -330,7 +330,8 @@ def _utc_time(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
-    if text[-1:] in ('Z', 'z'):  # which fromisoformat reads only from 3.11
+    # fromisoformat reads a Z but not a lowercase z.
+    if text[-1:] in ('Z', 'z'):
         text = f'{text[:-1]}+00:00'
     try:
         moment = datetime.fromisoformat(text)

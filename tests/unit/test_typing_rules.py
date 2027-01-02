@@ -10,8 +10,8 @@ import ast
 import fnmatch
 import io
 import re
-import sys
 import tokenize
+import tomllib
 import typing
 from pathlib import Path
 
@@ -23,11 +23,6 @@ from tle.util import hybrid
 from tle.util.cache import CacheSystem
 from tle.util.db import UserDbConn
 from tle.util.events import EventSystem
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pytest brings tomli on 3.10
-    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'tle'

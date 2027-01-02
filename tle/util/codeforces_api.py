@@ -910,9 +910,9 @@ async def _query_api(
             body = await resp.read()
             content_type = resp.headers.get('Content-Type', '').lower()
             encoding = resp.get_encoding() if _JSON_TYPE.match(content_type) else None
-    # A timeout is an asyncio.TimeoutError, which on 3.10 is no builtin
-    # TimeoutError and no aiohttp.ClientError. Either is retried.
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+    # A timeout is a TimeoutError, which is no aiohttp.ClientError. Either is
+    # retried.
+    except (aiohttp.ClientError, TimeoutError) as e:
         logger.info(f'Request to CF API {path} failed: {e!r}')
         raise ClientError from e
     in_a_thread = len(body) > _THREAD_PARSE_BYTES

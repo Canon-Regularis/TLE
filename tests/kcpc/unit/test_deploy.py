@@ -5,16 +5,11 @@ running bot or what CI checks, so these checks pin them.
 """
 
 import re
-import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
 from packaging.specifiers import SpecifierSet
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pytest brings tomli on 3.10
-    import tomli as tomllib
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEST_WORKFLOW = REPO_ROOT / '.github' / 'workflows' / 'test.yaml'
