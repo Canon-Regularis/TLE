@@ -605,7 +605,7 @@ open.
 | Make `;meta git` work in Docker | `tle/cogs/meta.py`, `Dockerfile` | The image has no git and no repository |
 | Write module docstrings | `tle/cogs`, `tle/util` | A good way to learn the code |
 | Set ruff's target to `py310` | `ruff.toml` | The project supports Python 3.10 |
-| Add Dependabot and a lock file | `.github`, `pyproject.toml` | The lock file needs a choice of tool |
+| Add Dependabot | `.github` | `uv.lock` exists: Dependabot's `uv` and `github-actions` ecosystems can keep it and the workflows' actions current |
 | Remove unused code | `constants.TEMP_DIR`, the `codeforces.com` host policy | Rename `_PLANNED_FEATURES` too: all of them exist |
 
 ### Larger tasks
