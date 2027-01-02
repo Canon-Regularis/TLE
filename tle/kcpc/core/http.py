@@ -64,9 +64,9 @@ _FAILURE_WARNING_INTERVAL = 3600.0
 _RETRY_AFTER_SECONDS = re.compile(r'\d+(?:\.\d+)?', re.ASCII)
 
 # Failures that say nothing about the request itself, so a retry may succeed.
-# OSError covers any socket error that reaches us unwrapped by aiohttp; before
-# Python 3.11, asyncio.TimeoutError is not an OSError.
-_TRANSIENT_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, OSError)
+# OSError covers any socket error that reaches us unwrapped by aiohttp, and a
+# timeout: TimeoutError is an OSError.
+_TRANSIENT_ERRORS = (aiohttp.ClientError, OSError)
 
 # Bodies are read this much at a time. aiohttp also decompresses at most this
 # much per read, so a small compressed body can't grow huge in one step

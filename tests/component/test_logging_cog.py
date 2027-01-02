@@ -114,11 +114,6 @@ def raised(error: Exception) -> ExcInfo:
     try:
         raise error
     except Exception as exc:
-        # As if raised while no other error was handled. On Python 3.10,
-        # pytest-asyncio runs a test in a pure-Python task, which resumes a
-        # test that has awaited a cancelled task while still handling its
-        # CancelledError; an error raised then would take that as context.
-        exc.__context__ = None
         return type(exc), exc, exc.__traceback__
 
 
