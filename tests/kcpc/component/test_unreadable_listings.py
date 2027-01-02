@@ -287,6 +287,7 @@ class TestAnAnswerThatCanNotBeReadIsAFailedRead:
         contest_sync: ContestSync,
         repo: ContestRepo,
         body: bytes,
+        deep_json_overflows: None,
     ) -> None:
         site.reply(body, JSON)
 

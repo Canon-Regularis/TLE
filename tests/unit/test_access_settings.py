@@ -481,7 +481,9 @@ LIMIT_TEXT = '{"who": null, "where": null, "private": false, "off": true}'
         ),
     ],
 )
-def test_an_unreadable_row_is_broken(text: str, problem: str) -> None:
+def test_an_unreadable_row_is_broken(
+    text: str, problem: str, deep_json_overflows: None
+) -> None:
     access, warnings = decode(text)
 
     assert access == GuildAccess(broken=True)

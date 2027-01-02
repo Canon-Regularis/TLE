@@ -19,7 +19,6 @@ import pytest
 from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands.view import StringView
-from discord.types.role import Role as RolePayload
 
 from tle import constants
 from tle.config import Settings
@@ -37,9 +36,11 @@ from tle.kcpc.features.notify.cog import NO_ROLE_MESSAGE, KcpcNotify, setup
 from tle.kcpc.services import KcpcServices
 
 if TYPE_CHECKING:
-    # Only for type checking: importing it first fails on a cycle in
-    # discord.types.
+    # Only for type checking: importing discord.types.channel first fails on a
+    # cycle in discord.types, and from Python 3.13 nothing installs the
+    # typing_extensions that discord.types needs at run time.
     from discord.types.channel import TextChannel as TextChannelPayload
+    from discord.types.role import Role as RolePayload
 
 # Real snowflakes are 64-bit, so use big ones.
 GUILD_ID = 1_100_000_000_000_000_001

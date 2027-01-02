@@ -539,7 +539,7 @@ class TestUpcoming:
         assert len(threads) == 1
 
     async def test_json_nested_too_deeply_is_unreadable(
-        self, site: FakeClist, client: ClistClient
+        self, site: FakeClist, client: ClistClient, deep_json_overflows: None
     ) -> None:
         site.serve(b'[' * 100_000 + b']' * 100_000)
 

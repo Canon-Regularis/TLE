@@ -372,7 +372,11 @@ class TestFetch:
         ids=['empty', 'html', 'truncated', 'binary', 'nested-too-deeply'],
     )
     async def test_a_body_that_is_not_json_is_unreadable(
-        self, site: FakeIcpc, client: IcpcClient, body: bytes
+        self,
+        site: FakeIcpc,
+        client: IcpcClient,
+        body: bytes,
+        deep_json_overflows: None,
     ) -> None:
         site.reply(body)
 

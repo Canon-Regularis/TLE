@@ -8,6 +8,7 @@ import asyncio
 import gzip
 import logging
 import socket
+import sys
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -318,7 +319,7 @@ class TestGet:
         assert caught.value.status == 200
 
     async def test_get_json_rejects_json_nested_too_deeply(
-        self, site: FakeSite, make_client: ClientFactory
+        self, site: FakeSite, make_client: ClientFactory, deep_json_overflows: None
     ) -> None:
         site.script(web.Response(body=b'[' * 100_000 + b']' * 100_000))
         with pytest.raises(ExternalServiceError) as caught:
@@ -1539,7 +1540,9 @@ class TestHttpResponse:
     def test_json(self) -> None:
         assert response_with(b'{"ok": true}').json() == {'ok': True}
 
-    def test_json_nested_too_deeply_is_a_value_error(self) -> None:
+    def test_json_nested_too_deeply_is_a_value_error(
+        self, deep_json_overflows: None
+    ) -> None:
         body = b'[' * 100_000 + b']' * 100_000
         with pytest.raises(ValueError, match='nested too deeply') as caught:
             response_with(body).json()
@@ -1559,15 +1562,39 @@ class TestHttpResponse:
         assert await response.json_in_thread() == {'ok': True}
         assert len(threads) == threaded
 
-    @pytest.mark.parametrize('levels', [30_000, 100_000])
     async def test_json_in_thread_nested_too_deeply_is_a_value_error(
-        self, threads: list[Callable[..., object]], levels: int
+        self, threads: list[Callable[..., object]], deep_json_overflows: None
     ) -> None:
-        # 60,000 bytes are parsed on the loop, 200,000 in a thread.
-        response = response_with(b'[' * levels + b']' * levels)
+        # 200,000 bytes, parsed in a thread.
+        response = response_with(b'[' * 100_000 + b']' * 100_000)
         with pytest.raises(ValueError, match='nested too deeply'):
             await response.json_in_thread()
-        assert len(threads) == (levels == 100_000)
+        assert len(threads) == 1
+
+    async def test_json_as_deep_as_a_body_parsed_on_the_loop(
+        self, threads: list[Callable[..., object]]
+    ) -> None:
+        # 60,000 bytes, parsed on the loop. Before 3.14 Python counted levels
+        # and gave up on these. From 3.14 it measures the C stack, so whether
+        # they parse depends on the thread's stack: they do on Linux's 8 MiB,
+        # not on Windows' smaller one. Either way it is a value or a ValueError.
+        levels = 30_000
+        response = response_with(b'[' * levels + b']' * levels)
+        if sys.version_info < (3, 14):
+            with pytest.raises(ValueError, match='nested too deeply'):
+                await response.json_in_thread()
+        else:
+            try:
+                parsed = await response.json_in_thread()
+            except ValueError as error:
+                assert 'nested too deeply' in str(error)
+            else:
+                depth = 0
+                while isinstance(parsed, list):
+                    depth += 1
+                    parsed = parsed[0] if parsed else None
+                assert depth == levels
+        assert threads == []
 
     async def test_json_in_thread_rejects_what_is_not_json(self) -> None:
         with pytest.raises(ValueError):
